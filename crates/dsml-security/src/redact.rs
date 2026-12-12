@@ -151,6 +151,9 @@ mod tests {
         let g = redact_secrets("card 4111 1111 1111 1111, thanks");
         assert_eq!(g, "card [REDACTED_CARD], thanks");
         // digit groups that fail the Luhn check are kept
-        assert_eq!(redact_secrets("ids 1234 5678 9012 3456"), "ids 1234 5678 9012 3456");
+        assert_eq!(
+            redact_secrets("ids 1234 5678 9012 3456"),
+            "ids 1234 5678 9012 3456"
+        );
     }
 }

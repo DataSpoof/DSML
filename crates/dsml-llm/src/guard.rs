@@ -90,7 +90,11 @@ pub fn redact_pii(text: &str) -> String {
 /// and any trailing punctuation to keep. Multi-word numbers must start with `+` or `(` or
 /// have the 3-3-4 layout, so ordinary runs of numbers are left alone.
 fn phone_span(words: &[&str]) -> Option<(usize, String)> {
-    let numberish = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || "+-().,;:".contains(c));
+    let numberish = |w: &str| {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_digit() || "+-().,;:".contains(c))
+    };
     let max = words.iter().take(6).take_while(|w| numberish(w)).count();
     for k in (1..=max).rev() {
         let span = words[..k].join(" ");
@@ -101,7 +105,11 @@ fn phone_span(words: &[&str]) -> Option<(usize, String)> {
                 .map(|w| w.trim_end_matches([',', ';', ':', '.']).len())
                 .collect();
             let shaped = core.starts_with('+') || core.starts_with('(') || lens == [3, 3, 4];
-            if !shaped || words[..k - 1].iter().any(|w| w.ends_with([',', ';', ':', '.'])) {
+            if !shaped
+                || words[..k - 1]
+                    .iter()
+                    .any(|w| w.ends_with([',', ';', ':', '.']))
+            {
                 continue;
             }
         }
@@ -171,9 +179,14 @@ mod tests {
             Verdict::Block(_)
         ));
         assert_eq!(g.check_input("hello"), Verdict::Allow);
-        let r = redact_pii("call +1 415 555 0100, (415) 555-0199 or 415 555 0123; card 4111 1111 1111 1111");
+        let r = redact_pii(
+            "call +1 415 555 0100, (415) 555-0199 or 415 555 0123; card 4111 1111 1111 1111",
+        );
         assert_eq!(r, "call [PHONE], [PHONE] or [PHONE]; card [REDACTED_CARD]");
-        assert_eq!(redact_pii("in 2024 we had 1000 2000 3000 rows"), "in 2024 we had 1000 2000 3000 rows");
+        assert_eq!(
+            redact_pii("in 2024 we had 1000 2000 3000 rows"),
+            "in 2024 we had 1000 2000 3000 rows"
+        );
         let r = redact_pii("call +1-415-555-0100 or mail bob@example.com from 10.0.0.12");
         assert!(
             !r.contains("555-0100") && !r.contains("bob@example.com") && !r.contains("10.0.0.12"),
