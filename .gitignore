@@ -1,0 +1,14 @@
+/target/
+bindings/dsml-python/target/
+**/artifacts/
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+bindings/dsml-gpu/target/
+notebooks/.rust_runner/
+notebooks/.rust_runner_gpu/
+notebooks/.nbdata/
+.ipynb_checkpoints/
+notebooks/.pyext/
+*.pyd

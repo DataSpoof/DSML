@@ -1,0 +1,18 @@
+[package]
+name = "dsml-audio"
+description = "DSML audio: safe WAV and FLAC I/O, FFT/STFT, window functions, mel filterbanks, MFCC, resampling, pitch estimation, voice-activity detection and CTC speech recognition."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-tensor.workspace = true
+dsml-deep.workspace = true
+
+[lints]
+workspace = true

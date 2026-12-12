@@ -1,0 +1,23 @@
+[package]
+name = "dsml-learn"
+description = "DSML classical machine learning: linear models, GLMs, trees, forests, boosting, SVMs, neighbours, naive Bayes, clustering, decomposition, manifold learning, discriminant analysis, semi-supervised learning, anomaly detection, preprocessing, feature selection, model selection, pipelines and calibration with a scikit-learn style API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-numerical.workspace = true
+dsml-evaluation.workspace = true
+dsml-serialization.workspace = true
+
+[dev-dependencies]
+dsml-data.workspace = true
+dsml-security.workspace = true
+
+[lints]
+workspace = true

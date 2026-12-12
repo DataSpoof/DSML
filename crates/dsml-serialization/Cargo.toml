@@ -1,0 +1,16 @@
+[package]
+name = "dsml-serialization"
+description = "DSML safe model persistence: the declarative, versioned, integrity-checked DSMF model format (never executes code on load), signing, migrations, plus safetensors and NumPy .npy interoperability."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+dsml-security.workspace = true
+
+[lints]
+workspace = true

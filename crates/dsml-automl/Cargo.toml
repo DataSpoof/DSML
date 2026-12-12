@@ -1,0 +1,20 @@
+[package]
+name = "dsml-automl"
+description = "DSML AutoML: Bayesian optimisation (Gaussian process + expected improvement), TPE-free random/halving search, automated model selection, ensembling and leaderboards."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-numerical.workspace = true
+dsml-learn.workspace = true
+dsml-evaluation.workspace = true
+dsml-data.workspace = true
+
+[lints]
+workspace = true

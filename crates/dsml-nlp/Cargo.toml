@@ -1,0 +1,18 @@
+[package]
+name = "dsml-nlp"
+description = "DSML NLP: normalisation, tokenisation, Porter stemming, BPE and WordPiece subword tokenisers, word2vec, averaged-perceptron tagging, LDA topic models, BM25 retrieval, keyword extraction, extractive summarisation, sentiment and text classification."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-learn.workspace = true
+dsml-numerical.workspace = true
+
+[lints]
+workspace = true

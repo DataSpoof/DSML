@@ -1,0 +1,17 @@
+[package]
+name = "dsml-timeseries"
+description = "DSML time series: smoothing and Holt-Winters, ARIMA, ACF/PACF, ADF stationarity test, seasonal decomposition, lag-feature ML forecasting, rolling-origin evaluation, change-point and anomaly detection."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-numerical.workspace = true
+
+[lints]
+workspace = true

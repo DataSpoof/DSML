@@ -1,0 +1,19 @@
+[package]
+name = "dsml-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Optional GPU compute backend for DSML on wgpu (Vulkan, Metal, DX12, GL), with CPU fallback."
+publish = false
+rust-version = "1.85"
+
+# Standalone workspace: keeps wgpu out of the main (dependency-free) workspace.
+[workspace]
+
+[dependencies]
+dsml-core = { path = "../../crates/dsml-core" }
+dsml-tensor = { path = "../../crates/dsml-tensor" }
+wgpu = "31"
+
+[profile.release]
+debug = false

@@ -1,0 +1,19 @@
+[package]
+name = "dsml-deep"
+description = "DSML deep learning: parameter stores, layers (Linear, Embedding, LayerNorm, BatchNorm, Conv2d, LSTM, GRU, multi-head attention, Transformer blocks), optimisers (SGD, Adam, AdamW, RMSprop, Adagrad), LR schedulers, training utilities and scikit-learn style MLP estimators."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-tensor.workspace = true
+dsml-serialization.workspace = true
+dsml-numerical.workspace = true
+
+[lints]
+workspace = true

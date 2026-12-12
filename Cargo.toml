@@ -1,0 +1,120 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dsml-derive",
+    "crates/dsml-core",
+    "crates/dsml-numerical",
+    "crates/dsml-security",
+    "crates/dsml-serialization",
+    "crates/dsml-observability",
+    "crates/dsml-data",
+    "crates/dsml-evaluation",
+    "crates/dsml-learn",
+    "crates/dsml-tensor",
+    "crates/dsml-deep",
+    "crates/dsml-nlp",
+    "crates/dsml-llm",
+    "crates/dsml-vision",
+    "crates/dsml-audio",
+    "crates/dsml-generative",
+    "crates/dsml-rl",
+    "crates/dsml-timeseries",
+    "crates/dsml-graph",
+    "crates/dsml-probabilistic",
+    "crates/dsml-multimodal",
+    "crates/dsml-distributed",
+    "crates/dsml-optimization",
+    "crates/dsml-automl",
+    "crates/dsml",
+]
+# The pyo3 bindings are a separate workspace (they pull in pyo3 from crates.io and need a
+# Python toolchain); build them with maturin from bindings/dsml-python.
+exclude = ["bindings/dsml-python", "bindings/dsml-gpu"]
+default-members = [
+    "crates/dsml-derive",
+    "crates/dsml-core",
+    "crates/dsml-numerical",
+    "crates/dsml-security",
+    "crates/dsml-serialization",
+    "crates/dsml-observability",
+    "crates/dsml-data",
+    "crates/dsml-evaluation",
+    "crates/dsml-learn",
+    "crates/dsml-tensor",
+    "crates/dsml-deep",
+    "crates/dsml-nlp",
+    "crates/dsml-llm",
+    "crates/dsml-vision",
+    "crates/dsml-audio",
+    "crates/dsml-generative",
+    "crates/dsml-rl",
+    "crates/dsml-timeseries",
+    "crates/dsml-graph",
+    "crates/dsml-probabilistic",
+    "crates/dsml-multimodal",
+    "crates/dsml-distributed",
+    "crates/dsml-optimization",
+    "crates/dsml-automl",
+    "crates/dsml",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["DataSpoof"]
+repository = "https://github.com/dataspoof/dsml"
+homepage = "https://github.com/dataspoof/dsml"
+rust-version = "1.75"
+keywords = ["machine-learning", "ai", "deep-learning", "nlp", "data-science"]
+categories = ["science", "algorithms", "mathematics"]
+
+[workspace.lints.rust]
+# Memory safety is a security pillar: unsafe code is denied everywhere and only
+# allowed, item by item, in the audited SIMD kernels of dsml-core.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Numerical kernels index several parallel arrays by the same loop variable; iterator rewrites
+# hurt readability there. Estimator constructors mirror scikit-learn's many keyword arguments.
+# Tensor/autograd ops are deliberately named add/mul/... on graph handles (they return Results).
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+should_implement_trait = "allow"
+type_complexity = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+
+[workspace.dependencies]
+dsml-derive = { path = "crates/dsml-derive", version = "0.1.0" }
+dsml-core = { path = "crates/dsml-core", version = "0.1.0" }
+dsml-numerical = { path = "crates/dsml-numerical", version = "0.1.0" }
+dsml-security = { path = "crates/dsml-security", version = "0.1.0" }
+dsml-serialization = { path = "crates/dsml-serialization", version = "0.1.0" }
+dsml-observability = { path = "crates/dsml-observability", version = "0.1.0" }
+dsml-data = { path = "crates/dsml-data", version = "0.1.0" }
+dsml-evaluation = { path = "crates/dsml-evaluation", version = "0.1.0" }
+dsml-learn = { path = "crates/dsml-learn", version = "0.1.0" }
+dsml-tensor = { path = "crates/dsml-tensor", version = "0.1.0" }
+dsml-deep = { path = "crates/dsml-deep", version = "0.1.0" }
+dsml-nlp = { path = "crates/dsml-nlp", version = "0.1.0" }
+dsml-llm = { path = "crates/dsml-llm", version = "0.1.0" }
+dsml-vision = { path = "crates/dsml-vision", version = "0.1.0" }
+dsml-audio = { path = "crates/dsml-audio", version = "0.1.0" }
+dsml-generative = { path = "crates/dsml-generative", version = "0.1.0" }
+dsml-rl = { path = "crates/dsml-rl", version = "0.1.0" }
+dsml-timeseries = { path = "crates/dsml-timeseries", version = "0.1.0" }
+dsml-graph = { path = "crates/dsml-graph", version = "0.1.0" }
+dsml-probabilistic = { path = "crates/dsml-probabilistic", version = "0.1.0" }
+dsml-multimodal = { path = "crates/dsml-multimodal", version = "0.1.0" }
+dsml-distributed = { path = "crates/dsml-distributed", version = "0.1.0" }
+dsml-optimization = { path = "crates/dsml-optimization", version = "0.1.0" }
+dsml-automl = { path = "crates/dsml-automl", version = "0.1.0" }
+dsml = { path = "crates/dsml", version = "0.1.0" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 2

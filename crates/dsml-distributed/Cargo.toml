@@ -1,0 +1,16 @@
+[package]
+name = "dsml-distributed"
+description = "DSML distributed training primitives: ring all-reduce (threads or authenticated multi-process TCP), data-parallel SGD, parameter server, federated averaging with differential privacy and secure-aggregation masks, consistent-hash sharding and a retrying task scheduler."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+dsml-security.workspace = true
+
+[lints]
+workspace = true

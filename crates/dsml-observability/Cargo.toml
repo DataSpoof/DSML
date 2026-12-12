@@ -1,0 +1,16 @@
+[package]
+name = "dsml-observability"
+description = "DSML observability and governance: structured logging, tracing spans, metrics, profiler, allocation tracking, experiment tracking, lineage and reproducibility snapshots."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+dsml-security.workspace = true
+
+[lints]
+workspace = true

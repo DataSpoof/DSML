@@ -1,0 +1,22 @@
+[package]
+name = "dsml-llm"
+description = "DSML LLM: GPT-style decoder training, KV-cached inference with tiled attention, sampling and beam search, LoRA, int8 and GPTQ/AWQ/RTN low-bit quantisation, quantisation-aware training, GPT-2 checkpoint import/export, retrieval-augmented generation and prompt guardrails."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-tensor.workspace = true
+dsml-deep.workspace = true
+dsml-nlp.workspace = true
+dsml-optimization.workspace = true
+dsml-security.workspace = true
+dsml-serialization.workspace = true
+
+[lints]
+workspace = true

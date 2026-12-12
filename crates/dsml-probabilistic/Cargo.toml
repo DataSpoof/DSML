@@ -1,0 +1,17 @@
+[package]
+name = "dsml-probabilistic"
+description = "DSML probabilistic ML: MCMC (Metropolis-Hastings, HMC) with diagnostics, Bayesian linear regression, Gaussian-process regression, hidden Markov models, Kalman filtering, Bayesian A/B testing and conformal prediction."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-numerical.workspace = true
+
+[lints]
+workspace = true

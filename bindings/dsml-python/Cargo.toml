@@ -1,0 +1,21 @@
+[package]
+name = "dsml-python"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Python bindings for DSML (module `dsml_native`), built with pyo3 + maturin."
+publish = false
+
+# Standalone workspace: keeps pyo3 out of the main (dependency-free) workspace.
+[workspace]
+
+[lib]
+name = "dsml_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+dsml = { path = "../../crates/dsml" }
+dsml-core = { path = "../../crates/dsml-core" }
+dsml-security = { path = "../../crates/dsml-security" }
+# no abi3: the buffer protocol (zero-copy NumPy input) is not in the limited API before 3.11
+pyo3 = { version = "0.22", features = ["extension-module"] }

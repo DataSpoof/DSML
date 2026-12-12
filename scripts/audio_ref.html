@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- Decode audio files with the browser's own decoder (FFmpeg in Chromium) and download
+     `<file>.ref` files for crates/dsml-audio/tests/codecs.rs. Open this page from a local web
+     server (for example `python -m http.server`), pick files and keep the downloads next to them. -->
+<meta charset="utf-8">
+<title>DSML audio reference decoder</title>
+<p>Sample rate of each file (Hz): <input id="sr" value="44100" size="6">
+<input type="file" id="f" multiple accept=".mp3,.ogg">
+<pre id="log"></pre>
+<script>
+document.getElementById('f').onchange = async (ev) => {
+  const log = document.getElementById('log');
+  const sr = Number(document.getElementById('sr').value);
+  for (const file of ev.target.files) {
+    const ctx = new OfflineAudioContext(1, 1, sr);
+    const a = await ctx.decodeAudioData(await file.arrayBuffer());
+    const n = a.length, c = a.numberOfChannels;
+    const out = new Float32Array(2 + n * c);
+    out[0] = c; out[1] = a.sampleRate;
+    for (let ch = 0; ch < c; ch++) out.set(a.getChannelData(ch), 2 + ch * n);
+    const url = URL.createObjectURL(new Blob([out.buffer]));
+    const link = Object.assign(document.createElement('a'), { href: url, download: file.name + '.ref' });
+    link.click();
+    log.textContent += `${file.name}: ${c} ch, ${a.sampleRate} Hz, ${n} samples\n`;
+  }
+};
+</script>

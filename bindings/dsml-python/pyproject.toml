@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "dsml-native"
+version = "0.1.0"
+description = "In-process Python bindings for the DSML Rust library"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+
+[tool.maturin]
+module-name = "dsml_native"
+features = ["pyo3/extension-module"]

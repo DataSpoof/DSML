@@ -1,0 +1,15 @@
+[package]
+name = "dsml-security"
+description = "DSML security: SHA-256/HMAC integrity, artifact signing, tamper-evident audit logs, Security Guard (dataset/artifact scanning, policies), RBAC, API keys, rate limiting, tenant quotas, differential privacy, secret redaction, robustness and privacy-risk testing, plugin allow-listing, SBOM generation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+
+[lints]
+workspace = true

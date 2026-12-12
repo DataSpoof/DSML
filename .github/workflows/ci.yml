@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust ${{ matrix.toolchain }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        toolchain: [stable]
+        include:
+          - os: ubuntu-latest
+            toolchain: "1.75" # MSRV
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: "Build (offline-capable: no third-party crates)"
+        run: cargo build --workspace --all-targets --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Clippy
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Format
+        if: matrix.toolchain == 'stable' && matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+
+  python:
+    name: Python MLPilot package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release -p dsml --bin dsml
+      - name: Unit tests (DSML CLI backend)
+        run: python -m unittest discover -s python/tests -v
+      - name: scikit-learn compatibility tests
+        run: |
+          pip install scikit-learn
+          python -m unittest discover -s python/tests -p "test_sklearn_compat.py" -v
+      - name: Example project
+        run: python -m dsml_mlpilot examples/mlpilot-churn/mlpilot.yaml
+        working-directory: .
+        env:
+          PYTHONPATH: python
+
+  interop:
+    name: Interop (pyarrow, h5py, Pillow, libsndfile, onnxruntime, gguf, tokenizers, torch, transformers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyarrow pillow soundfile numpy onnxruntime gguf tokenizers h5py
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install transformers
+      - name: Reference files from pyarrow / Pillow / soundfile
+        run: python scripts/interop.py write-reference "$RUNNER_TEMP/ref"
+      - name: DSML reads the references and writes its own files
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          DSML_INTEROP_REF_DIR="$RUNNER_TEMP/ref" DSML_INTEROP_DIR="$RUNNER_TEMP/out" \
+            cargo test -p dsml-data -p dsml-vision -p dsml-audio -p dsml-serialization -p dsml-nlp -p dsml-llm --test interop
+          DSML_INTEROP_DIR="$RUNNER_TEMP/out" cargo test -p dsml --test onnx_interop
+      - name: Reference libraries read DSML's files
+        run: python scripts/interop.py check-dsml "$RUNNER_TEMP/out"
+      - name: Format readers (Parquet, ORC, Arrow, HDF5) and codecs (Brotli, Zstandard, LZ4)
+        run: |
+          python scripts/formats.py "$RUNNER_TEMP/formats"
+          DSML_FORMAT_DIR="$RUNNER_TEMP/formats" cargo test -p dsml-core --test codec_interop
+          DSML_FORMAT_DIR="$RUNNER_TEMP/formats" cargo test -p dsml-data --test formats
+      - name: ONNX import interpreter against onnxruntime (113 operator cases)
+        run: |
+          DSML_ONNX_OPS_DIR="$RUNNER_TEMP/onnxops" cargo test -p dsml-serialization --test onnx_ops
+          python scripts/onnx_ops_check.py "$RUNNER_TEMP/onnxops"
+      - name: GGUF K-quants and I-quants against gguf-py
+        run: |
+          python scripts/gguf_ref.py "$RUNNER_TEMP/gguf"
+          DSML_GGUF_DIR="$RUNNER_TEMP/gguf" cargo test -p dsml-serialization --test gguf_quants -- --nocapture
+      - name: MP3 and Ogg Vorbis decoders against libsndfile (libvorbis, mpg123)
+        run: |
+          python scripts/audio_ref.py "$RUNNER_TEMP/audio"
+          DSML_AUDIO_REF_DIR="$RUNNER_TEMP/audio" cargo test -p dsml-audio --test codecs -- --nocapture
+
+  bindings:
+    name: pyo3 bindings (dsml_native, NumPy buffer path)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install maturin numpy
+      - run: maturin build --release --out dist
+        working-directory: bindings/dsml-python
+      - run: pip install bindings/dsml-python/dist/*.whl
+      - run: cargo build --release -p dsml --bin dsml
+      - name: Python tests in native mode
+        run: python -m unittest discover -s python/tests -v
+
+  gpu:
+    name: dsml-gpu (wgpu, software Vulkan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # lavapipe gives wgpu a software Vulkan adapter, so the kernels really run in CI.
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: cargo fmt --check
+        working-directory: bindings/dsml-gpu
+      - run: cargo clippy --release --all-targets -- -D warnings
+        working-directory: bindings/dsml-gpu
+      - run: cargo test --release -- --nocapture
+        working-directory: bindings/dsml-gpu
+
+  security:
+    name: Security checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Forbid unsafe outside the audited allow-list
+        run: |
+          # audited allow-list: AVX2 kernels (runtime-detected) and the tracking GlobalAlloc
+          if grep -rln "unsafe" crates --include=*.rs | grep -v -e "crates/dsml-core/src/simd.rs" -e "crates/dsml-observability/src/alloc.rs"; then
+            echo "unsafe code found outside the audited allow-list"; exit 1; fi
+      - name: No third-party crates in the main workspace
+        run: |
+          if grep -n 'source = "registry' Cargo.lock; then echo "registry dependency found"; exit 1; fi

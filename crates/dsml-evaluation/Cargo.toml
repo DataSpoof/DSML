@@ -1,0 +1,16 @@
+[package]
+name = "dsml-evaluation"
+description = "DSML evaluation & explainability: classification, regression, clustering, ranking, NLP, image and generative metrics; calibration, fairness, drift monitoring; permutation importance, PDP/ICE, SHAP, LIME, counterfactuals; model reliability score and comparison."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+dsml-numerical.workspace = true
+
+[lints]
+workspace = true

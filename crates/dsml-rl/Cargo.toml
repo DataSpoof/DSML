@@ -1,0 +1,18 @@
+[package]
+name = "dsml-rl"
+description = "DSML reinforcement learning: environments (GridWorld, CartPole, bandits), bandit algorithms, dynamic programming, Q-learning, SARSA, REINFORCE with baseline and DQN with experience replay."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-tensor.workspace = true
+dsml-deep.workspace = true
+
+[lints]
+workspace = true

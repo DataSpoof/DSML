@@ -1,0 +1,15 @@
+[package]
+name = "dsml-numerical"
+description = "DSML numerical engine: linear algebra (LU, QR, Cholesky, eigen, SVD), statistics, distributions, hypothesis tests, integration, differentiation (incl. forward-mode AD), root finding, optimization and FFT."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+
+[lints]
+workspace = true

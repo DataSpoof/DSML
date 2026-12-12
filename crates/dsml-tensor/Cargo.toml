@@ -1,0 +1,15 @@
+[package]
+name = "dsml-tensor"
+description = "DSML tensors: n-dimensional f32 arrays with broadcasting and a tape-based reverse-mode automatic differentiation engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+
+[lints]
+workspace = true

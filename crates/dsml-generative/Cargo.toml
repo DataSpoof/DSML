@@ -1,0 +1,18 @@
+[package]
+name = "dsml-generative"
+description = "DSML generative models: variational autoencoders, generative adversarial networks, denoising diffusion (DDPM) and smoothed n-gram language models."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-tensor.workspace = true
+dsml-deep.workspace = true
+
+[lints]
+workspace = true

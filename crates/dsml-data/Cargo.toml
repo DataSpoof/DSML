@@ -1,0 +1,16 @@
+[package]
+name = "dsml-data"
+description = "DSML data engineering: CSV/JSON-lines IO with streaming chunks, typed DataFrame, schema validation, Dataset Doctor, leakage detection, train/test splitting, SMOTE and synthetic dataset generators."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+dsml-numerical.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,1421 @@
+//! Clustering: KMeans (k-means++ / Lloyd, parallel), MiniBatchKMeans, DBSCAN,
+//! HDBSCAN, OPTICS, MeanShift, Agglomerative (ward / complete / average / single),
+//! Spectral clustering, Birch, Gaussian mixtures (EM) and Affinity Propagation.
+
+use crate::neighbors::NearestNeighbors;
+use dsml_core::matrix::{euclidean, sq_euclidean};
+use dsml_core::parallel::{default_threads, par_range};
+use dsml_core::{Clusterer, DsmlError, Matrix, Result, Rng};
+
+fn check(x: &Matrix) -> Result<()> {
+    if x.nrows() == 0 {
+        return Err(DsmlError::invalid("clustering needs at least one sample"));
+    }
+    dsml_core::validation::check_finite(x, "X")
+}
+
+fn nearest(c: &Matrix, row: &[f64]) -> (usize, f64) {
+    let mut best = (0, f64::INFINITY);
+    for k in 0..c.nrows() {
+        let d = sq_euclidean(row, c.row(k));
+        if d < best.1 {
+            best = (k, d);
+        }
+    }
+    best
+}
+
+fn kmeans_pp(x: &Matrix, k: usize, rng: &mut Rng) -> Matrix {
+    let n = x.nrows();
+    let mut c = Matrix::zeros(k, x.ncols());
+    c.row_mut(0).copy_from_slice(x.row(rng.gen_range(n)));
+    let mut d2: Vec<f64> = x.rows_iter().map(|r| sq_euclidean(r, c.row(0))).collect();
+    for i in 1..k {
+        let s: f64 = d2.iter().sum();
+        let pick = if s > 0.0 {
+            rng.weighted_index(&d2)
+        } else {
+            rng.gen_range(n)
+        };
+        c.row_mut(i).copy_from_slice(x.row(pick));
+        for (j, r) in x.rows_iter().enumerate() {
+            d2[j] = d2[j].min(sq_euclidean(r, c.row(i)));
+        }
+    }
+    c
+}
+
+// ================================================================ KMeans
+/// K-means clustering.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct KMeans {
+    pub n_clusters: usize,
+    pub n_init: usize,
+    pub max_iter: usize,
+    pub tol: f64,
+    pub random_state: Option<u64>,
+    pub cluster_centers_: Matrix,
+    pub inertia_: f64,
+    pub n_iter_: usize,
+}
+impl KMeans {
+    pub fn new(n_clusters: usize) -> Self {
+        KMeans {
+            n_clusters,
+            n_init: 10,
+            max_iter: 300,
+            tol: 1e-4,
+            random_state: Some(0),
+            cluster_centers_: Matrix::zeros(0, 0),
+            inertia_: 0.0,
+            n_iter_: 0,
+        }
+    }
+    pub fn fit(&mut self, x: &Matrix) -> Result<()> {
+        check(x)?;
+        if self.n_clusters == 0 || self.n_clusters > x.nrows() {
+            return Err(DsmlError::param(
+                "n_clusters",
+                format!("must be in [1, n_samples={}]", x.nrows()),
+            ));
+        }
+        let base = Rng::from_option(self.random_state);
+        let threads = if x.nrows() * self.n_clusters > 50_000 {
+            default_threads()
+        } else {
+            1
+        };
+        let mut best: Option<(Matrix, f64, usize)> = None;
+        for run in 0..self.n_init.max(1) {
+            let mut rng = base.fork(run as u64);
+            let mut c = kmeans_pp(x, self.n_clusters, &mut rng);
+            let mut it = 0;
+            let mut inertia = 0.0;
+            while it < self.max_iter {
+                it += 1;
+                let assign: Vec<(usize, f64)> =
+                    par_range(x.nrows(), threads, |i| nearest(&c, x.row(i)));
+                inertia = assign.iter().map(|a| a.1).sum();
+                let mut nc = Matrix::zeros(c.nrows(), c.ncols());
+                let mut cnt = vec![0.0; c.nrows()];
+                for (i, (k, _)) in assign.iter().enumerate() {
+                    cnt[*k] += 1.0;
+                    for (v, xv) in nc.row_mut(*k).iter_mut().zip(x.row(i)) {
+                        *v += xv;
+                    }
+                }
+                for k in 0..c.nrows() {
+                    if cnt[k] > 0.0 {
+                        nc.row_mut(k).iter_mut().for_each(|v| *v /= cnt[k]);
+                    } else {
+                        // empty cluster: re-seed at the farthest point
+                        let far = assign
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).expect("finite"))
+                            .map(|v| v.0)
+                            .expect("non-empty");
+                        nc.row_mut(k).copy_from_slice(x.row(far));
+                    }
+                }
+                let shift: f64 = (0..c.nrows())
+                    .map(|k| sq_euclidean(c.row(k), nc.row(k)))
+                    .sum();
+                c = nc;
+                if shift
+                    <= self.tol * x.col_stds().iter().map(|s| s * s).sum::<f64>() / x.ncols() as f64
+                {
+                    break;
+                }
+            }
+            if best.as_ref().map(|b| inertia < b.1).unwrap_or(true) {
+                best = Some((c, inertia, it));
+            }
+        }
+        let (c, i, it) = best.expect("n_init >= 1");
+        self.cluster_centers_ = c;
+        self.inertia_ = i;
+        self.n_iter_ = it;
+        Ok(())
+    }
+    /// Distances to every centre (the `transform` of sklearn).
+    pub fn transform(&self, x: &Matrix) -> Matrix {
+        Matrix::from_fn(x.nrows(), self.cluster_centers_.nrows(), |r, k| {
+            euclidean(x.row(r), self.cluster_centers_.row(k))
+        })
+    }
+}
+impl Clusterer for KMeans {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "KMeans"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        self.fit(x)?;
+        self.predict(x)
+    }
+    fn predict(&self, x: &Matrix) -> Result<Vec<i64>> {
+        if self.cluster_centers_.nrows() == 0 {
+            return Err(DsmlError::not_fitted("KMeans"));
+        }
+        if x.ncols() != self.cluster_centers_.ncols() {
+            return Err(DsmlError::shape(
+                "KMeans.predict",
+                self.cluster_centers_.ncols(),
+                x.ncols(),
+            ));
+        }
+        Ok(x.rows_iter()
+            .map(|r| nearest(&self.cluster_centers_, r).0 as i64)
+            .collect())
+    }
+}
+
+/// Mini-batch K-means (scales to large / streaming data; supports `partial_fit`).
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct MiniBatchKMeans {
+    pub n_clusters: usize,
+    pub batch_size: usize,
+    pub max_iter: usize,
+    pub random_state: Option<u64>,
+    pub cluster_centers_: Matrix,
+    counts: Vec<f64>,
+    rng: Rng,
+}
+impl MiniBatchKMeans {
+    pub fn new(n_clusters: usize) -> Self {
+        MiniBatchKMeans {
+            n_clusters,
+            batch_size: 1024,
+            max_iter: 100,
+            random_state: Some(0),
+            cluster_centers_: Matrix::zeros(0, 0),
+            counts: vec![],
+            rng: Rng::new(0),
+        }
+    }
+    pub fn partial_fit(&mut self, batch: &Matrix) -> Result<()> {
+        check(batch)?;
+        if self.cluster_centers_.nrows() == 0 {
+            self.rng = Rng::from_option(self.random_state);
+            if batch.nrows() < self.n_clusters {
+                return Err(DsmlError::invalid(
+                    "first batch must contain at least n_clusters samples",
+                ));
+            }
+            self.cluster_centers_ = kmeans_pp(batch, self.n_clusters, &mut self.rng);
+            self.counts = vec![0.0; self.n_clusters];
+        }
+        for r in batch.rows_iter() {
+            let (k, _) = nearest(&self.cluster_centers_, r);
+            self.counts[k] += 1.0;
+            let eta = 1.0 / self.counts[k];
+            for (c, v) in self.cluster_centers_.row_mut(k).iter_mut().zip(r) {
+                *c += eta * (v - *c);
+            }
+        }
+        Ok(())
+    }
+    pub fn fit(&mut self, x: &Matrix) -> Result<()> {
+        self.cluster_centers_ = Matrix::zeros(0, 0);
+        let mut rng = Rng::from_option(self.random_state);
+        for _ in 0..self.max_iter {
+            let idx = rng.sample_without_replacement(x.nrows(), self.batch_size.min(x.nrows()));
+            self.partial_fit(&x.select_rows(&idx))?;
+        }
+        Ok(())
+    }
+}
+impl Clusterer for MiniBatchKMeans {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "MiniBatchKMeans"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        self.fit(x)?;
+        self.predict(x)
+    }
+    fn predict(&self, x: &Matrix) -> Result<Vec<i64>> {
+        if self.cluster_centers_.nrows() == 0 {
+            return Err(DsmlError::not_fitted("MiniBatchKMeans"));
+        }
+        Ok(x.rows_iter()
+            .map(|r| nearest(&self.cluster_centers_, r).0 as i64)
+            .collect())
+    }
+}
+
+// ================================================================ DBSCAN
+/// Density-based clustering; label −1 = noise.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct Dbscan {
+    pub eps: f64,
+    pub min_samples: usize,
+    pub metric: String,
+    pub core_sample_indices_: Vec<usize>,
+}
+impl Dbscan {
+    pub fn new(eps: f64, min_samples: usize) -> Self {
+        Dbscan {
+            eps,
+            min_samples,
+            metric: "euclidean".into(),
+            core_sample_indices_: vec![],
+        }
+    }
+}
+impl Clusterer for Dbscan {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "DBSCAN"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        let mut nn = NearestNeighbors::new(&self.metric);
+        nn.fit(x)?;
+        let neigh: Vec<Vec<usize>> = nn
+            .radius_neighbors(x, self.eps)
+            .into_iter()
+            .map(|v| v.into_iter().map(|p| p.1).collect())
+            .collect();
+        let core: Vec<bool> = neigh.iter().map(|v| v.len() >= self.min_samples).collect();
+        let n = x.nrows();
+        let mut labels = vec![-1i64; n];
+        let mut cid = 0i64;
+        for i in 0..n {
+            if labels[i] != -1 || !core[i] {
+                continue;
+            }
+            labels[i] = cid;
+            let mut stack = vec![i];
+            while let Some(p) = stack.pop() {
+                if !core[p] {
+                    continue;
+                }
+                for &q in &neigh[p] {
+                    if labels[q] == -1 {
+                        labels[q] = cid;
+                        stack.push(q);
+                    }
+                }
+            }
+            cid += 1;
+        }
+        self.core_sample_indices_ = (0..n).filter(|&i| core[i]).collect();
+        Ok(labels)
+    }
+}
+
+// ================================================================ OPTICS
+/// OPTICS ordering with DBSCAN-style cluster extraction at `eps_extract`
+/// (or automatic xi-free extraction using the median reachability when None).
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct Optics {
+    pub min_samples: usize,
+    pub max_eps: f64,
+    pub eps_extract: Option<f64>,
+    pub reachability_: Vec<f64>,
+    pub ordering_: Vec<usize>,
+    pub core_distances_: Vec<f64>,
+}
+impl Optics {
+    pub fn new(min_samples: usize) -> Self {
+        Optics {
+            min_samples,
+            max_eps: f64::INFINITY,
+            eps_extract: None,
+            reachability_: vec![],
+            ordering_: vec![],
+            core_distances_: vec![],
+        }
+    }
+}
+impl Clusterer for Optics {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "OPTICS"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        let n = x.nrows();
+        let mut nn = NearestNeighbors::new("euclidean");
+        nn.fit(x)?;
+        let k = self.min_samples.clamp(1, n);
+        let core: Vec<f64> = nn
+            .kneighbors(x, k, false)?
+            .iter()
+            .map(|v| v.last().map(|p| p.0).unwrap_or(0.0))
+            .map(|d| if d <= self.max_eps { d } else { f64::INFINITY })
+            .collect();
+        let mut reach = vec![f64::INFINITY; n];
+        let mut done = vec![false; n];
+        let mut order = Vec::with_capacity(n);
+        for start in 0..n {
+            if done[start] {
+                continue;
+            }
+            // seeds as a simple priority list (O(n²) overall, fine for moderate n)
+            let mut seeds: Vec<usize> = vec![start];
+            while !seeds.is_empty() {
+                let (pos, _) = seeds
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| reach[*a.1].partial_cmp(&reach[*b.1]).expect("comparable"))
+                    .expect("non-empty");
+                let p = seeds.swap_remove(pos);
+                if done[p] {
+                    continue;
+                }
+                done[p] = true;
+                order.push(p);
+                if core[p].is_infinite() {
+                    continue;
+                }
+                for q in 0..n {
+                    if done[q] {
+                        continue;
+                    }
+                    let d = euclidean(x.row(p), x.row(q));
+                    if d > self.max_eps {
+                        continue;
+                    }
+                    let nr = core[p].max(d);
+                    if nr < reach[q] {
+                        reach[q] = nr;
+                        if !seeds.contains(&q) {
+                            seeds.push(q);
+                        }
+                    }
+                }
+            }
+        }
+        let eps = self.eps_extract.unwrap_or_else(|| {
+            let mut finite: Vec<f64> = reach.iter().cloned().filter(|v| v.is_finite()).collect();
+            if finite.is_empty() {
+                0.0
+            } else {
+                finite.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+                finite[(finite.len() * 9 / 10).min(finite.len() - 1)]
+            }
+        });
+        let mut labels = vec![-1i64; n];
+        let mut cid = -1i64;
+        for &p in &order {
+            if reach[p] > eps {
+                if core[p] <= eps {
+                    cid += 1;
+                    labels[p] = cid;
+                }
+            } else if cid >= 0 {
+                labels[p] = cid;
+            }
+        }
+        self.reachability_ = reach;
+        self.ordering_ = order;
+        self.core_distances_ = core;
+        Ok(labels)
+    }
+}
+
+// ================================================================ HDBSCAN
+/// Hierarchical DBSCAN: mutual-reachability MST → condensed tree → excess-of-mass
+/// cluster selection. Label −1 = noise.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct Hdbscan {
+    pub min_cluster_size: usize,
+    pub min_samples: Option<usize>,
+    pub probabilities_: Vec<f64>,
+}
+impl Hdbscan {
+    pub fn new(min_cluster_size: usize) -> Self {
+        Hdbscan {
+            min_cluster_size,
+            min_samples: None,
+            probabilities_: vec![],
+        }
+    }
+}
+impl Clusterer for Hdbscan {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "HDBSCAN"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        let n = x.nrows();
+        let mcs = self.min_cluster_size.max(2);
+        if n < mcs {
+            self.probabilities_ = vec![0.0; n];
+            return Ok(vec![-1; n]);
+        }
+        let ms = self.min_samples.unwrap_or(mcs).clamp(1, n);
+        let mut nn = NearestNeighbors::new("euclidean");
+        nn.fit(x)?;
+        let core: Vec<f64> = nn
+            .kneighbors(x, ms, false)?
+            .iter()
+            .map(|v| v.last().map(|p| p.0).unwrap_or(0.0))
+            .collect();
+        let mreach = |a: usize, b: usize| core[a].max(core[b]).max(euclidean(x.row(a), x.row(b)));
+        // Prim's MST on the dense mutual-reachability graph
+        let mut in_tree = vec![false; n];
+        let mut dist = vec![f64::INFINITY; n];
+        let mut parent = vec![0usize; n];
+        let mut edges: Vec<(f64, usize, usize)> = Vec::with_capacity(n - 1);
+        let mut cur = 0;
+        in_tree[0] = true;
+        for _ in 1..n {
+            for j in 0..n {
+                if !in_tree[j] {
+                    let d = mreach(cur, j);
+                    if d < dist[j] {
+                        dist[j] = d;
+                        parent[j] = cur;
+                    }
+                }
+            }
+            let (nxt, _) = (0..n)
+                .filter(|&j| !in_tree[j])
+                .map(|j| (j, dist[j]))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).expect("finite"))
+                .expect("remaining");
+            in_tree[nxt] = true;
+            edges.push((dist[nxt], parent[nxt], nxt));
+            cur = nxt;
+        }
+        edges.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite"));
+        // single-linkage dendrogram via union-find: nodes n.. are merges
+        let mut uf: Vec<usize> = (0..2 * n).collect();
+        fn find(uf: &mut [usize], mut i: usize) -> usize {
+            while uf[i] != i {
+                uf[i] = uf[uf[i]];
+                i = uf[i];
+            }
+            i
+        }
+        let mut children: Vec<(usize, usize, f64)> = Vec::with_capacity(n - 1); // for node n+i
+        let mut size = vec![1usize; 2 * n];
+        for (i, (d, a, b)) in edges.iter().enumerate() {
+            let (ra, rb) = (find(&mut uf, *a), find(&mut uf, *b));
+            let node = n + i;
+            uf[ra] = node;
+            uf[rb] = node;
+            size[node] = size[ra] + size[rb];
+            children.push((ra, rb, *d));
+        }
+        let root = 2 * n - 2;
+        // condensed tree: walk top-down; lambda = 1/distance
+        #[derive(Clone, dsml_derive::State)]
+        #[allow(dead_code)]
+        struct Cl {
+            parent: Option<usize>,
+            birth: f64,
+            stability: f64,
+            children: Vec<usize>,
+            points: Vec<(usize, f64)>,
+        }
+        let mut clusters: Vec<Cl> = vec![Cl {
+            parent: None,
+            birth: 0.0,
+            stability: 0.0,
+            children: vec![],
+            points: vec![],
+        }];
+        let leaves_of = |node: usize, children: &[(usize, usize, f64)]| -> Vec<usize> {
+            let mut out = vec![];
+            let mut st = vec![node];
+            while let Some(v) = st.pop() {
+                if v < n {
+                    out.push(v)
+                } else {
+                    let (a, b, _) = children[v - n];
+                    st.push(a);
+                    st.push(b)
+                }
+            }
+            out
+        };
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)]; // (dendrogram node, cluster id)
+        while let Some((node, cid)) = stack.pop() {
+            if node < n {
+                clusters[cid].points.push((node, f64::INFINITY));
+                continue;
+            }
+            let (a, b, d) = children[node - n];
+            let lambda = if d > 0.0 { 1.0 / d } else { f64::INFINITY };
+            let (sa, sb) = (size[a], size[b]);
+            match (sa >= mcs, sb >= mcs) {
+                (true, true) => {
+                    for child in [a, b] {
+                        let id = clusters.len();
+                        clusters.push(Cl {
+                            parent: Some(cid),
+                            birth: lambda,
+                            stability: 0.0,
+                            children: vec![],
+                            points: vec![],
+                        });
+                        clusters[cid].children.push(id);
+                        stack.push((child, id));
+                    }
+                }
+                (true, false) | (false, true) => {
+                    let (big, small) = if sa >= mcs { (a, b) } else { (b, a) };
+                    for p in leaves_of(small, &children) {
+                        clusters[cid].points.push((p, lambda));
+                    }
+                    stack.push((big, cid));
+                }
+                (false, false) => {
+                    for p in leaves_of(node, &children) {
+                        clusters[cid].points.push((p, lambda));
+                    }
+                }
+            }
+        }
+        // stability = Σ (λ_p − λ_birth) for points; children births also count
+        for c in 0..clusters.len() {
+            let birth = clusters[c].birth;
+            let mut s: f64 = clusters[c]
+                .points
+                .iter()
+                .map(|(_, l)| (l.min(1e12) - birth).max(0.0))
+                .sum();
+            for &ch in &clusters[c].children.clone() {
+                s +=
+                    size_of(&clusters, ch) as f64 * (clusters[ch].birth.min(1e12) - birth).max(0.0);
+            }
+            clusters[c].stability = s;
+        }
+        fn size_of<C: HasPoints>(cl: &[C], c: usize) -> usize {
+            cl[c].n_points() + cl[c].kids().iter().map(|&k| size_of(cl, k)).sum::<usize>()
+        }
+        trait HasPoints {
+            fn n_points(&self) -> usize;
+            fn kids(&self) -> &[usize];
+        }
+        impl HasPoints for Cl {
+            fn n_points(&self) -> usize {
+                self.points.len()
+            }
+            fn kids(&self) -> &[usize] {
+                &self.children
+            }
+        }
+        // EOM selection bottom-up (root excluded unless it is the only cluster)
+        let m = clusters.len();
+        let mut selected = vec![false; m];
+        let mut best_stab = vec![0.0; m];
+        for c in (0..m).rev() {
+            let child_sum: f64 = clusters[c].children.iter().map(|&k| best_stab[k]).sum();
+            if clusters[c].children.is_empty() || clusters[c].stability >= child_sum {
+                best_stab[c] = clusters[c].stability;
+                selected[c] = true;
+                let mut st = clusters[c].children.clone();
+                while let Some(k) = st.pop() {
+                    selected[k] = false;
+                    st.extend(clusters[k].children.iter().cloned());
+                }
+            } else {
+                best_stab[c] = child_sum;
+            }
+        }
+        if m > 1 {
+            selected[0] = false;
+            if !selected.iter().any(|s| *s) {
+                for &k in &clusters[0].children {
+                    selected[k] = true;
+                }
+            }
+        }
+        let mut labels = vec![-1i64; n];
+        let mut probs = vec![0.0; n];
+        let mut next = 0i64;
+        for c in 0..m {
+            if !selected[c] {
+                continue;
+            }
+            let mut members: Vec<(usize, f64)> = Vec::new();
+            let mut st = vec![c];
+            while let Some(k) = st.pop() {
+                members.extend(clusters[k].points.iter().cloned());
+                st.extend(clusters[k].children.iter().cloned());
+            }
+            let maxl = members.iter().map(|p| p.1.min(1e12)).fold(0.0, f64::max);
+            for (p, l) in members {
+                labels[p] = next;
+                probs[p] = if maxl > 0.0 {
+                    (l.min(1e12) / maxl).min(1.0)
+                } else {
+                    1.0
+                };
+            }
+            next += 1;
+        }
+        self.probabilities_ = probs;
+        Ok(labels)
+    }
+}
+
+// ================================================================ MeanShift
+/// Mean shift with a flat kernel; bandwidth estimated from the 30% neighbour quantile.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct MeanShift {
+    pub bandwidth: Option<f64>,
+    pub max_iter: usize,
+    pub cluster_centers_: Matrix,
+}
+impl Default for MeanShift {
+    fn default() -> Self {
+        MeanShift {
+            bandwidth: None,
+            max_iter: 300,
+            cluster_centers_: Matrix::zeros(0, 0),
+        }
+    }
+}
+/// Bandwidth estimate (mean distance to the quantile·n-th neighbour).
+pub fn estimate_bandwidth(x: &Matrix, quantile: f64) -> Result<f64> {
+    let mut nn = NearestNeighbors::new("euclidean");
+    nn.fit(x)?;
+    let k = ((x.nrows() as f64 * quantile) as usize).clamp(1, x.nrows());
+    let d = nn.kneighbors(x, k, false)?;
+    Ok(d.iter()
+        .map(|v| v.last().map(|p| p.0).unwrap_or(0.0))
+        .sum::<f64>()
+        / x.nrows() as f64)
+}
+impl Clusterer for MeanShift {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "MeanShift"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        let bw = match self.bandwidth {
+            Some(b) => b,
+            None => estimate_bandwidth(x, 0.3)?.max(1e-12),
+        };
+        let mut nn = NearestNeighbors::new("euclidean");
+        nn.fit(x)?;
+        let threads = default_threads();
+        let modes: Vec<(Vec<f64>, usize)> = par_range(x.nrows(), threads, |i| {
+            let mut c = x.row(i).to_vec();
+            let mut cnt = 0;
+            for _ in 0..self.max_iter {
+                let nb = nn.radius_neighbors(&Matrix::row_vector(&c), bw).remove(0);
+                if nb.is_empty() {
+                    break;
+                }
+                cnt = nb.len();
+                let mut m = vec![0.0; c.len()];
+                for (_, j) in &nb {
+                    for (a, b) in m.iter_mut().zip(x.row(*j)) {
+                        *a += b;
+                    }
+                }
+                m.iter_mut().for_each(|v| *v /= nb.len() as f64);
+                let shift = euclidean(&m, &c);
+                c = m;
+                if shift < 1e-3 * bw {
+                    break;
+                }
+            }
+            (c, cnt)
+        });
+        let mut sorted = modes;
+        sorted.sort_by_key(|e| std::cmp::Reverse(e.1));
+        let mut centers: Vec<Vec<f64>> = Vec::new();
+        for (m, _) in sorted {
+            if !centers.iter().any(|c| euclidean(c, &m) < bw) {
+                centers.push(m);
+            }
+        }
+        self.cluster_centers_ = Matrix::from_rows(centers)?;
+        Ok(x.rows_iter()
+            .map(|r| nearest(&self.cluster_centers_, r).0 as i64)
+            .collect())
+    }
+    fn predict(&self, x: &Matrix) -> Result<Vec<i64>> {
+        if self.cluster_centers_.nrows() == 0 {
+            return Err(DsmlError::not_fitted("MeanShift"));
+        }
+        Ok(x.rows_iter()
+            .map(|r| nearest(&self.cluster_centers_, r).0 as i64)
+            .collect())
+    }
+}
+
+// ================================================================ Agglomerative
+/// Hierarchical agglomerative clustering via the Lance–Williams update.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct AgglomerativeClustering {
+    pub n_clusters: Option<usize>,
+    pub distance_threshold: Option<f64>,
+    pub linkage: String,
+    /// (cluster a, cluster b, distance, size) merges — SciPy-style linkage matrix.
+    pub children_: Vec<(usize, usize, f64, usize)>,
+}
+impl AgglomerativeClustering {
+    pub fn new(n_clusters: usize, linkage: &str) -> Self {
+        AgglomerativeClustering {
+            n_clusters: Some(n_clusters),
+            distance_threshold: None,
+            linkage: linkage.into(),
+            children_: vec![],
+        }
+    }
+}
+impl Clusterer for AgglomerativeClustering {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "AgglomerativeClustering"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        let n = x.nrows();
+        if n > 20_000 {
+            return Err(DsmlError::resource("AgglomerativeClustering uses O(n²) memory; n > 20000 — use Birch or MiniBatchKMeans"));
+        }
+        let ward = self.linkage == "ward";
+        let mut d = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            for j in i + 1..n {
+                let v = if ward {
+                    sq_euclidean(x.row(i), x.row(j))
+                } else {
+                    euclidean(x.row(i), x.row(j))
+                };
+                d[i][j] = v;
+                d[j][i] = v;
+            }
+        }
+        let mut active: Vec<bool> = vec![true; n];
+        let mut size = vec![1usize; n];
+        let mut id: Vec<usize> = (0..n).collect(); // current dendrogram id of slot
+        let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let target = self.n_clusters.unwrap_or(1).max(1);
+        let mut n_active = n;
+        self.children_.clear();
+        let mut labels_at_target: Option<Vec<Vec<usize>>> = None;
+        while n_active > 1 {
+            if self.distance_threshold.is_none() && n_active <= target {
+                break;
+            }
+            let mut best = (f64::INFINITY, 0, 0);
+            for i in 0..n {
+                if !active[i] {
+                    continue;
+                }
+                for j in i + 1..n {
+                    if active[j] && d[i][j] < best.0 {
+                        best = (d[i][j], i, j);
+                    }
+                }
+            }
+            let (dist, a, b) = best;
+            let merge_dist = if ward { dist.sqrt() } else { dist };
+            if let Some(t) = self.distance_threshold {
+                if merge_dist > t {
+                    break;
+                }
+            }
+            for k in 0..n {
+                if !active[k] || k == a || k == b {
+                    continue;
+                }
+                let (na, nb, nk) = (size[a] as f64, size[b] as f64, size[k] as f64);
+                let nv = match self.linkage.as_str() {
+                    "single" => d[a][k].min(d[b][k]),
+                    "complete" => d[a][k].max(d[b][k]),
+                    "average" => (na * d[a][k] + nb * d[b][k]) / (na + nb),
+                    _ => {
+                        ((na + nk) * d[a][k] + (nb + nk) * d[b][k] - nk * d[a][b]) / (na + nb + nk)
+                    }
+                };
+                d[a][k] = nv;
+                d[k][a] = nv;
+            }
+            active[b] = false;
+            size[a] += size[b];
+            let mb = std::mem::take(&mut members[b]);
+            members[a].extend(mb);
+            self.children_.push((id[a], id[b], merge_dist, size[a]));
+            id[a] = n + self.children_.len() - 1;
+            n_active -= 1;
+            if n_active == target && labels_at_target.is_none() {
+                labels_at_target = Some(
+                    (0..n)
+                        .filter(|&i| active[i])
+                        .map(|i| members[i].clone())
+                        .collect(),
+                );
+            }
+        }
+        let groups = labels_at_target
+            .filter(|_| self.distance_threshold.is_none())
+            .unwrap_or_else(|| {
+                (0..n)
+                    .filter(|&i| active[i])
+                    .map(|i| members[i].clone())
+                    .collect()
+            });
+        let mut labels = vec![0i64; n];
+        for (c, g) in groups.iter().enumerate() {
+            for &p in g {
+                labels[p] = c as i64;
+            }
+        }
+        Ok(labels)
+    }
+}
+
+// ================================================================ Spectral
+/// Spectral clustering: RBF (or kNN) affinity → normalised Laplacian eigenvectors → k-means.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct SpectralClustering {
+    pub n_clusters: usize,
+    pub affinity: String,
+    pub gamma: f64,
+    pub n_neighbors: usize,
+    pub random_state: Option<u64>,
+}
+impl SpectralClustering {
+    pub fn new(n_clusters: usize) -> Self {
+        SpectralClustering {
+            n_clusters,
+            affinity: "rbf".into(),
+            gamma: 1.0,
+            n_neighbors: 10,
+            random_state: Some(0),
+        }
+    }
+}
+impl Clusterer for SpectralClustering {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "SpectralClustering"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        let n = x.nrows();
+        let mut w = Matrix::zeros(n, n);
+        if self.affinity == "nearest_neighbors" {
+            let mut nn = NearestNeighbors::new("euclidean");
+            nn.fit(x)?;
+            for (i, nb) in nn.kneighbors(x, self.n_neighbors, true)?.iter().enumerate() {
+                for (_, j) in nb {
+                    w.set(i, *j, 1.0);
+                    w.set(*j, i, 1.0);
+                }
+            }
+        } else {
+            for i in 0..n {
+                for j in i + 1..n {
+                    let v = (-self.gamma * sq_euclidean(x.row(i), x.row(j))).exp();
+                    w.set(i, j, v);
+                    w.set(j, i, v);
+                }
+            }
+        }
+        let deg: Vec<f64> = (0..n)
+            .map(|i| w.row(i).iter().sum::<f64>().max(1e-12))
+            .collect();
+        // M = D^-1/2 W D^-1/2; top-k eigenvectors
+        let m = Matrix::from_fn(n, n, |i, j| w.get(i, j) / (deg[i] * deg[j]).sqrt());
+        let (_, vecs) = dsml_numerical::linalg::eigh(&m)?;
+        let k = self.n_clusters.min(n);
+        let mut emb = vecs.select_cols(&(0..k).collect::<Vec<_>>());
+        for r in 0..n {
+            let norm = emb
+                .row(r)
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            emb.row_mut(r).iter_mut().for_each(|v| *v /= norm);
+        }
+        let mut km = KMeans::new(k);
+        km.random_state = self.random_state;
+        km.fit_predict(&emb)
+    }
+}
+
+// ================================================================ Birch
+/// BIRCH: builds clustering-feature (CF) subclusters with a radius `threshold`,
+/// then groups subcluster centroids with agglomerative clustering.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct Birch {
+    pub threshold: f64,
+    pub n_clusters: Option<usize>,
+    pub subcluster_centers_: Matrix,
+    subcluster_labels: Vec<i64>,
+}
+impl Birch {
+    pub fn new(threshold: f64, n_clusters: Option<usize>) -> Self {
+        Birch {
+            threshold,
+            n_clusters,
+            subcluster_centers_: Matrix::zeros(0, 0),
+            subcluster_labels: vec![],
+        }
+    }
+}
+impl Clusterer for Birch {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "Birch"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        // CF = (n, linear sum, squared sum)
+        let mut cfs: Vec<(f64, Vec<f64>, f64)> = Vec::new();
+        for r in x.rows_iter() {
+            let ss: f64 = r.iter().map(|v| v * v).sum();
+            let mut best: Option<(usize, f64)> = None;
+            for (i, (n, ls, _)) in cfs.iter().enumerate() {
+                let c: Vec<f64> = ls.iter().map(|v| v / n).collect();
+                let d = euclidean(&c, r);
+                if best.map(|b| d < b.1).unwrap_or(true) {
+                    best = Some((i, d));
+                }
+            }
+            let absorbed = best.map(|(i, _)| {
+                let (n, ls, s) = &cfs[i];
+                let (n2, s2) = (n + 1.0, s + ss);
+                let ls2: Vec<f64> = ls.iter().zip(r).map(|(a, b)| a + b).collect();
+                let radius = (s2 / n2 - ls2.iter().map(|v| (v / n2).powi(2)).sum::<f64>())
+                    .max(0.0)
+                    .sqrt();
+                (i, radius <= self.threshold, n2, ls2, s2)
+            });
+            match absorbed {
+                Some((i, true, n2, ls2, s2)) => cfs[i] = (n2, ls2, s2),
+                _ => cfs.push((1.0, r.to_vec(), ss)),
+            }
+        }
+        let centers = Matrix::from_rows(
+            cfs.iter()
+                .map(|(n, ls, _)| ls.iter().map(|v| v / n).collect())
+                .collect(),
+        )?;
+        self.subcluster_labels = match self.n_clusters {
+            Some(k) if k < centers.nrows() => {
+                AgglomerativeClustering::new(k, "ward").fit_predict(&centers)?
+            }
+            _ => (0..centers.nrows() as i64).collect(),
+        };
+        self.subcluster_centers_ = centers;
+        self.predict(x)
+    }
+    fn predict(&self, x: &Matrix) -> Result<Vec<i64>> {
+        if self.subcluster_centers_.nrows() == 0 {
+            return Err(DsmlError::not_fitted("Birch"));
+        }
+        Ok(x.rows_iter()
+            .map(|r| self.subcluster_labels[nearest(&self.subcluster_centers_, r).0])
+            .collect())
+    }
+}
+
+// ================================================================ Gaussian mixture
+/// Gaussian mixture model fitted by EM ("full" or "diag" covariances), with
+/// k-means initialisation, BIC/AIC and soft assignments.
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct GaussianMixture {
+    pub n_components: usize,
+    pub covariance_type: String,
+    pub max_iter: usize,
+    pub tol: f64,
+    pub reg_covar: f64,
+    pub random_state: Option<u64>,
+    pub weights_: Vec<f64>,
+    pub means_: Matrix,
+    pub covariances_: Vec<Matrix>,
+    pub converged_: bool,
+    pub lower_bound_: f64,
+    chol_inv: Vec<Matrix>,
+    log_det: Vec<f64>,
+}
+impl GaussianMixture {
+    pub fn new(n_components: usize) -> Self {
+        GaussianMixture {
+            n_components,
+            covariance_type: "full".into(),
+            max_iter: 200,
+            tol: 1e-4,
+            reg_covar: 1e-6,
+            random_state: Some(0),
+            weights_: vec![],
+            means_: Matrix::zeros(0, 0),
+            covariances_: vec![],
+            converged_: false,
+            lower_bound_: f64::NEG_INFINITY,
+            chol_inv: vec![],
+            log_det: vec![],
+        }
+    }
+    fn prepare(&mut self) -> Result<()> {
+        self.chol_inv.clear();
+        self.log_det.clear();
+        for c in &self.covariances_ {
+            let l = dsml_numerical::linalg::cholesky(c)?;
+            self.log_det
+                .push(2.0 * l.diag().iter().map(|v| v.ln()).sum::<f64>());
+            self.chol_inv.push(dsml_numerical::linalg::inverse(&l)?);
+        }
+        Ok(())
+    }
+    /// log p(x, component) per sample/component.
+    fn log_joint(&self, x: &Matrix) -> Matrix {
+        let d = x.ncols() as f64;
+        Matrix::from_fn(x.nrows(), self.n_components, |r, k| {
+            let diff: Vec<f64> = x
+                .row(r)
+                .iter()
+                .zip(self.means_.row(k))
+                .map(|(a, b)| a - b)
+                .collect();
+            let z = self.chol_inv[k].matvec(&diff).expect("shape");
+            let maha: f64 = z.iter().map(|v| v * v).sum();
+            self.weights_[k].max(1e-300).ln()
+                - 0.5 * (d * (2.0 * std::f64::consts::PI).ln() + self.log_det[k] + maha)
+        })
+    }
+    pub fn fit(&mut self, x: &Matrix) -> Result<()> {
+        check(x)?;
+        let (n, d) = x.shape();
+        let k = self.n_components;
+        if k == 0 || k > n {
+            return Err(DsmlError::param(
+                "n_components",
+                "must be in [1, n_samples]",
+            ));
+        }
+        let mut km = KMeans::new(k);
+        km.random_state = self.random_state;
+        km.n_init = 1;
+        let lab = km.fit_predict(x)?;
+        let mut resp = Matrix::from_fn(n, k, |i, c| if lab[i] as usize == c { 1.0 } else { 0.0 });
+        let mut prev = f64::NEG_INFINITY;
+        self.converged_ = false;
+        for _ in 0..self.max_iter {
+            // M step
+            let nk: Vec<f64> = (0..k)
+                .map(|c| resp.col(c).iter().sum::<f64>() + 1e-10)
+                .collect();
+            self.weights_ = nk.iter().map(|v| v / n as f64).collect();
+            self.means_ = Matrix::from_fn(k, d, |c, j| {
+                (0..n).map(|i| resp.get(i, c) * x.get(i, j)).sum::<f64>() / nk[c]
+            });
+            self.covariances_ = (0..k)
+                .map(|c| {
+                    let mut cov = Matrix::zeros(d, d);
+                    for i in 0..n {
+                        let r = resp.get(i, c);
+                        if r == 0.0 {
+                            continue;
+                        }
+                        for a in 0..d {
+                            let da = x.get(i, a) - self.means_.get(c, a);
+                            for b in a..d {
+                                if self.covariance_type == "diag" && a != b {
+                                    continue;
+                                }
+                                let v =
+                                    cov.get(a, b) + r * da * (x.get(i, b) - self.means_.get(c, b));
+                                cov.set(a, b, v);
+                            }
+                        }
+                    }
+                    for a in 0..d {
+                        for b in a..d {
+                            let v =
+                                cov.get(a, b) / nk[c] + if a == b { self.reg_covar } else { 0.0 };
+                            cov.set(a, b, v);
+                            cov.set(b, a, v);
+                        }
+                    }
+                    cov
+                })
+                .collect();
+            self.prepare()?;
+            // E step
+            let lj = self.log_joint(x);
+            let mut ll = 0.0;
+            for i in 0..n {
+                let lse = dsml_numerical::special::logsumexp(lj.row(i));
+                ll += lse;
+                for c in 0..k {
+                    resp.set(i, c, (lj.get(i, c) - lse).exp());
+                }
+            }
+            let lb = ll / n as f64;
+            self.lower_bound_ = lb;
+            if (lb - prev).abs() < self.tol {
+                self.converged_ = true;
+                break;
+            }
+            prev = lb;
+        }
+        Ok(())
+    }
+    pub fn predict_proba(&self, x: &Matrix) -> Result<Matrix> {
+        if self.chol_inv.is_empty() {
+            return Err(DsmlError::not_fitted("GaussianMixture"));
+        }
+        let mut lj = self.log_joint(x);
+        crate::common::softmax_rows(&mut lj);
+        Ok(lj)
+    }
+    /// Per-sample log-likelihood.
+    pub fn score_samples(&self, x: &Matrix) -> Result<Vec<f64>> {
+        if self.chol_inv.is_empty() {
+            return Err(DsmlError::not_fitted("GaussianMixture"));
+        }
+        let lj = self.log_joint(x);
+        Ok((0..x.nrows())
+            .map(|i| dsml_numerical::special::logsumexp(lj.row(i)))
+            .collect())
+    }
+    fn n_parameters(&self) -> f64 {
+        let d = self.means_.ncols() as f64;
+        let k = self.n_components as f64;
+        let cov = if self.covariance_type == "diag" {
+            k * d
+        } else {
+            k * d * (d + 1.0) / 2.0
+        };
+        cov + k * d + k - 1.0
+    }
+    pub fn bic(&self, x: &Matrix) -> Result<f64> {
+        let ll: f64 = self.score_samples(x)?.iter().sum();
+        Ok(-2.0 * ll + self.n_parameters() * (x.nrows() as f64).ln())
+    }
+    pub fn aic(&self, x: &Matrix) -> Result<f64> {
+        let ll: f64 = self.score_samples(x)?.iter().sum();
+        Ok(-2.0 * ll + 2.0 * self.n_parameters())
+    }
+    /// Draw samples from the fitted mixture.
+    pub fn sample(&self, n: usize, rng: &mut Rng) -> Result<Matrix> {
+        let d = self.means_.ncols();
+        let mut out = Matrix::zeros(n, d);
+        for i in 0..n {
+            let c = rng.weighted_index(&self.weights_);
+            let l = dsml_numerical::linalg::cholesky(&self.covariances_[c])?;
+            let z: Vec<f64> = (0..d).map(|_| rng.normal()).collect();
+            let v = l.matvec(&z)?;
+            for j in 0..d {
+                out.set(i, j, self.means_.get(c, j) + v[j]);
+            }
+        }
+        Ok(out)
+    }
+}
+impl Clusterer for GaussianMixture {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "GaussianMixture"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        self.fit(x)?;
+        self.predict(x)
+    }
+    fn predict(&self, x: &Matrix) -> Result<Vec<i64>> {
+        let p = self.predict_proba(x)?;
+        Ok((0..p.nrows())
+            .map(|r| crate::common::argmax(p.row(r)) as i64)
+            .collect())
+    }
+}
+
+// ================================================================ Affinity propagation
+/// Affinity propagation (exemplar-based; number of clusters chosen automatically).
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct AffinityPropagation {
+    pub damping: f64,
+    pub max_iter: usize,
+    pub preference: Option<f64>,
+    pub cluster_centers_indices_: Vec<usize>,
+}
+impl Default for AffinityPropagation {
+    fn default() -> Self {
+        AffinityPropagation {
+            damping: 0.5,
+            max_iter: 200,
+            preference: None,
+            cluster_centers_indices_: vec![],
+        }
+    }
+}
+impl Clusterer for AffinityPropagation {
+    dsml_core::state_methods!();
+    fn name(&self) -> &'static str {
+        "AffinityPropagation"
+    }
+    fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
+        check(x)?;
+        let n = x.nrows();
+        let mut s = Matrix::from_fn(n, n, |i, j| -sq_euclidean(x.row(i), x.row(j)));
+        let pref = self.preference.unwrap_or_else(|| {
+            let v: Vec<f64> = (0..n)
+                .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
+                .map(|(i, j)| s.get(i, j))
+                .collect();
+            if v.is_empty() {
+                0.0
+            } else {
+                dsml_numerical::stats::median(&v)
+            }
+        });
+        for i in 0..n {
+            s.set(i, i, pref);
+        }
+        let mut r = Matrix::zeros(n, n);
+        let mut a = Matrix::zeros(n, n);
+        let lam = self.damping;
+        for _ in 0..self.max_iter {
+            for i in 0..n {
+                let (mut m1, mut m2, mut arg) = (f64::NEG_INFINITY, f64::NEG_INFINITY, 0);
+                for k in 0..n {
+                    let v = a.get(i, k) + s.get(i, k);
+                    if v > m1 {
+                        m2 = m1;
+                        m1 = v;
+                        arg = k;
+                    } else if v > m2 {
+                        m2 = v;
+                    }
+                }
+                for k in 0..n {
+                    let nr = s.get(i, k) - if k == arg { m2 } else { m1 };
+                    r.set(i, k, lam * r.get(i, k) + (1.0 - lam) * nr);
+                }
+            }
+            for k in 0..n {
+                let sp: f64 = (0..n)
+                    .filter(|&i| i != k)
+                    .map(|i| r.get(i, k).max(0.0))
+                    .sum();
+                for i in 0..n {
+                    let na = if i == k {
+                        sp
+                    } else {
+                        (r.get(k, k) + sp - r.get(i, k).max(0.0)).min(0.0)
+                    };
+                    a.set(i, k, lam * a.get(i, k) + (1.0 - lam) * na);
+                }
+            }
+        }
+        let ex: Vec<usize> = (0..n)
+            .filter(|&k| r.get(k, k) + a.get(k, k) > 0.0)
+            .collect();
+        if ex.is_empty() {
+            self.cluster_centers_indices_ = vec![];
+            return Ok(vec![-1; n]);
+        }
+        let labels = (0..n)
+            .map(|i| {
+                if let Some(p) = ex.iter().position(|&e| e == i) {
+                    p as i64
+                } else {
+                    ex.iter()
+                        .enumerate()
+                        .max_by(|a, b| s.get(i, *a.1).partial_cmp(&s.get(i, *b.1)).expect("finite"))
+                        .map(|v| v.0 as i64)
+                        .expect("non-empty")
+                }
+            })
+            .collect();
+        self.cluster_centers_indices_ = ex;
+        Ok(labels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsml_evaluation::clustering::adjusted_rand_score;
+
+    fn blobs(seed: u64) -> (Matrix, Vec<i64>) {
+        let mut rng = Rng::new(seed);
+        let centers = [(0.0, 0.0), (6.0, 6.0), (0.0, 8.0)];
+        let mut rows = vec![];
+        let mut y = vec![];
+        for i in 0..150 {
+            let c = i % 3;
+            rows.push(vec![
+                centers[c].0 + 0.6 * rng.normal(),
+                centers[c].1 + 0.6 * rng.normal(),
+            ]);
+            y.push(c as i64);
+        }
+        (Matrix::from_rows(rows).unwrap(), y)
+    }
+
+    #[test]
+    fn all_clusterers_recover_blobs() {
+        let (x, y) = blobs(0);
+        let mut algos: Vec<Box<dyn Clusterer>> = vec![
+            Box::new(KMeans::new(3)),
+            Box::new(MiniBatchKMeans {
+                batch_size: 64,
+                ..MiniBatchKMeans::new(3)
+            }),
+            Box::new(Dbscan::new(1.2, 5)),
+            Box::new(Hdbscan::new(10)),
+            Box::new(Optics {
+                eps_extract: Some(1.5),
+                ..Optics::new(5)
+            }),
+            Box::new(MeanShift {
+                bandwidth: Some(2.5),
+                ..Default::default()
+            }),
+            Box::new(AgglomerativeClustering::new(3, "ward")),
+            Box::new(AgglomerativeClustering::new(3, "average")),
+            Box::new(AgglomerativeClustering::new(3, "complete")),
+            Box::new(SpectralClustering {
+                gamma: 0.5,
+                ..SpectralClustering::new(3)
+            }),
+            Box::new(Birch::new(1.0, Some(3))),
+            Box::new(GaussianMixture::new(3)),
+            Box::new(AffinityPropagation {
+                preference: Some(-50.0),
+                ..Default::default()
+            }),
+        ];
+        for a in algos.iter_mut() {
+            let l = a.fit_predict(&x).unwrap();
+            let ari = adjusted_rand_score(&y, &l).unwrap();
+            assert!(ari > 0.9, "{} ARI {ari}", a.name());
+        }
+        let mut gm = GaussianMixture::new(3);
+        gm.fit(&x).unwrap();
+        assert!(gm.bic(&x).unwrap() < GaussianMixture::new(1).tap_fit(&x).bic(&x).unwrap());
+        let s = gm.sample(10, &mut Rng::new(1)).unwrap();
+        assert_eq!(s.shape(), (10, 2));
+        let mut single = AgglomerativeClustering::new(3, "single");
+        assert!(adjusted_rand_score(&y, &single.fit_predict(&x).unwrap()).unwrap() > 0.5);
+        let mut thr = AgglomerativeClustering {
+            n_clusters: None,
+            distance_threshold: Some(20.0),
+            linkage: "ward".into(),
+            children_: vec![],
+        };
+        let l = thr.fit_predict(&x).unwrap();
+        assert_eq!(l.iter().max().copied().unwrap() + 1, 3);
+    }
+
+    trait TapFit {
+        fn tap_fit(self, x: &Matrix) -> Self;
+    }
+    impl TapFit for GaussianMixture {
+        fn tap_fit(mut self, x: &Matrix) -> Self {
+            self.fit(x).unwrap();
+            self
+        }
+    }
+}

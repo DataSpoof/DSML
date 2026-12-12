@@ -1,0 +1,15 @@
+[package]
+name = "dsml-derive"
+description = "DSML derive macros: #[derive(State)] for dependency-free, declarative model persistence."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

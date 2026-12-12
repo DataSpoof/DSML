@@ -1,0 +1,45 @@
+[package]
+name = "dsml"
+description = "DSML (DataSpoof Machine Intelligence): a secure, Rust-native machine-learning and AI library — classical ML, deep learning, NLP, LLMs, vision, audio, generative, RL, time series, graphs, probabilistic ML, multimodal, distributed, optimisation and AutoML."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "dsml"
+path = "src/bin/dsml.rs"
+
+[dependencies]
+dsml-core.workspace = true
+dsml-numerical.workspace = true
+dsml-security.workspace = true
+dsml-serialization.workspace = true
+dsml-observability.workspace = true
+dsml-data.workspace = true
+dsml-evaluation.workspace = true
+dsml-learn.workspace = true
+dsml-tensor.workspace = true
+dsml-deep.workspace = true
+dsml-nlp.workspace = true
+dsml-llm.workspace = true
+dsml-vision.workspace = true
+dsml-audio.workspace = true
+dsml-generative.workspace = true
+dsml-rl.workspace = true
+dsml-timeseries.workspace = true
+dsml-graph.workspace = true
+dsml-probabilistic.workspace = true
+dsml-multimodal.workspace = true
+dsml-distributed.workspace = true
+dsml-optimization.workspace = true
+dsml-automl.workspace = true
+
+[lints]
+workspace = true

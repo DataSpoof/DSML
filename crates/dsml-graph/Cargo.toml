@@ -1,0 +1,19 @@
+[package]
+name = "dsml-graph"
+description = "DSML graph ML: graph structure, traversal, shortest paths, MST, centrality, PageRank, community detection, DeepWalk embeddings, graph convolutional networks and link prediction."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsml-derive.workspace = true
+dsml-core.workspace = true
+dsml-tensor.workspace = true
+dsml-deep.workspace = true
+dsml-nlp.workspace = true
+
+[lints]
+workspace = true

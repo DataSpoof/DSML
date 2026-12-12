@@ -1,0 +1,121 @@
+name: Release artifacts
+
+# Builds release artifacts and attaches them to the workflow run. Nothing is published:
+# uploading to PyPI or crates.io needs the maintainers' accounts and is done by hand
+# (see RELEASING.md).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native-wheels:
+    name: dsml-native wheel / ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, manylinux: "2_28" }
+          - { os: ubuntu-latest, target: aarch64, manylinux: "2_28" }
+          - { os: macos-13, target: x86_64 }
+          - { os: macos-14, target: aarch64 }
+          - { os: windows-latest, target: x64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # pyo3 is built with abi3-py39: one wheel per platform covers CPython 3.9+
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/dsml-python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+      - name: Smoke-test the wheel (native targets only)
+        if: matrix.target == 'x86_64' && runner.os == 'Linux' || matrix.target == 'aarch64' && runner.os == 'macOS' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          pip install bindings/dsml-python/dist/*.whl
+          python -c "import dsml_native; print('dsml_native imported')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-native-${{ runner.os }}-${{ matrix.target }}
+          path: bindings/dsml-python/dist/*.whl
+
+  native-sdist:
+    name: dsml-native sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/dsml-python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist-native
+          path: bindings/dsml-python/dist/*.tar.gz
+
+  mlpilot:
+    name: dsml-mlpilot (pure Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build
+      - run: python -m build python --outdir dist
+      - run: pip install dist/*.whl && python -c "import dsml_mlpilot"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlpilot
+          path: dist/*
+
+  cli:
+    name: dsml CLI / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (no third-party crates, lockfile enforced)
+        run: cargo build --release --locked -p dsml --bin dsml -p dsml-distributed --bin dsml-ring-worker
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p out
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          for b in dsml dsml-ring-worker; do cp "target/release/$b$ext" "out/$b-${RUNNER_OS,,}-$(uname -m)$ext"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.os }}
+          path: out/*
+
+  checksums:
+    name: SHA-256 checksums
+    needs: [native-wheels, native-sdist, mlpilot, cli]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - run: cd artifacts && sha256sum * | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: artifacts/SHA256SUMS
