@@ -1,4 +1,4 @@
-# DSML — DataSpoof Machine Intelligence
+# DSML — DataSpoof Machine Learning
 
 **A Rust-native, security-first machine-learning library that replaces scikit-learn and extends it to every major AI domain.**
 
