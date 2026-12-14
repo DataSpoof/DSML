@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+* A DSML vs scikit-learn benchmark (`scripts/bench_vs_sklearn.py` with the `bench_vs_sklearn`
+  example): same data and hyper-parameters; results in BENCHMARKS.md and the README.
 * Example notebooks (`notebooks/`, 19 Jupyter notebooks covering every domain) with a `%%rust`
   cell magic (`notebooks/dsml_nb.py`) that compiles and runs Rust cells against the workspace and
   passes values to Python for plotting.

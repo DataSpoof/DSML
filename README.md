@@ -19,6 +19,70 @@
 > [ROADMAP.md](ROADMAP.md) for what is **not** built yet, such as shipped pretrained weights, MPI/NCCL,
 > device-resident GPU tensors and HDF5/ORC writers. Measured performance is in [BENCHMARKS.md](BENCHMARKS.md).
 
+## Benefits
+
+* **Safe model files.** Loading a scikit-learn pickle can run arbitrary code. DSML model files hold
+  only numbers and JSON, are validated on load and can be signed (Ed25519 or HMAC), so a tampered
+  file is rejected. PyTorch checkpoints load without ever running pickle code.
+* **Memory-safe and dependency-free.** Safe Rust with two reviewed `unsafe` blocks, and no
+  third-party crates in the core, so there is no supply chain to attack.
+* **Fast predictions.** One prediction takes microseconds instead of milliseconds, which suits
+  real-time services. The speed holds when DSML is called from Python.
+* **One library for every domain.** Classical ML, deep learning, NLP, LLMs, vision, audio, RL, time series, graphs,
+  probabilistic models, AutoML and distributed training share one API, instead of scikit-learn plus
+  PyTorch plus transformers plus several more.
+* **Security built in.** It includes:
+  * access control, rate limiting and tamper-evident audit logs;
+  * differential privacy and PII redaction;
+  * encrypted distributed training and SBOM generation.
+* **Works with existing tools.** It reads and writes ONNX, GGUF, safetensors, PyTorch checkpoints, Hugging Face
+  tokenizers, Parquet, Arrow and HDF5, and is tested against the reference Python libraries.
+* **Easy to deploy.** Models ship as one native binary with no Python runtime, on Windows, Linux and macOS.
+* **Drop-in for MLPilot.** One line in `mlpilot.yaml` switches between DSML and scikit-learn.
+
+## Speed compared with scikit-learn
+
+The same data, the same hyper-parameters and the same machine were used for both libraries:
+* Data: 10,000 training rows, 2,000 test rows and 20 features; SVC uses 2,000 training rows.
+* Machine: Intel Core i7-10750H, 6 cores.
+* Versions: scikit-learn 1.10.0 and DSML 0.1.
+
+Both libraries use all cores. Each figure is the median of several runs, and run-to-run noise is about ±30%, so
+treat ratios under 1.5× as a tie. Accuracy is the same in both libraries, which shows the models are
+equivalent. Reproduce with `python scripts/bench_vs_sklearn.py`. Full numbers are in
+[BENCHMARKS.md](BENCHMARKS.md).
+
+| Model | Training | Predict 1 row | Predict 2,000 rows | Accuracy or R² (DSML / sklearn) |
+|---|---|---|---|---|
+| LogisticRegression | 2.2× slower | **314× faster** | about equal | 0.844 / 0.844 |
+| GaussianNB | 1.5× faster | **286× faster** | 1.5× slower | 0.839 / 0.839 |
+| KNeighborsClassifier | 20× slower | 2.4× faster | 6.2× slower | 0.802 / 0.802 |
+| DecisionTreeClassifier | 1.3× faster | **over 1,000× faster** | **4.3× faster** | 0.768 / 0.763 |
+| RandomForestClassifier | 1.2× faster | **496× faster** | **5.4× faster** | 0.843 / 0.840 |
+| GradientBoostingClassifier | 1.4× faster | **252× faster** | 1.4× faster | 0.843 / 0.843 |
+| HistGradientBoostingClassifier | about equal | **613× faster** | 2.5× slower | 0.839 / 0.841 |
+| SVC (RBF) | about equal | **14× faster** | **6.3× faster** | 0.834 / 0.834 |
+| LinearRegression | 5.7× slower | **over 1,000× faster** | **5.4× faster** | 1.000 / 1.000 |
+| Ridge | 1.8× faster | **over 1,000× faster** | **3.5× faster** | 1.000 / 1.000 |
+| RandomForestRegressor | 1.2× faster | **552× faster** | **3.1× faster** | 0.848 / 0.846 |
+| KMeans (k=8) | 1.7× slower | – | – | – |
+| PCA (10 components) | 1.6× slower | – | – | – |
+| StandardScaler | 2.6× faster | – | – | – |
+| 512×512 matrix multiply | 2.6× slower | – | – | – |
+
+**What this means:**
+
+* **Faster: predicting one row at a time.** This is DSML's clear win. A prediction takes 0.1–25 µs in DSML and
+  120–9,700 µs in scikit-learn, where most of the time goes on Python-level input checks.
+  Called from Python through DSML's bindings, a single prediction still takes only 1–16 µs.
+* **Faster: tree models, SVMs and linear models.** These predict 3–6× faster on batches. Tree
+  ensembles also train 1.2–1.4× faster.
+* **Slower: some algorithms.**
+  * k-nearest neighbours is 6–20× slower, because DSML has no ball tree for data with more than 16 features.
+  * `LinearRegression` trains 5.7× slower, because DSML uses an SVD for robustness; `Ridge` is faster.
+  * K-means, PCA and matrix multiply are 1.6–2.6× slower, because DSML does not use a tuned BLAS library.
+  * Histogram gradient boosting predicts batches 2.5× slower.
+
 ## Why DSML
 
 | | scikit-learn + pickle | DSML |
