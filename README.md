@@ -2,7 +2,7 @@
   <img src="docs/assets/logo.png" alt="DSML: Rust-native, secure machine learning" width="640">
 </p>
 
-# DSML — DataSpoof Machine Learning
+# DSML — Rust Based Machine Learning
 
 **A Rust-native, security-first machine-learning library that replaces scikit-learn and extends it to every major AI domain.**
 
