@@ -1,6 +1,6 @@
 [package]
 name = "dsml"
-description = "DSML (DataSpoof Machine Intelligence): a secure, Rust-native machine-learning and AI library — classical ML, deep learning, NLP, LLMs, vision, audio, generative, RL, time series, graphs, probabilistic ML, multimodal, distributed, optimisation and AutoML."
+description = "DSML (DataSpoof Machine Learning): a secure, Rust-native machine-learning and AI library — classical ML, deep learning, NLP, LLMs, vision, audio, generative, RL, time series, graphs, probabilistic ML, multimodal, distributed, optimisation and AutoML."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

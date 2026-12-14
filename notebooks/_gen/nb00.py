@@ -106,6 +106,6 @@ println!("[generative]    n-gram sample: {:?}", lm.generate(&["the".to_string()]
 ]
 
 main("00_getting_started", "Getting started with DSML in Jupyter",
-     """DSML (DataSpoof Machine Intelligence) is a Rust-native, secure machine-learning and AI library.
+     """DSML (DataSpoof Machine Learning) is a Rust-native, secure machine-learning and AI library.
 This notebook shows how the notebooks in this folder run Rust code and gives a one-cell tour of
 every domain.""", cells)

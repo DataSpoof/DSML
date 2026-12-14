@@ -1,6 +1,6 @@
 # DSML architecture
 
-DSML (DataSpoof Machine Intelligence) is a Cargo workspace of 24 library crates plus the `dsml`
+DSML (DataSpoof Machine Learning) is a Cargo workspace of 24 library crates plus the `dsml`
 umbrella crate. Crates are arranged in five layers. A crate may depend only on crates in its own
 layer or the layers below it.
 

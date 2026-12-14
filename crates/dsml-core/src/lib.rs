@@ -1,6 +1,6 @@
 //! # dsml-core
 //!
-//! Layer 1/2 of DSML (DataSpoof Machine Intelligence): the systems foundation every
+//! Layer 1/2 of DSML (DataSpoof Machine Learning): the systems foundation every
 //! other DSML crate builds on.
 //!
 //! * [`error`] — one error type with descriptive, actionable messages.

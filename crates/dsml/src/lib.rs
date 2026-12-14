@@ -1,4 +1,4 @@
-//! # DSML — DataSpoof Machine Intelligence
+//! # DSML — DataSpoof Machine Learning
 //!
 //! A secure, Rust-native machine-learning and AI library. This umbrella crate re-exports every
 //! layer of the workspace under one name:

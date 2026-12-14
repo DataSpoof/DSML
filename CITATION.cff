@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use DSML in your research, please cite it as below."
-title: "DSML: DataSpoof Machine Intelligence — a secure, Rust-native machine learning and AI library"
+title: "DSML: DataSpoof Machine Learning — a secure, Rust-native machine learning and AI library"
 type: software
 authors:
   - name: "DataSpoof"
