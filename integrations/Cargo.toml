@@ -1,0 +1,46 @@
+# Optional integrations with third-party systems. This is a separate workspace: the core DSML
+# workspace stays free of third-party crates, and these crates (which use vetted ecosystem
+# crates such as rustls, tokio, tonic and object_store) are built only by those who need them.
+[workspace]
+resolver = "2"
+members = [
+    "dsml-cloud",
+    "dsml-identity",
+    "dsml-secrets",
+    "dsml-tracking",
+    "dsml-sql",
+    "dsml-grpc",
+    "dsml-kafka",
+]
+# dsml-kafka links librdkafka (C, built with cmake); build it explicitly with `-p dsml-kafka`.
+default-members = [
+    "dsml-cloud",
+    "dsml-identity",
+    "dsml-secrets",
+    "dsml-tracking",
+    "dsml-sql",
+    "dsml-grpc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["DataSpoof"]
+repository = "https://github.com/dataspoof/dsml"
+rust-version = "1.75"
+
+[workspace.dependencies]
+dsml = { path = "../crates/dsml" }
+dsml-core = { path = "../crates/dsml-core" }
+dsml-data = { path = "../crates/dsml-data" }
+dsml-security = { path = "../crates/dsml-security" }
+dsml-serialization = { path = "../crates/dsml-serialization" }
+dsml-serve = { path = "../crates/dsml-serve" }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+[profile.release]
+lto = "thin"

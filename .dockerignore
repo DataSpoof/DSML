@@ -1,0 +1,11 @@
+target/
+**/target/
+.git/
+notebooks/
+bindings/
+fuzz/
+python/
+docs/
+benchmarks/
+*.dsmf
+*.pyd

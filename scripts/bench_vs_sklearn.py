@@ -4,12 +4,19 @@ Runs the Rust example `bench_vs_sklearn` (which writes the datasets as .npy and 
 then times scikit-learn on the same files and prints a Markdown table.
 
     python scripts/bench_vs_sklearn.py
+    python scripts/bench_vs_sklearn.py --json out.json --baseline benchmarks/baseline.json
+
+With --baseline, the run fails if any DSML/scikit-learn time ratio is more than --tolerance
+(default 2.0) times worse than the baseline's. Ratios measured on one machine are far more
+stable across machines than raw times, so this catches real regressions in CI.
 
 Timings are medians: 3 fits, 5 batch predictions, 201 single-row predictions. Single-row
 predictions use n_jobs=1 for scikit-learn (its fastest setting for one row).
 scikit-learn uses all cores where it supports it (n_jobs=-1; OpenMP for HistGradientBoosting and
 KMeans; multithreaded BLAS for linear algebra). DSML uses all cores in its parallel estimators.
 """
+import argparse
+import json
 import os
 import platform
 import subprocess
@@ -66,6 +73,11 @@ def bench(model, d, regression):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--json", help="write the measurements to this file")
+    ap.add_argument("--baseline", help="fail on regressions against this JSON file")
+    ap.add_argument("--tolerance", type=float, default=2.0)
+    args = ap.parse_args()
     out = subprocess.run(
         ["cargo", "run", "--release", "-q", "-p", "dsml", "--example", "bench_vs_sklearn", "--", DATA],
         cwd=ROOT, capture_output=True, text=True, check=True).stdout
@@ -113,6 +125,28 @@ def main():
         score = "–" if s[3] is None else f"{d[3]:.3f} / {s[3]:.3f}"
         print(f"| {name} | {ms(d[0])} | {ms(s[0])} | {ratio(s[0], d[0])} | {ms(d[2])} | {ms(s[2])} | {ratio(s[2], d[2])} "
               f"| {ms(d[1])} | {ms(s[1])} | {ratio(s[1], d[1])} | {score} |")
+
+    # DSML time / scikit-learn time per (task, measurement); lower is better for DSML
+    ratios = {}
+    for name, s in sk.items():
+        d = dsml[name]
+        for i, kind in ((0, "fit"), (1, "batch_predict"), (2, "single_row_predict")):
+            if s[i] is not None and d[i] is not None and s[i] > 0:
+                ratios[f"{name}/{kind}"] = d[i] / s[i]
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump({"sklearn": sklearn.__version__, "dsml_ms": dsml, "sklearn_ms": sk, "ratios": ratios}, f, indent=1)
+    if args.baseline:
+        base = json.load(open(args.baseline, encoding="utf-8"))["ratios"]
+        worse = [(k, base[k], r) for k, r in ratios.items() if k in base and r > base[k] * args.tolerance]
+        if worse:
+            print("\nRegressions (DSML/sklearn time ratio more than "
+                  f"{args.tolerance}x worse than the baseline):")
+            for k, b, r in worse:
+                print(f"  {k}: baseline {b:.3g}, now {r:.3g}")
+            return 1
+        print(f"\nNo regressions against {args.baseline} ({len(ratios)} ratios, tolerance {args.tolerance}x).")
+    return 0
 
 
 if __name__ == "__main__":

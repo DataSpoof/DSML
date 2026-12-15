@@ -47,8 +47,12 @@ pub use dsml_vision as vision;
 
 pub mod backend;
 pub mod config;
+#[doc(hidden)]
+pub mod fuzz;
+pub mod governance;
 pub mod onnx;
 pub mod registry;
+pub mod stream;
 
 pub use registry::{estimator_names, make_estimator, register_all};
 

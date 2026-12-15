@@ -1,0 +1,142 @@
+{{- if not (or .Values.registry.existingClaim .Values.registry.volume) }}
+{{- fail "set registry.existingClaim or registry.volume: the server needs a model registry" }}
+{{- end }}
+{{- if and .Values.server.verifySignatures (not .Values.signing.existingSecret) }}
+{{- fail "server.verifySignatures needs signing.existingSecret" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "dsml-serve.fullname" . }}
+  labels: {{- include "dsml-serve.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels: {{- include "dsml-serve.selector" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels: {{- include "dsml-serve.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "dsml-serve.fullname" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: dsml-serve
+          image: {{ include "dsml-serve.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --root
+            - {{ .Values.registry.mountPath | quote }}
+            - --host
+            - "0.0.0.0"
+            - --port
+            - {{ .Values.server.port | quote }}
+            - --max-batch
+            - {{ .Values.server.maxBatchRows | quote }}
+            - --batch-wait-ms
+            - {{ .Values.server.batchWaitMs | quote }}
+            - --max-rows
+            - {{ .Values.server.maxRows | quote }}
+            - --max-connections
+            - {{ .Values.server.maxConnections | quote }}
+            {{- if .Values.server.accessLog }}
+            - --access-log
+            {{- end }}
+            {{- if .Values.server.verifySignatures }}
+            - --verify
+            {{- end }}
+            {{- if .Values.auth.existingSecret }}
+            - --token-env
+            - DSML_API_TOKEN
+            {{- end }}
+            {{- range .Values.models }}
+            {{- if .split }}
+            - --split
+            - {{ printf "%s=%s" .name .split | quote }}
+            {{- else }}
+            - --model
+            - {{ .name | quote }}
+            {{- end }}
+            {{- if .shadow }}
+            - --shadow
+            - {{ printf "%s=%v" .name .shadow | quote }}
+            {{- end }}
+            {{- end }}
+          env:
+            {{- if .Values.auth.existingSecret }}
+            - name: DSML_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.tokenKey }}
+            {{- end }}
+            {{- if .Values.signing.existingSecret }}
+            - name: DSML_ED25519_PUBLIC
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.signing.existingSecret }}
+                  key: {{ .Values.signing.publicKeyKey }}
+            - name: DSML_KEY_ID
+              value: {{ .Values.signing.keyId | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.port }}
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 60
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: [ALL]
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: registry
+              mountPath: {{ .Values.registry.mountPath }}
+              readOnly: true
+      volumes:
+        - name: registry
+          {{- if .Values.registry.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.registry.existingClaim }}
+            readOnly: true
+          {{- else }}
+          {{- toYaml .Values.registry.volume | nindent 10 }}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -41,6 +41,55 @@ pub fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
+/// Register-blocked 4×8 matrix-multiply kernel on packed panels:
+/// `c[r * ldc + j] += Σ_{p < kc} a[p * 4 + r] * b[p * 8 + j]` for `r < 4`, `j < 8`.
+///
+/// `a` is a 4-row panel of A packed column by column, and `b` is an 8-column panel of B packed
+/// row by row (see `Matrix::matmul`). The 32 partial sums stay in registers for the whole
+/// `kc` loop, which is what makes this much faster than repeated `axpy`.
+///
+/// # Panics
+/// If a slice is shorter than the kernel reads or writes.
+#[inline]
+pub fn kernel_4x8(kc: usize, a: &[f64], b: &[f64], c: &mut [f64], ldc: usize) {
+    assert!(
+        a.len() >= kc * 4 && b.len() >= kc * 8,
+        "kernel_4x8: panel too short"
+    );
+    assert!(
+        ldc >= 8 && c.len() >= 3 * ldc + 8,
+        "kernel_4x8: output too short"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2/FMA verified at runtime; the asserts above guarantee every load
+            // (a[..4kc], b[..8kc]) and every load/store of c (rows 0..4 at stride ldc, 8
+            // columns each) is in bounds.
+            unsafe {
+                x86::kernel_4x8_avx2(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc)
+            };
+            return;
+        }
+    }
+    let mut acc = [[0.0f64; 8]; 4];
+    for p in 0..kc {
+        let bp = &b[p * 8..p * 8 + 8];
+        for (r, row) in acc.iter_mut().enumerate() {
+            let av = a[p * 4 + r];
+            for (x, bv) in row.iter_mut().zip(bp) {
+                *x += av * bv;
+            }
+        }
+    }
+    for (r, row) in acc.iter().enumerate() {
+        for (x, v) in c[r * ldc..r * ldc + 8].iter_mut().zip(row) {
+            *x += v;
+        }
+    }
+}
+
 /// Sum of elements.
 #[inline]
 pub fn sum(a: &[f64]) -> f64 {
@@ -121,6 +170,53 @@ mod x86 {
         }
     }
 
+    /// See `super::kernel_4x8`. Caller guarantees `a` has `4 * kc` readable values, `b` has
+    /// `8 * kc`, and `c` has rows 0..4 of 8 values at stride `ldc`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn kernel_4x8_avx2(
+        kc: usize,
+        a: *const f64,
+        b: *const f64,
+        c: *mut f64,
+        ldc: usize,
+    ) {
+        // SAFETY (whole fn): bounds are guaranteed by the caller as documented above.
+        unsafe {
+            let mut c00 = _mm256_setzero_pd();
+            let mut c01 = _mm256_setzero_pd();
+            let mut c10 = _mm256_setzero_pd();
+            let mut c11 = _mm256_setzero_pd();
+            let mut c20 = _mm256_setzero_pd();
+            let mut c21 = _mm256_setzero_pd();
+            let mut c30 = _mm256_setzero_pd();
+            let mut c31 = _mm256_setzero_pd();
+            for p in 0..kc {
+                let b0 = _mm256_loadu_pd(b.add(p * 8));
+                let b1 = _mm256_loadu_pd(b.add(p * 8 + 4));
+                let a0 = _mm256_broadcast_sd(&*a.add(p * 4));
+                c00 = _mm256_fmadd_pd(a0, b0, c00);
+                c01 = _mm256_fmadd_pd(a0, b1, c01);
+                let a1 = _mm256_broadcast_sd(&*a.add(p * 4 + 1));
+                c10 = _mm256_fmadd_pd(a1, b0, c10);
+                c11 = _mm256_fmadd_pd(a1, b1, c11);
+                let a2 = _mm256_broadcast_sd(&*a.add(p * 4 + 2));
+                c20 = _mm256_fmadd_pd(a2, b0, c20);
+                c21 = _mm256_fmadd_pd(a2, b1, c21);
+                let a3 = _mm256_broadcast_sd(&*a.add(p * 4 + 3));
+                c30 = _mm256_fmadd_pd(a3, b0, c30);
+                c31 = _mm256_fmadd_pd(a3, b1, c31);
+            }
+            for (r, (lo, hi)) in [(c00, c01), (c10, c11), (c20, c21), (c30, c31)]
+                .into_iter()
+                .enumerate()
+            {
+                let row = c.add(r * ldc);
+                _mm256_storeu_pd(row, _mm256_add_pd(_mm256_loadu_pd(row), lo));
+                _mm256_storeu_pd(row.add(4), _mm256_add_pd(_mm256_loadu_pd(row.add(4)), hi));
+            }
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn axpy_avx2(alpha: f64, x: &[f64], y: &mut [f64]) {
         let n = x.len();
@@ -154,5 +250,24 @@ mod tests {
         axpy(2.0, &a, &mut y);
         assert!((y[10] - (1.0 + 2.0 * 5.0)).abs() < 1e-12);
         assert!((sum(&a) - a.iter().sum::<f64>()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn kernel_4x8_matches_scalar() {
+        let kc = 37;
+        let a: Vec<f64> = (0..kc * 4).map(|i| (i % 9) as f64 - 4.0).collect();
+        let b: Vec<f64> = (0..kc * 8).map(|i| (i % 5) as f64 * 0.5).collect();
+        let ldc = 11;
+        let mut c = vec![1.0; 4 * ldc];
+        kernel_4x8(kc, &a, &b, &mut c, ldc);
+        for r in 0..4 {
+            for j in 0..8 {
+                let e: f64 = 1.0 + (0..kc).map(|p| a[p * 4 + r] * b[p * 8 + j]).sum::<f64>();
+                assert!((c[r * ldc + j] - e).abs() < 1e-9, "r{r} j{j}");
+            }
+            for j in 8..ldc {
+                assert_eq!(c[r * ldc + j], 1.0, "columns past 8 are untouched");
+            }
+        }
     }
 }

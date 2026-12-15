@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+package dsml.v1;
+
+// Inference over models in a DSML model registry.
+service Inference {
+  rpc Predict(PredictRequest) returns (PredictResponse);
+  rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
+}
+
+message Row {
+  repeated double values = 1;
+}
+
+message PredictRequest {
+  string model = 1;
+  repeated Row rows = 2;
+  bool proba = 3;
+}
+
+message PredictResponse {
+  string model = 1;
+  uint32 version = 2;
+  repeated double predictions = 3;
+  repeated Row proba = 4;
+}
+
+message ListModelsRequest {}
+
+message ModelInfo {
+  string name = 1;
+  uint32 version = 2;
+  string model_type = 3;
+  repeated string features = 4;
+}
+
+message ListModelsResponse {
+  repeated ModelInfo models = 1;
+}

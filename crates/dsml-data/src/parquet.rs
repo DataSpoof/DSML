@@ -33,6 +33,8 @@ use std::collections::BTreeMap;
 const MAGIC: &[u8; 4] = b"PAR1";
 /// Largest page or footer the reader will allocate.
 pub const MAX_SECTION_BYTES: usize = 1 << 30;
+/// Largest count, size or offset accepted from a header (values per page, rows, byte lengths).
+const MAX_COUNT: usize = 1 << 28;
 
 fn bad(msg: impl std::fmt::Display) -> DsmlError {
     DsmlError::serialization(format!("invalid Parquet file: {msg}"))
@@ -69,6 +71,15 @@ impl TValue {
     }
     fn req_int(&self, id: i16, what: &str) -> Result<i64> {
         self.int(id).ok_or_else(|| bad(format!("missing {what}")))
+    }
+    /// A required count, size or offset: rejects negative values and values above
+    /// [`MAX_COUNT`], so a corrupt header cannot drive a huge allocation.
+    fn req_len(&self, id: i16, what: &str) -> Result<usize> {
+        let v = self.req_int(id, what)?;
+        usize::try_from(v)
+            .ok()
+            .filter(|&n| n <= MAX_COUNT)
+            .ok_or_else(|| bad(format!("{what} {v} is out of range")))
     }
     fn string(&self, id: i16) -> Option<String> {
         match self.field(id)? {
@@ -685,14 +696,37 @@ fn levels(d: &[u8], max: u16, n: usize) -> Result<Vec<u16>> {
         .collect())
 }
 
-fn read_chunk(file: &[u8], meta: &TValue, spec: &ColumnSpec, leaf: &mut Leaf) -> Result<()> {
-    let codec = meta.req_int(4, "codec")?;
-    let num_values = meta.req_int(5, "num_values")? as usize;
+/// Absolute byte range `(start, end)` of a column chunk in the file.
+fn chunk_range(meta: &TValue) -> Result<(usize, usize)> {
     let start = meta
         .int(11)
         .filter(|&o| o > 0)
-        .unwrap_or(meta.req_int(9, "data_page_offset")?) as usize;
-    let total = meta.req_int(7, "total_compressed_size")? as usize;
+        .unwrap_or(meta.req_int(9, "data_page_offset")?);
+    let start = usize::try_from(start).map_err(|_| bad("negative column chunk offset"))?;
+    let total = usize::try_from(meta.req_int(7, "total_compressed_size")?)
+        .map_err(|_| bad("negative column chunk size"))?;
+    let end = start
+        .checked_add(total)
+        .ok_or_else(|| bad("column chunk outside the file"))?;
+    Ok((start, end))
+}
+
+/// Read one column chunk. `file` holds the file's bytes starting at absolute offset `base`
+/// (0 for a whole file; a row group's window when streaming).
+fn read_chunk(
+    file: &[u8],
+    base: usize,
+    meta: &TValue,
+    spec: &ColumnSpec,
+    leaf: &mut Leaf,
+) -> Result<()> {
+    let codec = meta.req_int(4, "codec")?;
+    let num_values = meta.req_len(5, "num_values")?;
+    let (start, end) = chunk_range(meta)?;
+    let start = start
+        .checked_sub(base)
+        .ok_or_else(|| bad("column chunk outside its row group"))?;
+    let total = end - base - start;
     let end = start
         .checked_add(total)
         .filter(|&e| e <= file.len())
@@ -705,8 +739,8 @@ fn read_chunk(file: &[u8], meta: &TValue, spec: &ColumnSpec, leaf: &mut Leaf) ->
         let ph = r.read_struct()?;
         p = r.p;
         let ptype = ph.req_int(1, "page type")?;
-        let usize_ = ph.req_int(2, "uncompressed size")? as usize;
-        let csize = ph.req_int(3, "compressed size")? as usize;
+        let usize_ = ph.req_len(2, "uncompressed size")?;
+        let csize = ph.req_len(3, "compressed size")?;
         let body = file
             .get(p..p.saturating_add(csize))
             .filter(|_| p + csize <= end)
@@ -717,7 +751,7 @@ fn read_chunk(file: &[u8], meta: &TValue, spec: &ColumnSpec, leaf: &mut Leaf) ->
                 let dh = ph
                     .field(7)
                     .ok_or_else(|| bad("missing dictionary page header"))?;
-                let n = dh.req_int(1, "dictionary size")? as usize;
+                let n = dh.req_len(1, "dictionary size")?;
                 dict = Some(plain(&decompress(codec, body, usize_)?, spec.phys, n)?);
             }
             0 | 3 => {
@@ -725,11 +759,14 @@ fn read_chunk(file: &[u8], meta: &TValue, spec: &ColumnSpec, leaf: &mut Leaf) ->
                 let h = ph
                     .field(if v2 { 8 } else { 5 })
                     .ok_or_else(|| bad("missing data page header"))?;
-                let n = h.req_int(1, "num_values")? as usize;
+                let n = h.req_len(1, "num_values")?;
+                if n > num_values - seen {
+                    return Err(bad("data page holds more values than its column chunk"));
+                }
                 let enc = h.req_int(if v2 { 4 } else { 2 }, "encoding")?;
                 let (reps, defs, values_bytes): (Vec<u16>, Vec<u16>, Vec<u8>) = if v2 {
-                    let dl = h.req_int(5, "definition_levels_byte_length")? as usize;
-                    let rl = h.req_int(6, "repetition_levels_byte_length")? as usize;
+                    let dl = h.req_len(5, "definition_levels_byte_length")?;
+                    let rl = h.req_len(6, "repetition_levels_byte_length")?;
                     let lv = body
                         .get(..rl.saturating_add(dl))
                         .ok_or_else(|| bad("truncated levels"))?;
@@ -1133,10 +1170,10 @@ pub fn read_parquet(file: &[u8]) -> Result<DataFrame> {
             let cm = chunk
                 .field(3)
                 .ok_or_else(|| bad("column chunk without metadata"))?;
-            read_chunk(file, cm, spec, leaf)?;
+            read_chunk(file, 0, cm, spec, leaf)?;
         }
     }
-    let n_rows = meta.req_int(3, "num_rows")? as usize;
+    let n_rows = meta.req_len(3, "num_rows")?;
     let mut cols = vec![];
     for (spec, leaf) in specs.iter().zip(acc) {
         let c = finish_leaf(spec, leaf)?;
@@ -1150,6 +1187,112 @@ pub fn read_parquet(file: &[u8]) -> Result<DataFrame> {
         cols.push((spec.name.clone(), c));
     }
     DataFrame::from_columns(cols)
+}
+
+/// Streams a Parquet file one row group at a time: only the footer and the current row
+/// group's column chunks are held in memory, so files larger than RAM can be processed.
+pub struct ParquetRowGroups {
+    file: std::fs::File,
+    specs: Vec<ColumnSpec>,
+    groups: Vec<TValue>,
+    next: usize,
+}
+
+impl ParquetRowGroups {
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len < 12 {
+            return Err(bad("file too small for Parquet"));
+        }
+        let mut tail = [0u8; 8];
+        file.seek(SeekFrom::Start((len - 8) as u64))?;
+        file.read_exact(&mut tail)?;
+        if &tail[4..] != MAGIC {
+            return Err(bad("missing PAR1 magic"));
+        }
+        let flen = u32::from_le_bytes(tail[..4].try_into().expect("4")) as usize;
+        if flen > MAX_SECTION_BYTES || flen + 12 > len {
+            return Err(bad("footer length out of range"));
+        }
+        let mut footer = vec![0u8; flen];
+        file.seek(SeekFrom::Start((len - 8 - flen) as u64))?;
+        file.read_exact(&mut footer)?;
+        let meta = TReader { d: &footer, p: 0 }.read_struct()?;
+        let specs = leaves(meta.list(2))?;
+        let groups = meta.list(4).to_vec();
+        Ok(ParquetRowGroups {
+            file,
+            specs,
+            groups,
+            next: 0,
+        })
+    }
+
+    /// Number of row groups.
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    fn read_group(&mut self, rg: &TValue) -> Result<DataFrame> {
+        use std::io::{Read, Seek, SeekFrom};
+        let chunks = rg.list(1);
+        if chunks.len() != self.specs.len() {
+            return Err(bad("row group column count does not match the schema"));
+        }
+        let mut metas = vec![];
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for chunk in chunks {
+            if chunk.string(1).is_some() {
+                return Err(DsmlError::unsupported(
+                    "Parquet column chunks in external files are not supported",
+                ));
+            }
+            let cm = chunk
+                .field(3)
+                .ok_or_else(|| bad("column chunk without metadata"))?;
+            let (a, b) = chunk_range(cm)?;
+            lo = lo.min(a);
+            hi = hi.max(b);
+            metas.push(cm);
+        }
+        let flen = self.file.metadata()?.len() as usize;
+        if metas.is_empty() || hi > flen || hi - lo > MAX_SECTION_BYTES {
+            return Err(bad("row group outside the file"));
+        }
+        let mut window = vec![0u8; hi - lo];
+        self.file.seek(SeekFrom::Start(lo as u64))?;
+        self.file.read_exact(&mut window)?;
+        let mut cols = vec![];
+        for (cm, spec) in metas.into_iter().zip(&self.specs) {
+            let mut leaf = Leaf {
+                defs: vec![],
+                reps: vec![],
+                vals: if matches!(spec.phys, Phys::ByteArray | Phys::Fixed(_)) {
+                    Values::Str(vec![])
+                } else {
+                    Values::Num(vec![])
+                },
+            };
+            read_chunk(&window, lo, cm, spec, &mut leaf)?;
+            cols.push((spec.name.clone(), finish_leaf(spec, leaf)?));
+        }
+        DataFrame::from_columns(cols)
+    }
+}
+
+impl Iterator for ParquetRowGroups {
+    type Item = Result<DataFrame>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let rg = self.groups.get(self.next)?.clone();
+        self.next += 1;
+        Some(self.read_group(&rg))
+    }
 }
 
 /// Read a Parquet file from disk.
@@ -1204,7 +1347,18 @@ fn page_header(ptype: i32, raw: usize, comp: usize, f: impl FnOnce(&mut TWriter)
 
 /// Write a [`DataFrame`] as a Parquet file (one row group).
 pub fn write_parquet(df: &DataFrame, codec: ParquetCodec) -> Result<Vec<u8>> {
-    let n = df.nrows();
+    write_parquet_grouped(df, codec, df.nrows().max(1))
+}
+
+/// Like [`write_parquet`], splitting the rows into row groups of at most `rows_per_group`
+/// (readers such as [`ParquetRowGroups`] can then stream the file group by group).
+pub fn write_parquet_grouped(
+    df_all: &DataFrame,
+    codec: ParquetCodec,
+    rows_per_group: usize,
+) -> Result<Vec<u8>> {
+    let rows_per_group = rows_per_group.max(1);
+    let total = df_all.nrows();
     let mut file = MAGIC.to_vec();
     struct ChunkMeta {
         name: String,
@@ -1215,87 +1369,100 @@ pub fn write_parquet(df: &DataFrame, codec: ParquetCodec) -> Result<Vec<u8>> {
         raw: usize,
         comp: usize,
     }
-    let mut metas = vec![];
-    for (name, col) in df.names().iter().zip(df.columns()) {
-        let defs: Vec<u32> = match col {
-            Column::Numeric(v) => v.iter().map(|x| u32::from(!x.is_nan())).collect(),
-            Column::Categorical(v) => v.iter().map(|x| u32::from(x.is_some())).collect(),
-        };
-        let lv = rle_encode(&defs, 1);
-        let mut page = (lv.len() as u32).to_le_bytes().to_vec();
-        page.extend(lv);
-        let chunk_start = file.len();
-        let (mut raw_total, mut comp_total) = (0usize, 0usize);
-        let mut dict_offset = None;
-        let (phys, encodings) = match col {
-            Column::Numeric(v) => {
-                for x in v.iter().filter(|x| !x.is_nan()) {
-                    page.extend_from_slice(&x.to_le_bytes());
+    let mut groups = vec![];
+    let mut g0 = 0;
+    loop {
+        let g1 = (g0 + rows_per_group).min(total);
+        let df = &df_all.select_rows(&(g0..g1).collect::<Vec<_>>());
+        let n = df.nrows();
+        let mut metas = vec![];
+        for (name, col) in df.names().iter().zip(df.columns()) {
+            let defs: Vec<u32> = match col {
+                Column::Numeric(v) => v.iter().map(|x| u32::from(!x.is_nan())).collect(),
+                Column::Categorical(v) => v.iter().map(|x| u32::from(x.is_some())).collect(),
+            };
+            let lv = rle_encode(&defs, 1);
+            let mut page = (lv.len() as u32).to_le_bytes().to_vec();
+            page.extend(lv);
+            let chunk_start = file.len();
+            let (mut raw_total, mut comp_total) = (0usize, 0usize);
+            let mut dict_offset = None;
+            let (phys, encodings) = match col {
+                Column::Numeric(v) => {
+                    for x in v.iter().filter(|x| !x.is_nan()) {
+                        page.extend_from_slice(&x.to_le_bytes());
+                    }
+                    (5, vec![0, 3])
                 }
-                (5, vec![0, 3])
-            }
-            Column::Categorical(v) => {
-                let mut dict: Vec<&str> = vec![];
-                let mut index: BTreeMap<&str, u32> = BTreeMap::new();
-                let idx: Vec<u32> = v
-                    .iter()
-                    .flatten()
-                    .map(|s| {
-                        *index.entry(s.as_str()).or_insert_with(|| {
-                            dict.push(s.as_str());
-                            dict.len() as u32 - 1
+                Column::Categorical(v) => {
+                    let mut dict: Vec<&str> = vec![];
+                    let mut index: BTreeMap<&str, u32> = BTreeMap::new();
+                    let idx: Vec<u32> = v
+                        .iter()
+                        .flatten()
+                        .map(|s| {
+                            *index.entry(s.as_str()).or_insert_with(|| {
+                                dict.push(s.as_str());
+                                dict.len() as u32 - 1
+                            })
                         })
-                    })
-                    .collect();
-                let mut dpage = vec![];
-                for s in &dict {
-                    dpage.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                    dpage.extend_from_slice(s.as_bytes());
+                        .collect();
+                    let mut dpage = vec![];
+                    for s in &dict {
+                        dpage.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        dpage.extend_from_slice(s.as_bytes());
+                    }
+                    let dcomp = codec.apply(&dpage);
+                    let dh = page_header(2, dpage.len(), dcomp.len(), |w| {
+                        w.begin_struct(7);
+                        w.i32(1, dict.len() as i32);
+                        w.i32(2, 0); // PLAIN
+                        w.end_struct();
+                    });
+                    dict_offset = Some(file.len());
+                    raw_total += dh.len() + dpage.len();
+                    comp_total += dh.len() + dcomp.len();
+                    file.extend(dh);
+                    file.extend(dcomp);
+                    let bw = bit_width(dict.len().saturating_sub(1) as u64).max(1);
+                    page.push(bw as u8);
+                    page.extend(rle_encode(&idx, bw));
+                    (6, vec![0, 3, 8])
                 }
-                let dcomp = codec.apply(&dpage);
-                let dh = page_header(2, dpage.len(), dcomp.len(), |w| {
-                    w.begin_struct(7);
-                    w.i32(1, dict.len() as i32);
-                    w.i32(2, 0); // PLAIN
-                    w.end_struct();
-                });
-                dict_offset = Some(file.len());
-                raw_total += dh.len() + dpage.len();
-                comp_total += dh.len() + dcomp.len();
-                file.extend(dh);
-                file.extend(dcomp);
-                let bw = bit_width(dict.len().saturating_sub(1) as u64).max(1);
-                page.push(bw as u8);
-                page.extend(rle_encode(&idx, bw));
-                (6, vec![0, 3, 8])
-            }
-        };
-        let offset = file.len();
-        let comp = codec.apply(&page);
-        let enc = if phys == 6 { 8 } else { 0 };
-        let h = page_header(0, page.len(), comp.len(), |w| {
-            w.begin_struct(5);
-            w.i32(1, n as i32);
-            w.i32(2, enc);
-            w.i32(3, 3); // RLE definition levels
-            w.i32(4, 3);
-            w.end_struct();
-        });
-        raw_total += h.len() + page.len();
-        comp_total += h.len() + comp.len();
-        file.extend(h);
-        file.extend(comp);
-        debug_assert_eq!(file.len() - chunk_start, comp_total);
-        metas.push(ChunkMeta {
-            name: name.clone(),
-            phys,
-            encodings,
-            offset,
-            dict_offset,
-            raw: raw_total,
-            comp: comp_total,
-        });
+            };
+            let offset = file.len();
+            let comp = codec.apply(&page);
+            let enc = if phys == 6 { 8 } else { 0 };
+            let h = page_header(0, page.len(), comp.len(), |w| {
+                w.begin_struct(5);
+                w.i32(1, n as i32);
+                w.i32(2, enc);
+                w.i32(3, 3); // RLE definition levels
+                w.i32(4, 3);
+                w.end_struct();
+            });
+            raw_total += h.len() + page.len();
+            comp_total += h.len() + comp.len();
+            file.extend(h);
+            file.extend(comp);
+            debug_assert_eq!(file.len() - chunk_start, comp_total);
+            metas.push(ChunkMeta {
+                name: name.clone(),
+                phys,
+                encodings,
+                offset,
+                dict_offset,
+                raw: raw_total,
+                comp: comp_total,
+            });
+        }
+        groups.push((n, metas));
+        g0 = g1;
+        if g0 >= total {
+            break;
+        }
     }
+    let metas = &groups[0].1;
     // FileMetaData
     let mut w = TWriter::new();
     w.i32(1, 1);
@@ -1304,7 +1471,7 @@ pub fn write_parquet(df: &DataFrame, codec: ParquetCodec) -> Result<Vec<u8>> {
     w.binary(4, b"schema");
     w.i32(5, metas.len() as i32);
     w.end_struct();
-    for m in &metas {
+    for m in metas {
         w.begin_list_elem_struct();
         w.i32(1, m.phys);
         w.i32(3, 1); // OPTIONAL
@@ -1318,36 +1485,39 @@ pub fn write_parquet(df: &DataFrame, codec: ParquetCodec) -> Result<Vec<u8>> {
         }
         w.end_struct();
     }
-    w.i64(3, n as i64);
-    w.list_header(4, 1, 12);
-    w.begin_list_elem_struct();
-    w.list_header(1, metas.len(), 12);
-    for m in &metas {
+    w.i64(3, total as i64);
+    w.list_header(4, groups.len(), 12);
+    for (n, metas) in &groups {
+        let n = *n;
         w.begin_list_elem_struct();
-        w.i64(2, m.offset as i64);
-        w.begin_struct(3);
-        w.i32(1, m.phys);
-        w.list_header(2, m.encodings.len(), 5);
-        for &e in &m.encodings {
-            w.zigzag(e as i64);
+        w.list_header(1, metas.len(), 12);
+        for m in metas {
+            w.begin_list_elem_struct();
+            w.i64(2, m.offset as i64);
+            w.begin_struct(3);
+            w.i32(1, m.phys);
+            w.list_header(2, m.encodings.len(), 5);
+            for &e in &m.encodings {
+                w.zigzag(e as i64);
+            }
+            w.list_header(3, 1, 8);
+            w.varint(m.name.len() as u64);
+            w.out.extend_from_slice(m.name.as_bytes());
+            w.i32(4, codec.id());
+            w.i64(5, n as i64);
+            w.i64(6, m.raw as i64);
+            w.i64(7, m.comp as i64);
+            w.i64(9, m.offset as i64);
+            if let Some(d) = m.dict_offset {
+                w.i64(11, d as i64);
+            }
+            w.end_struct();
+            w.end_struct();
         }
-        w.list_header(3, 1, 8);
-        w.varint(m.name.len() as u64);
-        w.out.extend_from_slice(m.name.as_bytes());
-        w.i32(4, codec.id());
-        w.i64(5, n as i64);
-        w.i64(6, m.raw as i64);
-        w.i64(7, m.comp as i64);
-        w.i64(9, m.offset as i64);
-        if let Some(d) = m.dict_offset {
-            w.i64(11, d as i64);
-        }
-        w.end_struct();
+        w.i64(2, metas.iter().map(|m| m.raw as i64).sum());
+        w.i64(3, n as i64);
         w.end_struct();
     }
-    w.i64(2, metas.iter().map(|m| m.raw as i64).sum());
-    w.i64(3, n as i64);
-    w.end_struct();
     w.binary(6, b"dsml parquet writer");
     w.out.push(0);
     let footer = w.out;
@@ -1473,5 +1643,29 @@ mod tests {
             b2[i] ^= 0x5A; // scramble the first page
         }
         assert!(read_parquet(&b2).is_err());
+    }
+
+    #[test]
+    fn row_groups_stream_one_at_a_time() {
+        let df = frame(1000);
+        let bytes = write_parquet_grouped(&df, ParquetCodec::Snappy, 300).unwrap();
+        assert_eq!(
+            format!("{:?}", read_parquet(&bytes).unwrap()),
+            format!("{df:?}")
+        );
+        let path = std::env::temp_dir().join(format!("dsml-rg-{}.parquet", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let it = ParquetRowGroups::open(&path).unwrap();
+        assert_eq!(it.len(), 4);
+        let parts: Vec<DataFrame> = it.map(|g| g.unwrap()).collect();
+        assert_eq!(
+            parts.iter().map(|p| p.nrows()).collect::<Vec<_>>(),
+            vec![300, 300, 300, 100]
+        );
+        assert_eq!(
+            format!("{:?}", parts[3]),
+            format!("{:?}", df.select_rows(&(900..1000).collect::<Vec<_>>()))
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -26,6 +26,7 @@ members = [
     "crates/dsml-optimization",
     "crates/dsml-automl",
     "crates/dsml",
+    "crates/dsml-serve",
 ]
 # The pyo3 bindings are a separate workspace (they pull in pyo3 from crates.io and need a
 # Python toolchain); build them with maturin from bindings/dsml-python.
@@ -56,6 +57,7 @@ default-members = [
     "crates/dsml-optimization",
     "crates/dsml-automl",
     "crates/dsml",
+    "crates/dsml-serve",
 ]
 
 [workspace.package]
@@ -110,6 +112,7 @@ dsml-distributed = { path = "crates/dsml-distributed", version = "0.1.0" }
 dsml-optimization = { path = "crates/dsml-optimization", version = "0.1.0" }
 dsml-automl = { path = "crates/dsml-automl", version = "0.1.0" }
 dsml = { path = "crates/dsml", version = "0.1.0" }
+dsml-serve = { path = "crates/dsml-serve", version = "0.1.0" }
 
 [profile.release]
 opt-level = 3

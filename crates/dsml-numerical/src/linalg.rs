@@ -209,14 +209,51 @@ pub fn qr(a: &Matrix) -> Result<(Matrix, Matrix)> {
     Ok((q, rr))
 }
 
-/// Least squares `min ||A x - b||` (uses SVD so rank-deficient problems are handled
-/// with the minimum-norm solution).
+/// Least squares `min ||A x - b||`, with the minimum-norm solution for rank-deficient `A`.
+///
+/// For tall `A` (m ≥ n) a Householder QR reduces the problem to the n×n factor `R` in one
+/// pass over the data, and the SVD pseudo-inverse is applied only to `R`: since `A = QR`
+/// with orthonormal `Q`, `A⁺ b = R⁺ (Qᵀ b)`. `R` has the same singular values as `A`, so the
+/// rank cutoff (`max(m,n) · eps · s_max`) is the same as a full SVD of `A`, at a fraction of
+/// the cost. Wide matrices use the SVD of `A` directly.
 pub fn lstsq(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
     if b.len() != a.nrows() {
         return Err(DsmlError::shape("lstsq", a.nrows(), b.len()));
     }
-    let p = pinv(a, None)?;
-    p.matvec(b)
+    let (m, n) = a.shape();
+    if n == 0 || m < n {
+        return pinv(a, None)?.matvec(b);
+    }
+    // Columns of A as contiguous rows, so each reflector works on contiguous memory.
+    let mut at = a.transpose();
+    let mut c = b.to_vec();
+    let mut v = vec![0.0; m];
+    for k in 0..n {
+        let col = &at.row(k)[k..];
+        let norm = col.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm == 0.0 {
+            continue;
+        }
+        let alpha = if col[0] > 0.0 { -norm } else { norm };
+        let v = &mut v[..m - k];
+        v.copy_from_slice(col);
+        v[0] -= alpha;
+        let vn2: f64 = v.iter().map(|x| x * x).sum();
+        if vn2 == 0.0 {
+            continue;
+        }
+        let reflect = |target: &mut [f64]| {
+            let d = 2.0 * dsml_core::simd::dot(v, target) / vn2;
+            dsml_core::simd::axpy(-d, v, target);
+        };
+        for j in k..n {
+            reflect(&mut at.row_mut(j)[k..]);
+        }
+        reflect(&mut c[k..]);
+    }
+    let r = Matrix::from_fn(n, n, |i, j| if i <= j { at.get(j, i) } else { 0.0 });
+    let rcond = m.max(n) as f64 * f64::EPSILON;
+    pinv(&r, Some(rcond))?.matvec(&c[..n])
 }
 
 /// Symmetric eigen-decomposition via cyclic Jacobi. Returns eigenvalues sorted in
@@ -422,6 +459,45 @@ pub fn condition_number(a: &Matrix) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qr_lstsq_matches_full_svd_including_rank_deficient() {
+        let mut rng = dsml_core::Rng::new(11);
+        // well-conditioned tall system
+        let a = Matrix::from_fn(400, 6, |_, _| rng.normal());
+        let b: Vec<f64> = (0..400).map(|_| rng.normal()).collect();
+        let fast = lstsq(&a, &b).unwrap();
+        let reference = pinv(&a, None).unwrap().matvec(&b).unwrap();
+        for (x, y) in fast.iter().zip(&reference) {
+            assert!((x - y).abs() < 1e-10, "{x} vs {y}");
+        }
+        // duplicated column: the minimum-norm solution splits the weight evenly
+        let d = Matrix::from_fn(
+            300,
+            3,
+            |i, j| if j == 2 { a.get(i, 0) } else { a.get(i, j) },
+        );
+        let y: Vec<f64> = (0..300).map(|i| 2.0 * d.get(i, 0) - d.get(i, 1)).collect();
+        let x = lstsq(&d, &y).unwrap();
+        assert!(
+            (x[0] - 1.0).abs() < 1e-9 && (x[2] - 1.0).abs() < 1e-9 && (x[1] + 1.0).abs() < 1e-9,
+            "{x:?}"
+        );
+        let reference = pinv(&d, None).unwrap().matvec(&y).unwrap();
+        for (p, q) in x.iter().zip(&reference) {
+            assert!((p - q).abs() < 1e-9);
+        }
+        // a zero column and a wide system still work
+        let z = Matrix::from_fn(
+            50,
+            3,
+            |i, j| if j == 1 { 0.0 } else { (i * (j + 1)) as f64 },
+        );
+        let yz: Vec<f64> = (0..50).map(|i| i as f64).collect();
+        assert_eq!(lstsq(&z, &yz).unwrap()[1], 0.0);
+        let w = Matrix::from_fn(2, 5, |i, j| (i + j) as f64);
+        assert_eq!(lstsq(&w, &[1.0, 2.0]).unwrap().len(), 5);
+    }
 
     fn m(rows: Vec<Vec<f64>>) -> Matrix {
         Matrix::from_rows(rows).unwrap()

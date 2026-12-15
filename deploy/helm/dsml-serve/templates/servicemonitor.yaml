@@ -1,0 +1,21 @@
+{{- if .Values.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "dsml-serve.fullname" . }}
+  labels: {{- include "dsml-serve.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "dsml-serve.selector" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+      {{- if .Values.auth.existingSecret }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ .Values.auth.existingSecret }}
+          key: {{ .Values.auth.tokenKey }}
+      {{- end }}
+{{- end }}

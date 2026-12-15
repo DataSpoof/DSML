@@ -12,3 +12,16 @@ notebooks/.nbdata/
 .ipynb_checkpoints/
 notebooks/.pyext/
 *.pyd
+deploy/compose/dsml-token
+/registry/
+fuzz/target/
+fuzz/corpus/
+fuzz/coverage/
+bindings/dsml-node/dsml.node
+bindings/dsml-node/node_modules/
+bindings/dsml-java/java/target/
+*.class
+integrations/target/
+bindings/dsml-java/target/
+bindings/dsml-node/target/
+bindings/dsml-java/out/

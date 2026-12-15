@@ -158,6 +158,21 @@ fn load_xy(
     Ok((x, y, names, dropped, classes))
 }
 
+/// Write a card: `.md` paths get Markdown, anything else JSON; without --out return the JSON.
+fn write_card(out: Option<&String>, json: Json, markdown: String) -> Result<Json> {
+    match out {
+        Some(p) if p.ends_with(".md") && !markdown.is_empty() => {
+            std::fs::write(p, markdown)?;
+            Ok(Json::object().with("ok", true).with("out", p.as_str()))
+        }
+        Some(p) => {
+            std::fs::write(p, json.to_string_compact())?;
+            Ok(Json::object().with("ok", true).with("out", p.as_str()))
+        }
+        None => Ok(json),
+    }
+}
+
 fn strs(v: &[String]) -> Json {
     Json::Array(v.iter().map(|s| Json::String(s.clone())).collect())
 }
@@ -291,6 +306,130 @@ fn run(args: &[String]) -> Result<Json> {
             }
             Ok(j)
         }
+        "fit-stream" => {
+            use dsml::stream::{Source, StreamConfig};
+            let mut b = RustBackend::new(req(&kv, "model")?, &parse_params(kv.get("params"))?)?;
+            let mut cfg = StreamConfig::new(req(&kv, "target")?);
+            let num = |k: &str, d: usize| -> Result<usize> {
+                kv.get(k).map(|v| v.parse().map_err(|_| DsmlError::invalid(format!("--{k} must be a number")))).transpose().map(|v| v.unwrap_or(d))
+            };
+            cfg.batch_rows = num("batch-rows", 10_000)?;
+            cfg.epochs = num("epochs", 1)?;
+            if let Some(sh) = kv.get("shard") {
+                let (r, w) = sh.split_once('/').ok_or_else(|| DsmlError::invalid("--shard takes RANK/WORLD"))?;
+                cfg.shard = Some((r.parse().map_err(|_| DsmlError::invalid("bad shard rank"))?, w.parse().map_err(|_| DsmlError::invalid("bad shard world"))?));
+            }
+            let report = b.fit_stream(&Source::from_path(req(&kv, "train")?), &cfg)?;
+            let s = if has("sign") { Some(signer()?) } else { None };
+            let out = req(&kv, "out")?;
+            b.save(Path::new(out), s.as_ref())?;
+            Ok(Json::object()
+                .with("ok", true)
+                .with("model", b.model_name.as_str())
+                .with("artifact", out)
+                .with("features", strs(&report.features))
+                .with("batches", report.batches)
+                .with("rows", report.rows)
+                .with("epochs", report.epochs)
+                .with("class_seed_rows", report.class_seed_rows))
+        }
+        "data-card" => {
+            use dsml::governance::DataCard;
+            let path = req(&kv, "data")?;
+            let df = read_csv(path, &CsvOptions::default())?;
+            let name = kv.get("name").map(String::as_str).unwrap_or(path);
+            let mut card = DataCard::from_frame(name, path, &df, kv.get("target").map(String::as_str))?;
+            for k in ["licence", "collection", "consent", "retention", "owner"] {
+                if let Some(v) = kv.get(k) {
+                    card = card.with_note(k, v);
+                }
+            }
+            write_card(kv.get("out"), card.to_json(), card.to_markdown())
+        }
+        "model-card" => {
+            use dsml::governance::{CardContext, ModelCard, ModelCardInput};
+            let s = if has("verify") { Some(signer()?) } else { None };
+            let art = req(&kv, "artifact")?;
+            let b = RustBackend::load(Path::new(art), s.as_ref())?;
+            let target = req(&kv, "target")?;
+            let load = |path: &str| -> Result<(Matrix, Vec<f64>, Vec<String>, DataFrame)> {
+                let df = read_csv(path, &CsvOptions::default())?;
+                let (xdf, y, _) = df.split_target(target)?;
+                let (x, names, _) = features(&xdf, b.feature_names.as_deref())?;
+                Ok((x, y, names, df))
+            };
+            let (xe, ye, names, dfe) = load(req(&kv, "data")?)?;
+            let (xt, yt) = match kv.get("train") {
+                Some(t) => {
+                    let (x, y, _, _) = load(t)?;
+                    (x, y)
+                }
+                None => (xe.clone(), ye.clone()),
+            };
+            let mut sensitive = vec![];
+            for col in kv.get("sensitive").map(|s| s.split(',').collect::<Vec<_>>()).unwrap_or_default() {
+                let groups: Vec<String> = match dfe.column(col.trim())? {
+                    dsml_data::Column::Categorical(v) => v.iter().map(|g| g.clone().unwrap_or_else(|| "(missing)".into())).collect(),
+                    dsml_data::Column::Numeric(v) => v.iter().map(|g| g.to_string()).collect(),
+                };
+                sensitive.push((col.trim().to_string(), groups));
+            }
+            let text = |k: &str| kv.get(k).cloned().unwrap_or_default();
+            let bytes = std::fs::read(art)?;
+            let card = ModelCard::build(ModelCardInput {
+                name: kv.get("name").map(String::as_str).unwrap_or(b.model_name.as_str()),
+                model: b.estimator(),
+                features: &names,
+                x_train: &xt,
+                y_train: &yt,
+                x_eval: &xe,
+                y_eval: &ye,
+                sensitive: &sensitive,
+                artifact: Some(&bytes),
+                context: CardContext {
+                    owner: text("owner"),
+                    intended_use: text("intended-use"),
+                    out_of_scope_use: text("out-of-scope"),
+                    limitations: text("limitations"),
+                    ethical_considerations: text("ethics"),
+                    risk_level: text("risk-level"),
+                },
+                seed: kv.get("seed").and_then(|v| v.parse().ok()).unwrap_or(0),
+            })?;
+            write_card(kv.get("out"), card.to_json(), card.to_markdown())
+        }
+        "explain" => {
+            let s = if has("verify") { Some(signer()?) } else { None };
+            let b = RustBackend::load(Path::new(req(&kv, "artifact")?), s.as_ref())?;
+            let df = read_csv(req(&kv, "data")?, &CsvOptions::default())?;
+            let (x, names, _) = features(&df, b.feature_names.as_deref())?;
+            let row: usize = kv.get("row").map(|r| r.parse()).transpose().map_err(|_| DsmlError::invalid("--row must be a row index"))?.unwrap_or(0);
+            if row >= x.nrows() {
+                return Err(DsmlError::invalid(format!("--row {row} is past the {} data rows", x.nrows())));
+            }
+            let bg_rows = x.nrows().min(200);
+            let background = Matrix::from_fn(bg_rows, x.ncols(), |i, j| x.get(i * x.nrows() / bg_rows, j));
+            let e = dsml::governance::explain_prediction(b.estimator(), &names, x.row(row), &background, 0)?;
+            Ok(e.to_json().with("ok", true).with("row", row))
+        }
+        "manifest" => {
+            let art = req(&kv, "artifact")?;
+            let b = RustBackend::load(Path::new(art), None)?;
+            let (x, y, _, _, _) = load_xy(req(&kv, "train")?, req(&kv, "target")?)?;
+            let seed: u64 = kv.get("seed").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let m = dsml::governance::ReproManifest::record(b.estimator(), seed, &std::fs::read(art)?, &[("train", &x, Some(&y))]);
+            write_card(kv.get("out"), m.to_json(), String::new())
+        }
+        "verify-manifest" => {
+            let m = dsml::governance::ReproManifest::from_json(&Json::parse(&std::fs::read_to_string(req(&kv, "manifest")?)?)?)?;
+            let (x, y, _, _, _) = load_xy(req(&kv, "train")?, req(&kv, "target")?)?;
+            let problems = m.verify(&std::fs::read(req(&kv, "artifact")?)?, &[("train", &x, Some(&y))]);
+            if problems.is_empty() {
+                Ok(Json::object().with("ok", true).with("verified", true))
+            } else {
+                Err(DsmlError::security(format!("manifest mismatch: {}", problems.join("; "))))
+            }
+        }
         "gym-serve" => {
             let host = kv.get("host").map(|s| s.as_str()).unwrap_or("127.0.0.1");
             let port: u16 = kv.get("port").map(|p| p.parse()).transpose().map_err(|_| DsmlError::invalid("--port must be 0-65535"))?.unwrap_or(5000);
@@ -318,7 +457,7 @@ fn run(args: &[String]) -> Result<Json> {
             dsml::rl::gym_server::serve(listener, cfg)?;
             Ok(Json::object().with("ok", true).with("stopped", true))
         }
-        _ => Err(DsmlError::invalid("usage: dsml <info|models|train|fit|predict|fit-predict|export-onnx|validate-config|keygen|sbom|gym-serve> [--options]  (see crate docs)")),
+        _ => Err(DsmlError::invalid("usage: dsml <info|models|train|fit|predict|fit-predict|export-onnx|validate-config|keygen|sbom|fit-stream|data-card|model-card|explain|manifest|verify-manifest|gym-serve> [--options]  (see crate docs)")),
     }
 }
 

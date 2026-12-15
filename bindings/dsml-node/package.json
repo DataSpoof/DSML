@@ -1,0 +1,14 @@
+{
+  "name": "@dataspoof/dsml",
+  "version": "0.1.0",
+  "description": "DSML for Node.js: Rust machine learning with signed, code-free model files.",
+  "main": "index.js",
+  "license": "MIT",
+  "repository": "https://github.com/DataSpoof/DSML",
+  "engines": { "node": ">=18" },
+  "files": ["index.js", "index.d.ts", "dsml.node"],
+  "scripts": {
+    "build": "cargo build --release && node scripts/copy-addon.js",
+    "test": "node --test test/"
+  }
+}

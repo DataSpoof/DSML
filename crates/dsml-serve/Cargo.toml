@@ -1,0 +1,27 @@
+[package]
+name = "dsml-serve"
+description = "DSML model serving: REST inference server with micro-batching, Prometheus metrics, health checks, a versioned model registry with approvals and rollback, live drift monitoring, and A/B and shadow deployment."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "dsml-serve"
+path = "src/bin/dsml-serve.rs"
+
+[dependencies]
+dsml.workspace = true
+dsml-core.workspace = true
+dsml-data.workspace = true
+dsml-security.workspace = true
+dsml-serialization.workspace = true
+dsml-evaluation.workspace = true
+
+[lints]
+workspace = true

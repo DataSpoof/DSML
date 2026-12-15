@@ -191,10 +191,20 @@ fn models() -> Vec<String> {
         .collect()
 }
 
+/// `(name, is_classifier, is_regressor)` for every registered estimator.
+#[pyfunction]
+fn catalog() -> Vec<(String, bool, bool)> {
+    dsml::estimator_names()
+        .into_iter()
+        .map(|(n, c, r)| (n.to_string(), c, r))
+        .collect()
+}
+
 #[pymodule]
 fn dsml_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", dsml::VERSION)?;
     m.add_class::<PyModel>()?;
     m.add_function(wrap_pyfunction!(models, m)?)?;
+    m.add_function(wrap_pyfunction!(catalog, m)?)?;
     Ok(())
 }

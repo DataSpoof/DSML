@@ -1,0 +1,13 @@
+[package]
+name = "dsml-tracking"
+description = "Experiment tracking for DSML: log parameters, metrics, tags and model artifacts to MLflow and Weights & Biases."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

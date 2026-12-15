@@ -1,0 +1,17 @@
+[book]
+title = "DSML: Rust Based Machine Learning"
+authors = ["DataSpoof"]
+language = "en"
+src = "."
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/DataSpoof/DSML"
+edit-url-template = "https://github.com/DataSpoof/DSML/edit/main/docs/{path}"
+site-url = "/DSML/"
+
+[output.html.search]
+enable = true

@@ -1,0 +1,24 @@
+[package]
+name = "dsml-grpc"
+description = "gRPC inference service for DSML models (tonic), serving the production versions in a dsml-serve model registry."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dsml.workspace = true
+dsml-core.workspace = true
+dsml-security.workspace = true
+dsml-serve.workspace = true
+tonic = "0.12"
+prost = "0.13"
+tokio.workspace = true
+
+[build-dependencies]
+tonic-build = "0.12"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }

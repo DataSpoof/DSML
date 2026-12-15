@@ -1,0 +1,209 @@
+[package]
+name = "dsml-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+description = "Coverage-guided fuzz targets (cargo fuzz / libFuzzer) for DSML's untrusted-input parsers."
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace: keeps libfuzzer-sys out of the main (dependency-free) workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dsml = { path = "../crates/dsml" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "inflate"
+path = "fuzz_targets/inflate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zlib"
+path = "fuzz_targets/zlib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gzip"
+path = "fuzz_targets/gzip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snappy"
+path = "fuzz_targets/snappy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lz4_block"
+path = "fuzz_targets/lz4_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lz4_frame"
+path = "fuzz_targets/lz4_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zstd"
+path = "fuzz_targets/zstd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "brotli"
+path = "fuzz_targets/brotli.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csv"
+path = "fuzz_targets/csv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonl"
+path = "fuzz_targets/jsonl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parquet"
+path = "fuzz_targets/parquet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arrow"
+path = "fuzz_targets/arrow.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "orc"
+path = "fuzz_targets/orc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "npy"
+path = "fuzz_targets/npy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "safetensors"
+path = "fuzz_targets/safetensors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gguf"
+path = "fuzz_targets/gguf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "torch"
+path = "fuzz_targets/torch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "onnx"
+path = "fuzz_targets/onnx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dsmf"
+path = "fuzz_targets/dsmf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hf_tokenizer"
+path = "fuzz_targets/hf_tokenizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "png"
+path = "fuzz_targets/png.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jpeg"
+path = "fuzz_targets/jpeg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wav"
+path = "fuzz_targets/wav.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flac"
+path = "fuzz_targets/flac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mp3"
+path = "fuzz_targets/mp3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vorbis"
+path = "fuzz_targets/vorbis.rs"
+test = false
+doc = false
+bench = false

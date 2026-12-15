@@ -173,13 +173,7 @@ impl ModelArtifact {
             .with("model_type", self.model_type.as_str())
             .with("schema_version", self.schema_version as usize)
             .with("dsml_version", dsml_core::VERSION)
-            .with(
-                "created_unix",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            )
+            .with("created_unix", created_unix())
             .with("metadata", self.metadata.clone())
             .with("tensors", Json::Array(tensors))
             .with("strings", strings)
@@ -419,6 +413,21 @@ impl MigrationRegistry {
         }
         Ok(a)
     }
+}
+
+/// Creation time written into DSMF headers: `SOURCE_DATE_EPOCH` when set (the
+/// reproducible-builds convention, so the same model always serialises to the same bytes),
+/// otherwise the current time.
+fn created_unix() -> u64 {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        })
 }
 
 #[cfg(test)]

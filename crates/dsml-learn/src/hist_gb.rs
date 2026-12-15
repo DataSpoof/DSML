@@ -71,14 +71,15 @@ pub struct HTree {
     pub nodes: Vec<HNode>,
 }
 impl HTree {
-    fn predict_binned(&self, bins: &dyn Fn(usize) -> u16) -> f64 {
+    #[inline]
+    fn predict_binned(&self, bins: &[u16]) -> f64 {
         let mut i = 0;
         loop {
             let n = &self.nodes[i];
             if n.leaf {
                 return n.value;
             }
-            let b = bins(n.feature);
+            let b = bins[n.feature];
             let go_left = if b == u16::MAX {
                 n.missing_left
             } else {
@@ -367,17 +368,32 @@ macro_rules! hgb {
             fn raw(&self, x: &Matrix) -> Matrix {
                 let b = self.binner.as_ref().expect("fitted");
                 let k = self.baseline.len();
-                let mut f = Matrix::from_fn(x.nrows(), k, |_, c| self.baseline[c]);
-                for (r, row) in x.rows_iter().enumerate() {
-                    let bins: Vec<u16> = row.iter().enumerate().map(|(j, v)| b.bin(j, *v)).collect();
-                    let get = |j: usize| bins[j];
-                    for it in &self.trees {
-                        for (c, t) in it.iter().enumerate() {
-                            f.set(r, c, f.get(r, c) + t.predict_binned(&get));
+                // Rows are independent: score blocks of rows in parallel. Each row still adds
+                // the trees in the same order, so results are identical to a sequential loop.
+                const BLOCK: usize = 128;
+                let n_blocks = x.nrows().div_ceil(BLOCK);
+                let work = x.nrows() * self.trees.len().max(1);
+                let threads = if work > 20_000 { default_threads() } else { 1 };
+                let blocks = par_range(n_blocks, threads, |bi| {
+                    let r0 = bi * BLOCK;
+                    let r1 = (r0 + BLOCK).min(x.nrows());
+                    let mut out = Vec::with_capacity((r1 - r0) * k);
+                    let mut bins = vec![0u16; x.ncols()];
+                    for r in r0..r1 {
+                        for (j, v) in x.row(r).iter().enumerate() {
+                            bins[j] = b.bin(j, *v);
                         }
+                        let mut acc = self.baseline.clone();
+                        for it in &self.trees {
+                            for (a, t) in acc.iter_mut().zip(it) {
+                                *a += t.predict_binned(&bins);
+                            }
+                        }
+                        out.extend_from_slice(&acc);
                     }
-                }
-                f
+                    out
+                });
+                Matrix::from_vec(x.nrows(), k, blocks.concat()).expect("shape")
             }
         }
         impl Estimator for $ty {
@@ -440,9 +456,12 @@ macro_rules! hgb {
                             })
                             .unzip();
                         let t = grow_tree(&binned, &nbins, all.clone(), &g, &h, &gp);
+                        let mut row_bins = vec![0u16; binned.len()];
                         for i in 0..n {
-                            let get = |j: usize| binned[j][i];
-                            f.set(i, c, f.get(i, c) + t.predict_binned(&get));
+                            for (rb, col) in row_bins.iter_mut().zip(&binned) {
+                                *rb = col[i];
+                            }
+                            f.set(i, c, f.get(i, c) + t.predict_binned(&row_bins));
                         }
                         iter_trees.push(t);
                     }

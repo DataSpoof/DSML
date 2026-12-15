@@ -18,5 +18,5 @@ sklearn = ["scikit-learn>=1.3", "skops>=0.9"]
 mlpilot = "dsml_mlpilot.pilot:main"
 
 [tool.setuptools]
-packages = ["dsml_mlpilot"]
+packages = ["dsml_mlpilot", "dsml"]
 py-modules = ["dsml_gym"]

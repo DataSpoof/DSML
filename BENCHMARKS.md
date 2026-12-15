@@ -19,7 +19,7 @@ Both report medians: 3 fits, 5 batch predictions, and 201 single-row predictions
 | OS | Windows 11 Home (10.0.26200) |
 | Toolchain | rustc 1.97.0, `--release` (opt-level 3), no `target-cpu=native` |
 | Python side | scikit-learn 1.10.0, NumPy 2.5.4, Python 3.13.14 |
-| Date | 2026-12-14 |
+| Date | 2026-12-15 (after the KNN GEMM, AVX2 matmul, parallel HGB predict and QR least-squares changes; the machine was also running builds, so KMeans and matmul timings are pessimistic) |
 
 ## DSML compared with scikit-learn
 
@@ -36,21 +36,21 @@ Times are in milliseconds (ms) or microseconds (µs), and the score is accuracy 
 
 | task | DSML fit (ms) | sklearn fit (ms) | DSML fit is | DSML 1-row predict (µs) | sklearn 1-row predict (µs) | DSML 1-row predict is | DSML batch predict (ms) | sklearn batch predict (ms) | DSML batch predict is | score DSML / sklearn |
 |---|---|---|---|---|---|---|---|---|---|---|
-| LogisticRegression | 19.7 | 8.9 | 2.2× slower | 0.50 | 157 | **314.2× faster** | 0.21 | 0.19 | 1.1× slower | 0.844 / 0.844 |
-| GaussianNB | 2.1 | 3.2 | **1.5× faster** | 0.50 | 143 | **286.2× faster** | 0.69 | 0.47 | 1.5× slower | 0.839 / 0.839 |
-| KNeighborsClassifier | 22.1 | 1.1 | 19.6× slower | 395 | 956 | **2.4× faster** | 190 | 30.9 | 6.2× slower | 0.802 / 0.802 |
-| DecisionTreeClassifier | 184 | 238 | **1.3× faster** | 0.10 | 119 | **1194.0× faster** | 0.17 | 0.72 | **4.3× faster** | 0.768 / 0.763 |
-| RandomForestClassifier | 701 | 809 | **1.2× faster** | 19.6 | 9712 | **495.5× faster** | 9.7 | 52.8 | **5.4× faster** | 0.843 / 0.840 |
-| GradientBoostingClassifier | 4748 | 6850 | **1.4× faster** | 1.7 | 429 | **252.4× faster** | 2.9 | 3.9 | **1.4× faster** | 0.843 / 0.843 |
-| HistGradientBoostingClassifier | 389 | 397 | about equal | 3.4 | 2085 | **613.1× faster** | 10.0 | 4.1 | 2.5× slower | 0.839 / 0.841 |
-| SVC | 103 | 118 | **1.1× faster** | 24.5 | 343 | **14.0× faster** | 11.1 | 69.8 | **6.3× faster** | 0.834 / 0.834 |
-| LinearRegression | 34.2 | 6.0 | 5.7× slower | 0.10 | 175 | **1747.0× faster** | 0.05 | 0.27 | **5.4× faster** | 1.000 / 1.000 |
-| Ridge | 1.8 | 3.2 | **1.8× faster** | 0.10 | 166 | **1658.0× faster** | 0.04 | 0.14 | **3.5× faster** | 1.000 / 1.000 |
-| RandomForestRegressor | 1954 | 2314 | **1.2× faster** | 15.1 | 8332 | **551.8× faster** | 13.4 | 41.2 | **3.1× faster** | 0.848 / 0.846 |
-| KMeans | 1473 | 873 | 1.7× slower | – | – | – | – | – | – | – |
-| PCA | 4.5 | 2.8 | 1.6× slower | – | – | – | – | – | – | – |
-| StandardScaler | 1.8 | 4.6 | **2.6× faster** | – | – | – | – | – | – | – |
-| matmul 512x512 | 7.3 | 2.8 | 2.6× slower | – | – | – | – | – | – | – |
+| LogisticRegression | 18.1 | 11.6 | 1.6× slower | 0.50 | 175 | **350.6× faster** | 0.22 | 0.29 | **1.3× faster** | 0.844 / 0.844 |
+| GaussianNB | 2.1 | 4.0 | **1.9× faster** | 0.50 | 182 | **363.4× faster** | 0.68 | 0.71 | **1.1× faster** | 0.839 / 0.839 |
+| KNeighborsClassifier | 0.83 | 1.6 | **1.9× faster** | 85.0 | 995 | **11.7× faster** | 61.3 | 30.2 | 2.0× slower | 0.802 / 0.802 |
+| DecisionTreeClassifier | 198 | 256 | **1.3× faster** | 0.10 | 235 | **2351.0× faster** | 0.17 | 1.4 | **8.3× faster** | 0.768 / 0.763 |
+| RandomForestClassifier | 579 | 780 | **1.3× faster** | 13.3 | 7489 | **563.1× faster** | 4.5 | 38.2 | **8.6× faster** | 0.843 / 0.840 |
+| GradientBoostingClassifier | 5241 | 5762 | **1.1× faster** | 1.7 | 293 | **172.4× faster** | 3.1 | 2.8 | 1.1× slower | 0.843 / 0.843 |
+| HistGradientBoostingClassifier | 493 | 448 | 1.1× slower | 3.7 | 2081 | **562.3× faster** | 3.3 | 4.4 | **1.3× faster** | 0.839 / 0.841 |
+| SVC | 103 | 87.6 | 1.2× slower | 27.3 | 257 | **9.4× faster** | 13.2 | 58.6 | **4.4× faster** | 0.834 / 0.834 |
+| LinearRegression | 5.1 | 3.8 | 1.3× slower | 0.20 | 85.2 | **426.0× faster** | 0.04 | 0.15 | **3.7× faster** | 1.000 / 1.000 |
+| Ridge | 2.8 | 2.1 | 1.3× slower | 0.20 | 84.0 | **420.0× faster** | 0.07 | 0.13 | **1.8× faster** | 1.000 / 1.000 |
+| RandomForestRegressor | 1922 | 2022 | **1.1× faster** | 13.1 | 8600 | **656.5× faster** | 18.8 | 38.4 | **2.0× faster** | 0.848 / 0.846 |
+| KMeans | 1924 | 628 | 3.1× slower | – | – | – | – | – | – | – |
+| PCA | 4.6 | 2.6 | 1.8× slower | – | – | – | – | – | – | – |
+| StandardScaler | 1.9 | 4.5 | **2.4× faster** | – | – | – | – | – | – | – |
+| matmul 512x512 | 5.0 | 2.5 | 2.0× slower | – | – | – | – | – | – | – |
 
 DSML called **from Python** through `dsml_native` (`predict_buffer` on one NumPy row) takes the following time per
 single-row prediction, compared with scikit-learn's time per row from the table above:

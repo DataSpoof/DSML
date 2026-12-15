@@ -54,34 +54,36 @@ equivalent. Reproduce with `python scripts/bench_vs_sklearn.py`. Full numbers ar
 
 | Model | Training | Predict 1 row | Predict 2,000 rows | Accuracy or R² (DSML / sklearn) |
 |---|---|---|---|---|
-| LogisticRegression | 2.2× slower | **314× faster** | about equal | 0.844 / 0.844 |
-| GaussianNB | 1.5× faster | **286× faster** | 1.5× slower | 0.839 / 0.839 |
-| KNeighborsClassifier | 20× slower | 2.4× faster | 6.2× slower | 0.802 / 0.802 |
-| DecisionTreeClassifier | 1.3× faster | **over 1,000× faster** | **4.3× faster** | 0.768 / 0.763 |
-| RandomForestClassifier | 1.2× faster | **496× faster** | **5.4× faster** | 0.843 / 0.840 |
-| GradientBoostingClassifier | 1.4× faster | **252× faster** | 1.4× faster | 0.843 / 0.843 |
-| HistGradientBoostingClassifier | about equal | **613× faster** | 2.5× slower | 0.839 / 0.841 |
-| SVC (RBF) | about equal | **14× faster** | **6.3× faster** | 0.834 / 0.834 |
-| LinearRegression | 5.7× slower | **over 1,000× faster** | **5.4× faster** | 1.000 / 1.000 |
-| Ridge | 1.8× faster | **over 1,000× faster** | **3.5× faster** | 1.000 / 1.000 |
-| RandomForestRegressor | 1.2× faster | **552× faster** | **3.1× faster** | 0.848 / 0.846 |
-| KMeans (k=8) | 1.7× slower | – | – | – |
-| PCA (10 components) | 1.6× slower | – | – | – |
-| StandardScaler | 2.6× faster | – | – | – |
-| 512×512 matrix multiply | 2.6× slower | – | – | – |
+| LogisticRegression | 1.6× slower | **351× faster** | 1.3× faster | 0.844 / 0.844 |
+| GaussianNB | 1.9× faster | **363× faster** | about equal | 0.839 / 0.839 |
+| KNeighborsClassifier | 1.9× faster | **12× faster** | 2.0× slower | 0.802 / 0.802 |
+| DecisionTreeClassifier | 1.3× faster | **over 1,000× faster** | **8.3× faster** | 0.768 / 0.763 |
+| RandomForestClassifier | 1.3× faster | **563× faster** | **8.6× faster** | 0.843 / 0.840 |
+| GradientBoostingClassifier | 1.1× faster | **172× faster** | about equal | 0.843 / 0.843 |
+| HistGradientBoostingClassifier | about equal | **562× faster** | 1.3× faster | 0.839 / 0.841 |
+| SVC (RBF) | 1.2× slower | **9× faster** | **4.4× faster** | 0.834 / 0.834 |
+| LinearRegression | 1.3× slower | **426× faster** | **3.7× faster** | 1.000 / 1.000 |
+| Ridge | 1.3× slower | **420× faster** | 1.8× faster | 1.000 / 1.000 |
+| RandomForestRegressor | 1.1× faster | **657× faster** | **2.0× faster** | 0.848 / 0.846 |
+| KMeans (k=8) | 3.1× slower* | – | – | – |
+| PCA (10 components) | 1.8× slower | – | – | – |
+| StandardScaler | 2.4× faster | – | – | – |
+| 512×512 matrix multiply | 2.0× slower | – | – | – |
+
+\* Measured while the machine was compiling; the previous quiet run gave 1.7× slower.
 
 **What this means:**
 
 * **Faster: predicting one row at a time.** This is DSML's clear win. A prediction takes 0.1–25 µs in DSML and
   120–9,700 µs in scikit-learn, where most of the time goes on Python-level input checks.
   Called from Python through DSML's bindings, a single prediction still takes only 1–16 µs.
-* **Faster: tree models, SVMs and linear models.** These predict 3–6× faster on batches. Tree
-  ensembles also train 1.2–1.4× faster.
+* **Faster: tree models, SVMs and linear models.** These predict 2–9× faster on batches. Tree
+  ensembles also train 1.1–1.3× faster.
 * **Slower: some algorithms.**
-  * k-nearest neighbours is 6–20× slower, because DSML has no ball tree for data with more than 16 features.
-  * `LinearRegression` trains 5.7× slower, because DSML uses an SVD for robustness; `Ridge` is faster.
-  * K-means, PCA and matrix multiply are 1.6–2.6× slower, because DSML does not use a tuned BLAS library.
-  * Histogram gradient boosting predicts batches 2.5× slower.
+  * k-nearest neighbours now trains faster and predicts single rows 12× faster, but predicts large
+    batches 2× slower: distances use a blocked GEMM, but there is no ball tree above 16 features.
+  * K-means, PCA and matrix multiply are 1.8–3× slower, because DSML does not use a tuned BLAS library.
+  * Small linear-model training (a few milliseconds) is 1.3–1.6× slower; at that size it is a tie in practice.
 
 ## Why DSML
 
@@ -196,6 +198,46 @@ preds = model.predict(X_test)
 `bindings/dsml-python`, built with `maturin`). Otherwise it falls back to the `dsml` CLI. `SklearnBackend` saves
 models only through `skops`, never through pickle.
 
+## scikit-learn-compatible Python API
+
+```python
+from dsml import RandomForestClassifier, LogisticRegression   # any DSML estimator
+from sklearn.model_selection import GridSearchCV, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+clf = RandomForestClassifier(n_estimators=200, random_state=0).fit(X_train, y_train)
+clf.predict(X_test); clf.predict_proba(X_test); clf.score(X_test, y_test)
+cross_val_score(make_pipeline(StandardScaler(), LogisticRegression()), X, y, cv=5)
+clf.save("model.dsmf", key=signing_key)        # signed, code-free model file (no pickle)
+```
+
+See [docs/migrating-from-sklearn.md](docs/migrating-from-sklearn.md). Java (`bindings/dsml-java`,
+JNI) and Node.js (`bindings/dsml-node`, N-API) bindings expose the same models.
+
+## Enterprise features
+
+| Area | What you get |
+|---|---|
+| **Serving** | `dsml-serve`: a REST inference server with micro-batching, Prometheus `/metrics`, health and readiness probes, request limits, A/B splits, shadow deployments, hot reload, live drift monitoring and JSON access logs. gRPC (`dsml-grpc`) and Kafka (`dsml-kafka`) are available as integrations. |
+| **Governance** | A model registry with stages, required approvals with separation of duties, SHA-256 pinning, signature enforcement, rollback and an audit history. Also data cards (with a PII scan), model cards (with fairness by group), per-prediction explanations and reproducibility manifests. |
+| **Supply chain** | No third-party crates in the core. Ed25519-signed models and a signed model hub. Releases come with SBOMs, Sigstore signatures and SLSA provenance. 27 parsers are fuzzed nightly. |
+| **Deployment** | A distroless non-root container, Docker Compose with Prometheus, and a hardened Helm chart (HPA, PDB, NetworkPolicy, ServiceMonitor). |
+| **Security integrations** | OIDC SSO with role mapping, HashiCorp Vault (KV and Transit), and SIEM export (CEF, OCSF, syslog). |
+| **Data and MLOps** | S3, Azure and GCS storage; PostgreSQL, Snowflake and BigQuery; MLflow and W&B tracking; Airflow and Kubeflow templates; out-of-core training (`dsml fit-stream`). |
+| **Scale** | Streaming training over Parquet row groups, sharding, encrypted ring all-reduce, and GPU training (`dsml_gpu::train`). |
+
+```bash
+dsml-serve registry register --root registry --name churn --artifact model.dsmf --by alice --reference ref.csv
+dsml-serve registry approve  --root registry --name churn --version 1 --by bob
+dsml-serve registry promote  --root registry --name churn --version 1 --stage production --by bob
+dsml-serve serve --root registry --model churn --port 8080 --token-env DSML_TOKEN
+helm install churn deploy/helm/dsml-serve --set registry.existingClaim=dsml-registry
+```
+
+Read [docs/serving.md](docs/serving.md), [integrations/README.md](integrations/README.md),
+[docs/stability.md](docs/stability.md) and [docs/compliance.md](docs/compliance.md).
+
 ## Example notebooks
 
 [`notebooks/`](notebooks/README.md) holds 19 Jupyter notebooks, from a first tour to classical ML,
@@ -240,7 +282,11 @@ The minimum supported Rust version is 1.75.
 | [TASKS.md](TASKS.md) | Work breakdown and status |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Ground rules and workflow |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes |
-| [RELEASING.md](RELEASING.md) | How release artifacts are built and published |
+| [RELEASING.md](RELEASING.md) | How release artifacts are built, signed and (optionally) published |
+| [docs/serving.md](docs/serving.md) | Registry, serving, deployment, model hub and audit evidence |
+| [docs/migrating-from-sklearn.md](docs/migrating-from-sklearn.md) | Moving scikit-learn code and models to DSML |
+| [docs/stability.md](docs/stability.md) | API stability, deprecation and support windows |
+| [docs/compliance.md](docs/compliance.md) | SOC 2, ISO 27001, EU AI Act, GDPR and HIPAA control mapping |
 
 ## License
 

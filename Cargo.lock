@@ -223,6 +223,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsml-serve"
+version = "0.1.0"
+dependencies = [
+ "dsml",
+ "dsml-core",
+ "dsml-data",
+ "dsml-evaluation",
+ "dsml-security",
+ "dsml-serialization",
+]
+
+[[package]]
 name = "dsml-tensor"
 version = "0.1.0"
 dependencies = [

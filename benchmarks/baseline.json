@@ -1,0 +1,226 @@
+{
+ "sklearn": "1.10.0",
+ "dsml_ms": {
+  "LogisticRegression": [
+   18.1,
+   0.22,
+   0.5,
+   0.8435
+  ],
+  "GaussianNB": [
+   2.14,
+   0.68,
+   0.5,
+   0.8385
+  ],
+  "KNeighborsClassifier": [
+   0.83,
+   61.33,
+   85.0,
+   0.802
+  ],
+  "DecisionTreeClassifier": [
+   198.27,
+   0.17,
+   0.1,
+   0.768
+  ],
+  "RandomForestClassifier": [
+   578.67,
+   4.45,
+   13.3,
+   0.8425
+  ],
+  "GradientBoostingClassifier": [
+   5241.05,
+   3.15,
+   1.7,
+   0.8425
+  ],
+  "HistGradientBoostingClassifier": [
+   492.71,
+   3.27,
+   3.7,
+   0.839
+  ],
+  "SVC": [
+   102.77,
+   13.19,
+   27.3,
+   0.834
+  ],
+  "LinearRegression": [
+   5.09,
+   0.04,
+   0.2,
+   1.0
+  ],
+  "Ridge": [
+   2.77,
+   0.07,
+   0.2,
+   1.0
+  ],
+  "RandomForestRegressor": [
+   1921.96,
+   18.81,
+   13.1,
+   0.8477
+  ],
+  "KMeans": [
+   1923.72,
+   null,
+   null,
+   null
+  ],
+  "PCA": [
+   4.57,
+   null,
+   null,
+   null
+  ],
+  "StandardScaler": [
+   1.88,
+   null,
+   null,
+   null
+  ],
+  "matmul 512x512": [
+   4.97,
+   null,
+   null,
+   null
+  ]
+ },
+ "sklearn_ms": {
+  "LogisticRegression": [
+   11.622899999565561,
+   0.289100000372855,
+   175.29999968246557,
+   0.8435
+  ],
+  "GaussianNB": [
+   3.993899999841233,
+   0.7149999983084854,
+   181.70000112149864,
+   0.8385
+  ],
+  "KNeighborsClassifier": [
+   1.5668999985791743,
+   30.16869999919436,
+   995.2000000339467,
+   0.802
+  ],
+  "DecisionTreeClassifier": [
+   255.788800001028,
+   1.4042000002518762,
+   235.1000002818182,
+   0.763
+  ],
+  "RandomForestClassifier": [
+   780.3309999999328,
+   38.18909999972675,
+   7488.699999157689,
+   0.84
+  ],
+  "GradientBoostingClassifier": [
+   5762.027999999191,
+   2.7757000007113675,
+   292.9999991465593,
+   0.843
+  ],
+  "HistGradientBoostingClassifier": [
+   447.6993999996921,
+   4.392700000607874,
+   2080.6000011361903,
+   0.8405
+  ],
+  "SVC": [
+   87.60299999994459,
+   58.55119999978342,
+   257.3000001575565,
+   0.834
+  ],
+  "LinearRegression": [
+   3.814900001088972,
+   0.14710000141349155,
+   85.19999937561806,
+   0.9999788612521948
+  ],
+  "Ridge": [
+   2.115699999194476,
+   0.12819999938074034,
+   84.00000115216244,
+   0.9999788668930751
+  ],
+  "RandomForestRegressor": [
+   2022.3272000002908,
+   38.405200000852346,
+   8599.799999501556,
+   0.8460976173145415
+  ],
+  "KMeans": [
+   627.888900000471,
+   null,
+   null,
+   null
+  ],
+  "PCA": [
+   2.5763000012375414,
+   null,
+   null,
+   null
+  ],
+  "StandardScaler": [
+   4.474699999263976,
+   null,
+   null,
+   null
+  ],
+  "matmul 512x512": [
+   2.466699999786215,
+   null,
+   null,
+   null
+  ]
+ },
+ "ratios": {
+  "LogisticRegression/fit": 1.5572705607616464,
+  "LogisticRegression/batch_predict": 0.7609823580638669,
+  "LogisticRegression/single_row_predict": 0.0028522532852577787,
+  "GaussianNB/fit": 0.5358171211309923,
+  "GaussianNB/batch_predict": 0.9510489532988997,
+  "GaussianNB/single_row_predict": 0.00275178864564597,
+  "KNeighborsClassifier/fit": 0.5297083417911949,
+  "KNeighborsClassifier/batch_predict": 2.032901649777345,
+  "KNeighborsClassifier/single_row_predict": 0.0854099678427458,
+  "DecisionTreeClassifier/fit": 0.775131671125566,
+  "DecisionTreeClassifier/batch_predict": 0.12106537528094753,
+  "DecisionTreeClassifier/single_row_predict": 0.0004253509139945911,
+  "RandomForestClassifier/fit": 0.7415699235325135,
+  "RandomForestClassifier/batch_predict": 0.11652539599078901,
+  "RandomForestClassifier/single_row_predict": 0.0017760091873751057,
+  "GradientBoostingClassifier/fit": 0.9095842644292489,
+  "GradientBoostingClassifier/batch_predict": 1.1348488666616368,
+  "GradientBoostingClassifier/single_row_predict": 0.005802047798469979,
+  "HistGradientBoostingClassifier/fit": 1.10053754818599,
+  "HistGradientBoostingClassifier/batch_predict": 0.7444168733461171,
+  "HistGradientBoostingClassifier/single_row_predict": 0.0017783331721520116,
+  "SVC/fit": 1.1731333401831558,
+  "SVC/batch_predict": 0.22527292352759276,
+  "SVC/single_row_predict": 0.10610182659651368,
+  "LinearRegression/fit": 1.3342420505247967,
+  "LinearRegression/batch_predict": 0.27192385870590025,
+  "LinearRegression/single_row_predict": 0.0023474178575784662,
+  "Ridge/fit": 1.3092593472867797,
+  "Ridge/batch_predict": 0.546021843511149,
+  "Ridge/single_row_predict": 0.002380952348294716,
+  "RandomForestRegressor/fit": 0.9503704445055794,
+  "RandomForestRegressor/batch_predict": 0.4897774259626962,
+  "RandomForestRegressor/single_row_predict": 0.0015232912394194372,
+  "KMeans/fit": 3.063790425342058,
+  "PCA/fit": 1.7738617388521418,
+  "StandardScaler/fit": 0.4201398977158766,
+  "matmul 512x512/fit": 2.014837637503848
+ }
+}

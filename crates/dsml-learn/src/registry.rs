@@ -382,6 +382,20 @@ pub fn register_persistence() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two `to_bytes` calls can straddle a second boundary, so blank the creation time
+    /// (same number of digits, so the header length is unchanged).
+    fn without_timestamp(mut b: Vec<u8>) -> Vec<u8> {
+        let key = b"\"created_unix\":";
+        if let Some(at) = b.windows(key.len()).position(|w| w == key) {
+            let mut i = at + key.len();
+            while i < b.len() && b[i].is_ascii_digit() {
+                b[i] = b'0';
+                i += 1;
+            }
+        }
+        b
+    }
     use dsml_core::{params, Matrix, Rng};
     #[test]
     fn every_registered_estimator_fits() {
@@ -456,8 +470,8 @@ mod tests {
             }
             let again = estimator_to_artifact(loaded.as_ref()).unwrap();
             assert_eq!(
-                again.to_bytes(),
-                a.to_bytes(),
+                without_timestamp(again.to_bytes()),
+                without_timestamp(a.to_bytes()),
                 "{name}: artifact not byte-stable"
             );
         };
@@ -595,8 +609,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: load: {e}"));
             assert_eq!(t.transform(&x).unwrap(), l.transform(&x).unwrap(), "{name}");
             assert_eq!(
-                transformer_to_artifact(l.as_ref()).unwrap().to_bytes(),
-                a.to_bytes(),
+                without_timestamp(transformer_to_artifact(l.as_ref()).unwrap().to_bytes()),
+                without_timestamp(a.to_bytes()),
                 "{name}"
             );
             n += 1;
@@ -627,8 +641,8 @@ mod tests {
                 assert_eq!(p, l.predict(&x).unwrap(), "{name}");
             }
             assert_eq!(
-                clusterer_to_artifact(l.as_ref()).unwrap().to_bytes(),
-                a.to_bytes(),
+                without_timestamp(clusterer_to_artifact(l.as_ref()).unwrap().to_bytes()),
+                without_timestamp(a.to_bytes()),
                 "{name}"
             );
             n += 1;

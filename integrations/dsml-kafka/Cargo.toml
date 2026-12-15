@@ -1,0 +1,14 @@
+[package]
+name = "dsml-kafka"
+description = "Streaming inference for DSML: consume feature records from Kafka, predict, and publish results (librdkafka via rdkafka)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dsml.workspace = true
+dsml-core.workspace = true
+serde_json.workspace = true
+rdkafka = { version = "0.37", features = ["cmake-build", "ssl-vendored"] }

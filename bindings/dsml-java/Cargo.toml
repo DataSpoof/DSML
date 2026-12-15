@@ -1,0 +1,23 @@
+[package]
+name = "dsml-java"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Java (JNI) bindings for DSML: ai.dataspoof.dsml.Model."
+publish = false
+
+# Standalone workspace: keeps the jni crate out of the main (dependency-free) workspace.
+[workspace]
+
+[lib]
+name = "dsml_java"
+crate-type = ["cdylib"]
+
+[dependencies]
+dsml = { path = "../../crates/dsml" }
+dsml-core = { path = "../../crates/dsml-core" }
+dsml-security = { path = "../../crates/dsml-security" }
+jni = "0.21"
+
+[profile.release]
+debug = false

@@ -25,6 +25,7 @@
 //! tensor type or autograd on the GPU yet.
 
 mod shaders;
+pub mod train;
 
 use dsml_core::{DsmlError, Result};
 use dsml_tensor::Tensor;

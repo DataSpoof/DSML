@@ -418,6 +418,10 @@ struct BatchReader<'a> {
     node: usize,
     bufs: Vec<std::borrow::Cow<'a, [u8]>>,
     buf: usize,
+    /// Upper bound on any field's length: every supported type stores at least one bit
+    /// per row (data, offsets or bitmap), so a longer field is corrupt. Checked before
+    /// any per-row allocation.
+    max_rows: usize,
 }
 
 impl<'a> BatchReader<'a> {
@@ -431,7 +435,13 @@ impl<'a> BatchReader<'a> {
         if len < 0 {
             return Err(bad("negative field length"));
         }
-        Ok((len as usize, nulls))
+        let len = len as usize;
+        if len > self.max_rows {
+            return Err(bad(format!(
+                "field length {len} is larger than its buffers can hold"
+            )));
+        }
+        Ok((len, nulls))
     }
     fn next_buf(&mut self) -> Result<&[u8]> {
         let b = self
@@ -738,6 +748,12 @@ fn read_batch(
             _ => std::borrow::Cow::Borrowed(raw),
         });
     }
+    let max_rows = bufs
+        .iter()
+        .map(|b| b.len())
+        .sum::<usize>()
+        .saturating_mul(8)
+        .saturating_add(8);
     let mut r = BatchReader {
         fb,
         ns,
@@ -745,6 +761,7 @@ fn read_batch(
         node: 0,
         bufs,
         buf: 0,
+        max_rows,
     };
     let mut it = cols.iter_mut();
     for f in fields {
@@ -1005,6 +1022,29 @@ pub fn write_arrow_file(df: &DataFrame, path: impl AsRef<std::path::Path>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_field_length_is_an_error_not_an_allocation() {
+        // A batch claiming 2^40 rows with tiny buffers used to try to allocate ~1 TB and
+        // abort the process (found by tests/fuzz_smoke.rs). It must be a clean error.
+        let df = DataFrame::from_columns(vec![(
+            "x".to_string(),
+            Column::Numeric(vec![1.0, 2.0, 3.0]),
+        )])
+        .unwrap();
+        let bytes = write_arrow_ipc(&df, ArrowFormat::Stream).unwrap();
+        let mut hits = 0;
+        // overwrite each 8-byte-aligned value equal to the row count (3) with 2^40
+        for at in (0..bytes.len() - 8).step_by(8) {
+            if bytes[at..at + 8] == 3i64.to_le_bytes() {
+                let mut bad = bytes.clone();
+                bad[at..at + 8].copy_from_slice(&(1i64 << 40).to_le_bytes());
+                hits += 1;
+                assert!(read_arrow_ipc(&bad).is_err());
+            }
+        }
+        assert!(hits > 0, "row count not found in the encoded batch");
+    }
 
     fn frame(n: usize) -> DataFrame {
         let num: Vec<f64> = (0..n)

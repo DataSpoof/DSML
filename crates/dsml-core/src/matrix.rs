@@ -232,37 +232,17 @@ impl Matrix {
                 data: out,
             });
         }
-        // Cache blocking: a block of MC rows of A is multiplied by a KC×NC panel of B that
-        // stays in L2 while every row of the block uses it. For each output element the
-        // terms are still added in increasing p, so results equal the unblocked loop.
-        const MC: usize = 32;
-        const KC: usize = 128;
-        const NC: usize = 256;
-        let block = |bi: usize, oblk: &mut [f64]| {
-            let r0 = bi * MC;
-            let rows = oblk.len() / m;
-            for j0 in (0..m).step_by(NC) {
-                let j1 = (j0 + NC).min(m);
-                for p0 in (0..k).step_by(KC) {
-                    let p1 = (p0 + KC).min(k);
-                    for ii in 0..rows {
-                        let arow = &self.data[(r0 + ii) * k..(r0 + ii + 1) * k];
-                        let orow = &mut oblk[ii * m + j0..ii * m + j1];
-                        for p in p0..p1 {
-                            let a = arow[p];
-                            if a != 0.0 {
-                                simd::axpy(a, &other.data[p * m + j0..p * m + j1], orow);
-                            }
-                        }
+        if n >= 4 && m >= 8 && k >= 8 {
+            self.matmul_packed(other, &mut out);
+        } else {
+            // Small or thin products: row-wise axpy (packing would cost more than it saves).
+            for (i, orow) in out.chunks_mut(m).enumerate() {
+                let arow = &self.data[i * k..(i + 1) * k];
+                for (p, &a) in arow.iter().enumerate() {
+                    if a != 0.0 {
+                        simd::axpy(a, &other.data[p * m..(p + 1) * m], orow);
                     }
                 }
-            }
-        };
-        if n * k * m > 2_000_000 && n > 1 {
-            parallel::par_chunks_mut(&mut out, MC * m, block);
-        } else {
-            for (bi, oblk) in out.chunks_mut(MC * m).enumerate() {
-                block(bi, oblk);
             }
         }
         Ok(Matrix {
@@ -270,6 +250,78 @@ impl Matrix {
             cols: m,
             data: out,
         })
+    }
+
+    /// GotoBLAS-style product into `out` (n×m, zeroed): B is packed once into 8-column
+    /// strips, each 4-row slice of A is packed per KC-deep panel, and a register-blocked 4×8
+    /// kernel ([`simd::kernel_4x8`]) accumulates each tile. Row blocks run in parallel.
+    fn matmul_packed(&self, other: &Matrix, out: &mut [f64]) {
+        const MR: usize = 4;
+        const NR: usize = 8;
+        const KC: usize = 256;
+        let (n, k, m) = (self.rows, self.cols, other.cols);
+        let parallel = n * k * m > 2_000_000 && n > 2 * MR;
+        // Row block: up to 64 rows, but small enough to give every thread about two blocks.
+        let mc = if parallel {
+            let threads = parallel::default_threads().max(1);
+            n.div_ceil(threads).div_ceil(MR).clamp(2, 16) * MR
+        } else {
+            n
+        };
+        let strips = m.div_ceil(NR);
+        // bp[(s * k + p) * 8 + j] = B[p, s * 8 + j], zero-padded past column m
+        let mut bp = vec![0.0; strips * k * NR];
+        for p in 0..k {
+            let row = &other.data[p * m..(p + 1) * m];
+            for s in 0..strips {
+                let j0 = s * NR;
+                let w = (m - j0).min(NR);
+                let at = (s * k + p) * NR;
+                bp[at..at + w].copy_from_slice(&row[j0..j0 + w]);
+            }
+        }
+        let block = |bi: usize, oblk: &mut [f64]| {
+            let r0 = bi * mc;
+            let rows = oblk.len() / m;
+            let mut ap = vec![0.0; KC * MR];
+            let mut tile = [0.0; MR * NR];
+            for p0 in (0..k).step_by(KC) {
+                let kc = (k - p0).min(KC);
+                for q in (0..rows).step_by(MR) {
+                    let qr = (rows - q).min(MR);
+                    for p in 0..kc {
+                        for r in 0..MR {
+                            ap[p * MR + r] = if r < qr {
+                                self.data[(r0 + q + r) * k + p0 + p]
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    for s in 0..strips {
+                        let j0 = s * NR;
+                        let w = (m - j0).min(NR);
+                        let panel = &bp[(s * k + p0) * NR..(s * k + p0 + kc) * NR];
+                        if qr == MR && w == NR {
+                            simd::kernel_4x8(kc, &ap, panel, &mut oblk[q * m + j0..], m);
+                        } else {
+                            tile.fill(0.0);
+                            simd::kernel_4x8(kc, &ap, panel, &mut tile, NR);
+                            for r in 0..qr {
+                                for j in 0..w {
+                                    oblk[(q + r) * m + j0 + j] += tile[r * NR + j];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if parallel {
+            parallel::par_chunks_mut(out, mc * m, block);
+        } else {
+            block(0, out);
+        }
     }
 
     /// `self * v` for a vector `v`.
@@ -582,6 +634,10 @@ mod tests {
             (33, 129, 257),
             (70, 260, 600),
             (5, 0, 4),
+            (4, 8, 8),
+            (5, 17, 9),
+            (7, 300, 15),
+            (130, 513, 70),
         ] {
             let a = Matrix::from_fn(n, k, |i, j| ((i * 31 + j * 7) % 17) as f64 - 8.0);
             let b = Matrix::from_fn(k, m, |i, j| ((i * 13 + j * 3) % 11) as f64 * 0.25);

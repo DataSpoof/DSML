@@ -1,0 +1,19 @@
+[package]
+name = "dsml-identity"
+description = "Single sign-on for DSML services: OpenID Connect (OIDC) JWT validation with JWKS discovery and role mapping, pluggable into dsml-serve."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+dsml-serve.workspace = true
+jsonwebtoken = "9"
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+dsml-security.workspace = true

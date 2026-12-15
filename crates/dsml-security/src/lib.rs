@@ -33,6 +33,7 @@ pub mod privacy;
 pub mod redact;
 pub mod robustness;
 pub mod sandbox;
+pub mod siem;
 pub mod signing;
 pub mod supply_chain;
 

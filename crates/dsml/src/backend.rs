@@ -96,6 +96,17 @@ impl RustBackend {
     pub fn estimator(&self) -> &dyn Estimator {
         self.model.as_ref()
     }
+    /// Out-of-core training with `partial_fit` (see [`crate::stream`]).
+    pub fn fit_stream(
+        &mut self,
+        source: &crate::stream::Source,
+        cfg: &crate::stream::StreamConfig,
+    ) -> Result<crate::stream::StreamReport> {
+        let r = crate::stream::fit_stream(self.model.as_mut(), source, cfg)?;
+        self.fitted = true;
+        self.feature_names = Some(r.features.clone());
+        Ok(r)
+    }
     fn check_fitted(&self) -> Result<()> {
         if self.fitted {
             Ok(())

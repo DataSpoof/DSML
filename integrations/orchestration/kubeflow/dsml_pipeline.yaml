@@ -1,0 +1,73 @@
+# Kubeflow Pipelines (KFP v2 IR) pipeline: train a DSML model, write its model card and
+# reproducibility manifest. Upload with the KFP UI or `kfp pipeline upload`.
+# Each component runs the DSML container image; artifacts flow between steps as KFP artifacts.
+pipelineInfo:
+  name: dsml-train
+sdkVersion: kfp-2.7.0
+schemaVersion: 2.1.0
+root:
+  inputDefinitions:
+    parameters:
+      model: {parameterType: STRING, defaultValue: SGDClassifier}
+      target: {parameterType: STRING, defaultValue: label}
+    artifacts:
+      train_data: {artifactType: {schemaTitle: system.Dataset, schemaVersion: 0.0.1}}
+      eval_data: {artifactType: {schemaTitle: system.Dataset, schemaVersion: 0.0.1}}
+  dag:
+    tasks:
+      train:
+        taskInfo: {name: train}
+        componentRef: {name: comp-train}
+        inputs:
+          parameters:
+            model: {componentInputParameter: model}
+            target: {componentInputParameter: target}
+          artifacts:
+            data: {componentInputArtifact: train_data}
+      model-card:
+        taskInfo: {name: model-card}
+        componentRef: {name: comp-model-card}
+        dependentTasks: [train]
+        inputs:
+          parameters:
+            target: {componentInputParameter: target}
+          artifacts:
+            model: {taskOutputArtifact: {producerTask: train, outputArtifactKey: model}}
+            data: {componentInputArtifact: eval_data}
+components:
+  comp-train:
+    executorLabel: exec-train
+    inputDefinitions:
+      parameters:
+        model: {parameterType: STRING}
+        target: {parameterType: STRING}
+      artifacts:
+        data: {artifactType: {schemaTitle: system.Dataset, schemaVersion: 0.0.1}}
+    outputDefinitions:
+      artifacts:
+        model: {artifactType: {schemaTitle: system.Model, schemaVersion: 0.0.1}}
+  comp-model-card:
+    executorLabel: exec-model-card
+    inputDefinitions:
+      parameters:
+        target: {parameterType: STRING}
+      artifacts:
+        model: {artifactType: {schemaTitle: system.Model, schemaVersion: 0.0.1}}
+        data: {artifactType: {schemaTitle: system.Dataset, schemaVersion: 0.0.1}}
+    outputDefinitions:
+      artifacts:
+        card: {artifactType: {schemaTitle: system.Markdown, schemaVersion: 0.0.1}}
+deploymentSpec:
+  executors:
+    exec-train:
+      container:
+        image: ghcr.io/dataspoof/dsml-serve:0.1.0
+        command: [/usr/local/bin/dsml]
+        args: [fit-stream, --model, "{{$.inputs.parameters['model']}}", --train, "{{$.inputs.artifacts['data'].path}}",
+               --target, "{{$.inputs.parameters['target']}}", --out, "{{$.outputs.artifacts['model'].path}}"]
+    exec-model-card:
+      container:
+        image: ghcr.io/dataspoof/dsml-serve:0.1.0
+        command: [/usr/local/bin/dsml]
+        args: [model-card, --artifact, "{{$.inputs.artifacts['model'].path}}", --data, "{{$.inputs.artifacts['data'].path}}",
+               --target, "{{$.inputs.parameters['target']}}", --out, "{{$.outputs.artifacts['card'].path}}"]

@@ -1,0 +1,16 @@
+dsml-serve is deployed as {{ include "dsml-serve.fullname" . }}.
+
+  kubectl port-forward svc/{{ include "dsml-serve.fullname" . }} 8080:{{ .Values.service.port }}
+  curl localhost:8080/healthz
+  curl -H "Authorization: Bearer $TOKEN" localhost:8080/v1/models
+{{- if not .Values.auth.existingSecret }}
+
+WARNING: auth.existingSecret is empty, so the API has no authentication.
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+
+Only pods labelled {{ include "dsml-serve.fullname" . }}-client=true (or matching networkPolicy.ingressFrom) can connect.
+{{- end }}
+
+After promoting or rolling back a model in the registry, call
+POST /v1/models/<name>/reload on each replica (or restart the deployment).

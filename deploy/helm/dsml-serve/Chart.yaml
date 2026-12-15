@@ -1,0 +1,11 @@
+apiVersion: v2
+name: dsml-serve
+description: DSML model server - REST inference with micro-batching, Prometheus metrics, model registry, drift monitoring, A/B and shadow deployment.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+license: MIT
+home: https://github.com/DataSpoof/DSML
+sources:
+  - https://github.com/DataSpoof/DSML
+keywords: [machine-learning, inference, model-serving, rust]

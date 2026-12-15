@@ -152,3 +152,158 @@ jobs:
       - name: No third-party crates in the main workspace
         run: |
           if grep -n 'source = "registry' Cargo.lock; then echo "registry dependency found"; exit 1; fi
+
+  benchmark:
+    name: Benchmark against scikit-learn (regression gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install scikit-learn numpy
+      - name: DSML vs scikit-learn on identical data
+        run: |
+          python scripts/bench_vs_sklearn.py --json bench.json --baseline benchmarks/baseline.json | tee bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark
+          path: |
+            bench.json
+            bench.md
+
+  container:
+    name: Docker image and Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t dsml-serve:ci .
+      - name: Smoke test (registry, promotion, serving, metrics)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/w" && chmod 777 "$RUNNER_TEMP/w"
+          run() { docker run --rm -v "$RUNNER_TEMP/w:/w" --entrypoint "$1" dsml-serve:ci "${@:2}"; }
+          printf 'a,b,y\n1,2,5\n2,1,5\n3,3,9\n4,0,8\n5,5,15\n6,1,13\n' > "$RUNNER_TEMP/w/train.csv"
+          cut -d, -f1,2 "$RUNNER_TEMP/w/train.csv" > "$RUNNER_TEMP/w/ref.csv"
+          run /usr/local/bin/dsml fit --model LinearRegression --train /w/train.csv --target y --out /w/m.dsmf
+          run /usr/local/bin/dsml-serve registry init --root /w/reg
+          run /usr/local/bin/dsml-serve registry register --root /w/reg --name price --artifact /w/m.dsmf --by ci --reference /w/ref.csv
+          run /usr/local/bin/dsml-serve registry approve --root /w/reg --name price --version 1 --by reviewer
+          run /usr/local/bin/dsml-serve registry promote --root /w/reg --name price --version 1 --stage production --by reviewer
+          docker run -d --name srv -p 8080:8080 -e DSML_API_TOKEN=ci-token-0123456789abcdef -v "$RUNNER_TEMP/w:/w:ro" --read-only --cap-drop ALL \
+            dsml-serve:ci serve --root /w/reg --model price --host 0.0.0.0 --token-env DSML_API_TOKEN
+          for i in $(seq 30); do curl -fs localhost:8080/readyz && break; sleep 1; done
+          curl -fs -H "Authorization: Bearer ci-token-0123456789abcdef" -d '{"inputs":{"a":[7],"b":[2]}}' localhost:8080/v1/models/price/predict | tee pred.json
+          grep -q predictions pred.json
+          curl -fs -H "Authorization: Bearer ci-token-0123456789abcdef" localhost:8080/metrics | grep dsml_requests_total
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/v1/models)" = 401
+          docker logs srv
+      - uses: azure/setup-helm@v4
+      - name: Helm lint and render
+        run: |
+          helm lint deploy/helm/dsml-serve --set registry.existingClaim=models
+          helm template t deploy/helm/dsml-serve --set registry.existingClaim=models \
+            --set auth.existingSecret=api --set serviceMonitor.enabled=true \
+            --set 'models[0].name=price' --set 'models[0].split=1:90\,2:10' --set 'models[0].shadow=3' > rendered.yaml
+          grep -q -- '--split' rendered.yaml && grep -q 'price=1:90,2:10' rendered.yaml && grep -q 'readOnlyRootFilesystem: true' rendered.yaml
+          ! helm template t deploy/helm/dsml-serve 2>/dev/null   # a registry volume is required
+
+  docs:
+    name: Documentation site (mdBook)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mdBook
+        run: |
+          curl -sSL https://github.com/rust-lang/mdBook/releases/download/v0.4.40/mdbook-v0.4.40-x86_64-unknown-linux-gnu.tar.gz | tar -xz
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: mdbook build docs
+      - name: API docs (no broken intra-doc links)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs-site
+          path: target/book
+
+  integrations:
+    name: Integration crates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    services:
+      postgres:
+        image: ${{ matrix.os == 'ubuntu-latest' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_PASSWORD: dsml-ci-only
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: integrations
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: integrations
+      - name: Test (cloud, identity, secrets, tracking, sql, grpc)
+        env:
+          DSML_PG_URL: ${{ matrix.os == 'ubuntu-latest' && 'postgres://postgres:dsml-ci-only@localhost:5432/postgres' || '' }}
+        run: cargo test --release
+      - name: Kafka crate (librdkafka built from source)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --release -p dsml-kafka
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: matrix.os == 'ubuntu-latest'
+      - name: Orchestration templates parse
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: integrations/orchestration
+        run: |
+          python -c "import ast; ast.parse(open('airflow/dsml_training_dag.py').read())"
+          python -c "import yaml; yaml.safe_load(open('kubeflow/dsml_pipeline.yaml'))"
+
+  java-node:
+    name: Java and Node.js bindings
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-bindings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            bindings/dsml-java
+            bindings/dsml-node
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Java (JNI)
+        working-directory: bindings/dsml-java
+        run: |
+          cargo test --release
+          cargo build --release
+          mkdir -p out
+          javac -d out java/src/main/java/ai/dataspoof/dsml/*.java java/src/test/java/ai/dataspoof/dsml/*.java
+          DSML_JAVA_LIB=$CARGO_TARGET_DIR/release/libdsml_java.so java -cp out ai.dataspoof.dsml.ModelTest
+      - name: Node.js (N-API)
+        working-directory: bindings/dsml-node
+        run: |
+          cargo build --release
+          cp $CARGO_TARGET_DIR/release/libdsml_node.so dsml.node
+          node --test test/

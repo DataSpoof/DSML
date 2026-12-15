@@ -5,6 +5,64 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (enterprise readiness)
+* **Serving:** the new `dsml-serve` crate and binary. It provides:
+  * a governed model registry with stages, approvals with separation of duties, SHA-256 pinning,
+    optional signature enforcement, rollback and an audit history;
+  * a REST inference server with micro-batching, Prometheus metrics, health and readiness
+    probes, bearer-token or pluggable (SSO) auth, request limits, live drift monitoring,
+    weighted A/B splits, shadow deployments, hot reload and JSON access logs.
+* **Signed model hub:** `dsml-serve hub keygen|publish|verify|pull`. The index is signed with
+  Ed25519, and `pull` verifies the signature and file hash before installing.
+* **Deployment:** a distroless non-root `Dockerfile`, Docker Compose with Prometheus, and a
+  hardened Helm chart (HPA, PDB, NetworkPolicy, ServiceMonitor).
+* **Governance:**
+  * `dsml data-card` covers statistics, quality and a PII scan without copying values;
+  * `dsml model-card` covers metrics, importance, fairness by group, limitations and risk;
+  * `dsml explain` gives per-prediction Shapley attributions;
+  * `dsml manifest` / `verify-manifest` record and check reproducibility.
+* **Out-of-core training:** `dsml fit-stream` (CSV, or Parquet streamed one row group at a time),
+  with sharding for distributed workers. Also added `ParquetRowGroups` and
+  `write_parquet_grouped`.
+* **SIEM export:** `dsml_security::siem` writes CEF, OCSF and RFC 5424 syslog over UDP or TCP.
+* **Python:** the `dsml` package gives scikit-learn-compatible estimators
+  (`from dsml import RandomForestClassifier`). They work with `Pipeline`, `GridSearchCV`,
+  `cross_val_score`, `clone` and pickle, and accept string labels.
+* **Java and Node.js bindings:** `bindings/dsml-java` (JNI, `ai.dataspoof.dsml.Model`) and
+  `bindings/dsml-node` (N-API, sync and async predict). Neither has `unsafe` blocks.
+* **GPU training:** `dsml_gpu::train::GpuMlp` trains a multi-layer perceptron with Adam. Every
+  forward and backward matrix multiply runs on the GPU, with a CPU fallback.
+* **Integrations** (an optional separate workspace in `integrations/`):
+  * cloud storage (S3, Azure, GCS);
+  * OIDC SSO with role mapping;
+  * HashiCorp Vault (KV, Transit, AppRole and Kubernetes auth);
+  * MLflow and Weights & Biases;
+  * PostgreSQL, Snowflake and BigQuery;
+  * a gRPC inference service;
+  * Kafka streaming inference;
+  * Airflow and Kubeflow pipeline templates.
+* **Fuzzing:** harnesses for 27 parsers and decompressors (`fuzz/`, cargo-fuzz) and an in-tree
+  mutation fuzzer, run nightly in CI.
+* **Release pipeline:**
+  * builds the `dsml-serve` image, with a Trivy scan;
+  * produces SPDX SBOMs, Sigstore-signed checksums and SLSA build provenance;
+  * runs a publish dry run;
+  * has opt-in PyPI, GHCR and crates.io publishing.
+* **Benchmark gate:** CI compares DSML/scikit-learn speed ratios against
+  `benchmarks/baseline.json` and fails on regressions.
+* **Docs:** an mdBook site (`docs/`) covering serving, scikit-learn migration, API stability
+  and support, and compliance mapping (SOC 2, ISO 27001, EU AI Act, GDPR and HIPAA).
+
+### Changed
+* Faster k-nearest neighbours (GEMM distances with cached norms), an AVX2 4×8 matmul
+  micro-kernel, parallel histogram-gradient-boosting prediction, and QR-based least squares.
+* `SOURCE_DATE_EPOCH` makes model artifacts byte-reproducible.
+
+### Security
+* Fuzzing found two crashes, both now fixed with regression tests:
+  * the Arrow IPC reader could be made to allocate unbounded memory from a forged field length;
+  * the Parquet reader overflowed on negative or huge header counts.
+
 ### Added
 * A DSML vs scikit-learn benchmark (`scripts/bench_vs_sklearn.py` with the `bench_vs_sklearn`
   example): same data and hyper-parameters; results in BENCHMARKS.md and the README.

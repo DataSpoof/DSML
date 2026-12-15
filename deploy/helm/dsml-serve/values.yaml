@@ -1,0 +1,79 @@
+image:
+  repository: ghcr.io/dataspoof/dsml-serve
+  tag: ""            # defaults to the chart's appVersion
+  digest: ""         # set to sha256:... to pin the exact image (recommended)
+  pullPolicy: IfNotPresent
+
+replicaCount: 2
+
+# What to serve. Each entry is a model name; by default its production version gets all traffic.
+models:
+  - name: price
+    # split: "1:90,2:10"   # A/B: version:weight pairs instead of the production version
+    # shadow: 3            # mirror all traffic to this version and compare (never returned)
+
+server:
+  port: 8080
+  maxBatchRows: 256
+  batchWaitMs: 2
+  maxRows: 10000
+  maxConnections: 256
+  accessLog: true
+  # Verify artifact signatures on load. Put the Ed25519 public key in a secret (see signing).
+  verifySignatures: false
+
+auth:
+  # Name of an existing Secret holding the API token under `tokenKey` (at least 16 characters).
+  # Leaving it empty disables authentication, which is only acceptable behind a trusted gateway.
+  existingSecret: ""
+  tokenKey: token
+
+signing:
+  # Existing Secret with the hex Ed25519 public key under `publicKeyKey`.
+  existingSecret: ""
+  publicKeyKey: public-key
+  keyId: dsml-cli
+
+# Where the model registry lives. It is mounted read-only; manage it with `dsml-serve registry`
+# from a CI job or an operator workstation, then call POST /v1/models/<name>/reload.
+registry:
+  mountPath: /registry
+  existingClaim: ""      # a ReadOnlyMany/ReadWriteMany PVC holding the registry directory
+  # Alternatively, any volume source (e.g. a CSI bucket mount):
+  volume: {}
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+  # Extra peers allowed to reach the server, e.g. your ingress controller and Prometheus
+  # namespaces (pods labelled <fullname>-client=true are always allowed).
+  ingressFrom: []
+
+serviceMonitor:
+  enabled: false         # requires the Prometheus Operator CRDs
+  interval: 30s
+
+service:
+  type: ClusterIP
+  port: 80
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

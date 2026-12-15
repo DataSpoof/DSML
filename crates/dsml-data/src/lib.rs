@@ -26,6 +26,7 @@ pub use frame::{Column, DataFrame};
 pub use hdf5::{read_hdf5, Hdf5Dataset, Hdf5File};
 pub use orc::{read_orc, read_orc_file};
 pub use parquet::{
-    read_parquet, read_parquet_file, write_parquet, write_parquet_file, ParquetCodec,
+    read_parquet, read_parquet_file, write_parquet, write_parquet_file, write_parquet_grouped,
+    ParquetCodec, ParquetRowGroups,
 };
 pub use schema::{ColumnRule, Schema};

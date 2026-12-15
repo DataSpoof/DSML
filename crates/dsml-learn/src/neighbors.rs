@@ -8,6 +8,42 @@ use dsml_core::parallel::{default_threads, par_range};
 use dsml_core::{DsmlError, Estimator, Matrix, Result};
 
 /// Distance metric.
+/// The `take` smallest `(key(i), i)` for `i < n`, ascending: a sorted buffer that rejects
+/// most candidates with one comparison, falling back to selection when `take` is large.
+fn smallest(n: usize, take: usize, key: impl Fn(usize) -> f64) -> Vec<(f64, usize)> {
+    if take == 0 {
+        return vec![];
+    }
+    if take > 64 {
+        let mut all: Vec<(f64, usize)> = (0..n).map(|i| (key(i), i)).collect();
+        if take < n {
+            all.select_nth_unstable_by(take - 1, |a, b| a.0.total_cmp(&b.0));
+            all.truncate(take);
+        }
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        return all;
+    }
+    let mut best: Vec<(f64, usize)> = Vec::with_capacity(take + 1);
+    for i in 0..n {
+        let d = key(i);
+        if best.len() == take && d >= best[take - 1].0 {
+            continue;
+        }
+        let pos = best.partition_point(|p| p.0 <= d);
+        best.insert(pos, (d, i));
+        best.truncate(take);
+    }
+    best
+}
+
+fn euclidean(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
+}
+
 pub fn distance(metric: &str, p: f64, a: &[f64], b: &[f64]) -> f64 {
     match metric {
         "manhattan" | "cityblock" | "l1" => a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum(),
@@ -340,6 +376,10 @@ pub struct NearestNeighbors {
     data: Matrix,
     kd: Option<KdTree>,
     ball: Option<BallTree>,
+    /// Transposed training data and squared row norms for the matrix-multiply search,
+    /// built on first use (not saved; rebuilt after loading).
+    #[state(skip)]
+    gemm_cache: std::sync::OnceLock<(Matrix, Vec<f64>)>,
 }
 
 impl NearestNeighbors {
@@ -350,22 +390,25 @@ impl NearestNeighbors {
             data: Matrix::zeros(0, 0),
             kd: None,
             ball: None,
+            gemm_cache: std::sync::OnceLock::new(),
         }
     }
     pub fn fit(&mut self, x: &Matrix) -> Result<()> {
         dsml_core::validation::check_finite(x, "X")?;
         let euclid = matches!(self.metric.as_str(), "euclidean" | "l2")
             || (self.metric == "minkowski" && self.p == 2.0);
-        // KD-tree for low-dimensional Euclidean data; ball tree for higher dimensions and
-        // the other true metrics; brute force for small sets and non-metrics (cosine)
+        // KD-tree for low-dimensional Euclidean data; matrix-multiply brute force for
+        // higher-dimensional Euclidean data (trees lose to it there, as in scikit-learn);
+        // ball tree for the other true metrics; plain brute force for small sets and
+        // non-metrics (cosine)
         self.kd = (euclid && x.ncols() <= 16 && x.nrows() > 64).then(|| KdTree::new(x.clone()));
-        self.ball =
-            if self.kd.is_none() && x.nrows() > 64 && BallTree::supports(&self.metric, self.p) {
-                Some(BallTree::new(x.clone(), &self.metric, self.p, 32)?)
-            } else {
-                None
-            };
+        self.ball = if !euclid && x.nrows() > 64 && BallTree::supports(&self.metric, self.p) {
+            Some(BallTree::new(x.clone(), &self.metric, self.p, 32)?)
+        } else {
+            None
+        };
         self.data = x.clone();
+        self.gemm_cache = std::sync::OnceLock::new();
         Ok(())
     }
     pub fn n_samples(&self) -> usize {
@@ -394,9 +437,41 @@ impl NearestNeighbors {
         } else {
             1
         };
+        let finish = |mut res: Vec<(f64, usize)>| {
+            if skip_self {
+                if let Some(pos) = res.iter().position(|(d, _)| *d == 0.0) {
+                    res.remove(pos);
+                } else {
+                    res.pop();
+                }
+            }
+            res.truncate(k);
+            res
+        };
+        if self.uses_gemm() {
+            let mut out = Vec::with_capacity(q.nrows());
+            self.gemm_chunks(q, |chunk, d2| {
+                out.extend(par_range(chunk.nrows(), threads, |r| {
+                    let n = self.data.nrows();
+                    // rank by the matrix-multiply distance, keeping a few spare candidates,
+                    // then recompute those exactly so results match direct computation
+                    let take = (kk + 4).min(n);
+                    let all = smallest(n, take, |i| d2(r, i));
+                    let row = chunk.row(r);
+                    let mut exact: Vec<(f64, usize)> = all
+                        .into_iter()
+                        .map(|(_, i)| (euclidean(row, self.data.row(i)), i))
+                        .collect();
+                    exact.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    exact.truncate(kk);
+                    finish(exact)
+                }));
+            })?;
+            return Ok(out);
+        }
         Ok(par_range(q.nrows(), threads, |r| {
             let row = q.row(r);
-            let mut res: Vec<(f64, usize)> = if let Some(kd) = &self.kd {
+            let res: Vec<(f64, usize)> = if let Some(kd) = &self.kd {
                 kd.query(row, kk)
                     .into_iter()
                     .map(|(d2, i)| (d2.sqrt(), i))
@@ -416,16 +491,46 @@ impl NearestNeighbors {
                 all.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite"));
                 all
             };
-            if skip_self {
-                if let Some(pos) = res.iter().position(|(d, _)| *d == 0.0) {
-                    res.remove(pos);
-                } else {
-                    res.pop();
-                }
-            }
-            res.truncate(k);
-            res
+            finish(res)
         }))
+    }
+
+    /// Euclidean data with more than 16 features and enough rows: distances come from one
+    /// matrix product per block of queries.
+    fn uses_gemm(&self) -> bool {
+        let euclid = matches!(self.metric.as_str(), "euclidean" | "l2")
+            || (self.metric == "minkowski" && self.p == 2.0);
+        euclid && self.kd.is_none() && self.ball.is_none() && self.data.nrows() > 64
+    }
+
+    /// Calls `f(chunk, d2)` for blocks of query rows, where `d2(r, i)` is the squared
+    /// distance from row `r` of the chunk to training row `i`, computed as
+    /// ‖q‖² + ‖x‖² − 2 q·x from one matrix product per block (no per-query allocation).
+    fn gemm_chunks<F>(&self, q: &Matrix, mut f: F) -> Result<()>
+    where
+        F: FnMut(&Matrix, &(dyn Fn(usize, usize) -> f64 + Sync)),
+    {
+        const CHUNK: usize = 512;
+        let (xt, xn) = self.gemm_cache.get_or_init(|| {
+            let xn = self
+                .data
+                .rows_iter()
+                .map(|r| r.iter().map(|v| v * v).sum())
+                .collect();
+            (self.data.transpose(), xn)
+        });
+        for c0 in (0..q.nrows()).step_by(CHUNK) {
+            let idx: Vec<usize> = (c0..(c0 + CHUNK).min(q.nrows())).collect();
+            let chunk = q.select_rows(&idx);
+            let g = chunk.matmul(xt)?;
+            let qn: Vec<f64> = chunk
+                .rows_iter()
+                .map(|r| r.iter().map(|v| v * v).sum())
+                .collect();
+            let d2 = |r: usize, i: usize| (qn[r] + xn[i] - 2.0 * g.get(r, i)).max(0.0);
+            f(&chunk, &d2);
+        }
+        Ok(())
     }
     /// Neighbours within a radius.
     pub fn radius_neighbors(&self, q: &Matrix, radius: f64) -> Vec<Vec<(f64, usize)>> {
@@ -434,6 +539,27 @@ impl NearestNeighbors {
         } else {
             1
         };
+        if self.uses_gemm() {
+            let mut out = Vec::with_capacity(q.nrows());
+            // a small slack so rounding in the matrix-multiply distance never drops a point
+            // that is exactly within the radius; candidates are then checked exactly
+            let r2 = radius * radius * (1.0 + 1e-9) + 1e-12;
+            let ok = self.gemm_chunks(q, |chunk, d2| {
+                out.extend(par_range(chunk.nrows(), threads, |r| {
+                    let row = chunk.row(r);
+                    let mut v: Vec<(f64, usize)> = (0..self.data.nrows())
+                        .filter(|&i| d2(r, i) <= r2)
+                        .map(|i| (euclidean(row, self.data.row(i)), i))
+                        .filter(|(d, _)| *d <= radius)
+                        .collect();
+                    v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    v
+                }));
+            });
+            if ok.is_ok() {
+                return out;
+            }
+        }
         par_range(q.nrows(), threads, |r| {
             let row = q.row(r);
             if let Some(kd) = &self.kd {
@@ -663,6 +789,42 @@ mod tests {
     use super::*;
     use dsml_core::Rng;
     #[test]
+    fn matmul_search_matches_brute_force_in_high_dimensions() {
+        let mut rng = dsml_core::Rng::new(3);
+        let x = Matrix::from_fn(700, 24, |_, _| rng.normal());
+        let q = Matrix::from_fn(300, 24, |_, _| rng.normal());
+        let mut fast = NearestNeighbors::new("euclidean");
+        fast.fit(&x).unwrap();
+        assert!(fast.uses_gemm());
+        for r in 0..q.nrows() {
+            let mut all: Vec<(f64, usize)> = (0..x.nrows())
+                .map(|i| (euclidean(q.row(r), x.row(i)), i))
+                .collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let got = &fast.kneighbors(&q.select_rows(&[r]), 7, false).unwrap()[0];
+            assert_eq!(
+                got.iter().map(|p| p.1).collect::<Vec<_>>(),
+                all[..7].iter().map(|p| p.1).collect::<Vec<_>>()
+            );
+            let radius = all[10].0;
+            let within = &fast.radius_neighbors(&q.select_rows(&[r]), radius)[0];
+            assert_eq!(within.len(), all.iter().filter(|p| p.0 <= radius).count());
+        }
+        // querying the training set with skip_self drops each point itself
+        let self_nb = fast.kneighbors(&x, 3, true).unwrap();
+        assert!(self_nb
+            .iter()
+            .enumerate()
+            .all(|(i, nb)| nb.len() == 3 && nb.iter().all(|p| p.1 != i)));
+        // several chunks of queries give the same answers as one at a time
+        let batch = fast.kneighbors(&q, 5, false).unwrap();
+        assert_eq!(
+            batch[299],
+            fast.kneighbors(&q.select_rows(&[299]), 5, false).unwrap()[0]
+        );
+    }
+
+    #[test]
     fn kd_tree_matches_brute_force() {
         let mut rng = Rng::new(0);
         let x = Matrix::from_fn(500, 3, |_, _| rng.normal());
@@ -713,7 +875,14 @@ mod tests {
             let mut nn = NearestNeighbors::new(metric);
             nn.p = p;
             nn.fit(&x).unwrap();
-            assert!(nn.ball.is_some() && nn.kd.is_none(), "{metric}");
+            if metric == "euclidean" {
+                assert!(
+                    nn.uses_gemm(),
+                    "high-dimensional Euclidean uses matrix-multiply search"
+                );
+            } else {
+                assert!(nn.ball.is_some() && nn.kd.is_none(), "{metric}");
+            }
             let fast = nn.kneighbors(&q, 7, false).unwrap();
             let brute: Vec<Vec<(f64, usize)>> = (0..q.nrows())
                 .map(|r| {

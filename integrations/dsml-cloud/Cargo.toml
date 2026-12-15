@@ -1,0 +1,19 @@
+[package]
+name = "dsml-cloud"
+description = "DSML on cloud object storage: models, signatures and datasets on Amazon S3, Azure Blob Storage and Google Cloud Storage (via object_store)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dsml.workspace = true
+dsml-core.workspace = true
+dsml-data.workspace = true
+dsml-security.workspace = true
+object_store = { version = "0.11", features = ["aws", "azure", "gcp"] }
+futures = "0.3"
+tokio.workspace = true
+bytes = "1"
+url = "2"
