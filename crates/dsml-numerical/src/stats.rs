@@ -36,7 +36,7 @@ fn sorted(x: &[f64]) -> Vec<f64> {
     v
 }
 
-/// Quantile with linear interpolation (NumPy's default "linear" method). `q` in [0,1].
+/// Quantile with linear interpolation (NumPy's default "linear" method). `q` in `[0, 1]`.
 pub fn quantile(x: &[f64], q: f64) -> f64 {
     let v = sorted(x);
     quantile_sorted(&v, q)

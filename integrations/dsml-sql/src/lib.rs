@@ -418,7 +418,7 @@ mod tests {
     /// Runs only when `DSML_PG_URL` points at a disposable PostgreSQL database (CI service).
     #[test]
     fn postgres_round_trip_when_configured() {
-        let Ok(url) = std::env::var("DSML_PG_URL") else {
+        let Some(url) = std::env::var("DSML_PG_URL").ok().filter(|u| !u.is_empty()) else {
             return;
         };
         let mut c = pg_connect(&url).unwrap();

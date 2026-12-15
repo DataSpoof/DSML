@@ -30,7 +30,7 @@ impl Graph {
         }
         Ok(g)
     }
-    /// Parse "u v [w]" lines (comments with `#`). Node count = max id + 1.
+    /// Parse `u v [w]` lines (comments with `#`). Node count = max id + 1.
     pub fn parse_edge_list(text: &str, directed: bool) -> Result<Self> {
         let mut edges = vec![];
         for (i, line) in text.lines().enumerate() {

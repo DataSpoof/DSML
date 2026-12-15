@@ -6,9 +6,9 @@ use dsml_core::{DsmlError, Result, Rng};
 pub struct Hmm {
     /// Initial state distribution π.
     pub start: Vec<f64>,
-    /// Transition matrix A[i][j] = P(j | i).
+    /// Transition matrix `A[i][j] = P(j | i)`.
     pub trans: Vec<Vec<f64>>,
-    /// Emission matrix B[i][k] = P(symbol k | state i).
+    /// Emission matrix `B[i][k] = P(symbol k | state i)`.
     pub emit: Vec<Vec<f64>>,
 }
 

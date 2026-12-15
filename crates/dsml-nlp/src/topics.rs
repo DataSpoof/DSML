@@ -94,7 +94,7 @@ impl Lda {
             })
             .collect();
     }
-    /// Topic-word distribution φ[k][w].
+    /// Topic-word distribution `φ[k][w]`.
     pub fn topic_word(&self, k: usize) -> Vec<f64> {
         let v = self.vocab.len() as f64;
         self.nkw[k]

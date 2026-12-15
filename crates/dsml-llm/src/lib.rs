@@ -6,7 +6,7 @@
 //! * [`quant`] — RTN, GPTQ and AWQ weight quantisation with grouped scales
 //! * [`attention`] — tiled online-softmax ("flash-style") attention used by cached decoding
 //! * [`hf`] — GPT-2 checkpoints in Hugging Face safetensors layout
-//! * [`generate`] — greedy / temperature / top-k / top-p / repetition-penalty sampling and beam search
+//! * [`mod@generate`] — greedy / temperature / top-k / top-p / repetition-penalty sampling and beam search
 //! * [`tokenizer`] — `Tokenizer` trait, character tokenizer, BPE adapter
 //! * [`rag`] — chunking, embeddings, vector store, hybrid (BM25 + vector) retrieval, grounded prompts
 //! * [`guard`] — prompt-injection heuristics, PII / secret redaction, input limits

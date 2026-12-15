@@ -1,6 +1,6 @@
 //! # dsml-rl
 //!
-//! * [`env`] — `Env` trait; `GridWorld` (tabular MDP), `CartPole` (classic control), `Bandit`
+//! * [`mod@env`] — `Env` trait; `GridWorld` (tabular MDP), `CartPole` (classic control), `Bandit`
 //! * [`bandit`] — ε-greedy, UCB1, Thompson sampling (Bernoulli)
 //! * [`dp`] — value iteration and policy iteration for known MDPs
 //! * [`tabular`] — Q-learning, SARSA (ε-greedy, decaying exploration)

@@ -1,6 +1,6 @@
 //! # dsml-vision
 //!
-//! * [`image`] — `Image` (H×W×C, f32 in [0,1]), PPM/PGM (P2/P3/P5/P6) codecs, resize, crop, flip, rotate, grayscale, normalise
+//! * [`image`] — `Image` (H×W×C, f32 in `[0, 1]`), PPM/PGM (P2/P3/P5/P6) codecs, resize, crop, flip, rotate, grayscale, normalise
 //! * [`filter`] — 2-D convolution, Gaussian blur, Sobel gradients/edges, Otsu threshold, histogram equalisation
 //! * [`features`] — HOG descriptors, Harris corners
 //! * [`detect`] — bounding boxes, IoU, non-maximum suppression, connected-component labelling

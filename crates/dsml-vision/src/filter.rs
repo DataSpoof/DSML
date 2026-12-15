@@ -48,7 +48,7 @@ pub fn sobel(gray: &Image) -> (Image, Image, Image) {
     (gx, gy, mag)
 }
 
-/// Otsu's threshold on a grayscale image in [0,1] (256 bins).
+/// Otsu's threshold on a grayscale image in `[0, 1]` (256 bins).
 pub fn otsu_threshold(gray: &Image) -> f32 {
     let mut hist = [0usize; 256];
     for v in &gray.data {

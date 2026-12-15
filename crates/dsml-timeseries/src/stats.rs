@@ -11,7 +11,7 @@ pub fn diff(x: &[f64], d: usize) -> Vec<f64> {
     v
 }
 
-/// Seasonal difference x[t] - x[t-m].
+/// Seasonal difference `x[t] - x[t-m]`.
 pub fn seasonal_diff(x: &[f64], m: usize) -> Vec<f64> {
     (m..x.len()).map(|t| x[t] - x[t - m]).collect()
 }

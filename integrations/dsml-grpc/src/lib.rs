@@ -25,6 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
+#[allow(clippy::result_large_err)] // tonic-generated code returns tonic::Status
 pub mod proto {
     tonic::include_proto!("dsml.v1");
 }

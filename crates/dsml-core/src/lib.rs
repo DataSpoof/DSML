@@ -7,7 +7,7 @@
 //! * [`matrix`] — row-major dense matrices ([`Matrix`]).
 //! * [`sparse`] — CSR / CSC / COO sparse matrices.
 //! * [`traits`] — the universal estimator contract (`fit` / `predict` / `transform`).
-//! * [`params`] — `get_params` / `set_params` style hyper-parameter maps.
+//! * [`mod@params`] — `get_params` / `set_params` style hyper-parameter maps.
 //! * [`random`] — reproducible, seedable random number generation.
 //! * [`validation`] — shape, dtype and NaN/inf validation with precise locations.
 //! * [`memory`] — buffer pooling, memory budgets and memory estimation.
