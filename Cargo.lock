@@ -124,6 +124,7 @@ dependencies = [
  "dsml-core",
  "dsml-data",
  "dsml-derive",
+ "dsml-distributed",
  "dsml-evaluation",
  "dsml-numerical",
  "dsml-security",

@@ -1144,39 +1144,47 @@ pub fn read_parquet(file: &[u8]) -> Result<DataFrame> {
     let footer = &file[file.len() - 8 - flen..file.len() - 8];
     let meta = TReader { d: footer, p: 0 }.read_struct()?;
     let specs = leaves(meta.list(2))?;
-    let mut acc: Vec<Leaf> = specs
-        .iter()
-        .map(|s| Leaf {
-            defs: vec![],
-            reps: vec![],
-            vals: if matches!(s.phys, Phys::ByteArray | Phys::Fixed(_)) {
-                Values::Str(vec![])
-            } else {
-                Values::Num(vec![])
-            },
-        })
-        .collect();
-    for rg in meta.list(4) {
+    let groups = meta.list(4);
+    for rg in groups {
         let chunks = rg.list(1);
         if chunks.len() != specs.len() {
             return Err(bad("row group column count does not match the schema"));
         }
-        for ((chunk, spec), leaf) in chunks.iter().zip(&specs).zip(acc.iter_mut()) {
-            if chunk.string(1).is_some() {
-                return Err(DsmlError::unsupported(
-                    "Parquet column chunks in external files are not supported",
-                ));
-            }
-            let cm = chunk
-                .field(3)
-                .ok_or_else(|| bad("column chunk without metadata"))?;
-            read_chunk(file, 0, cm, spec, leaf)?;
+        if chunks.iter().any(|c| c.string(1).is_some()) {
+            return Err(DsmlError::unsupported(
+                "Parquet column chunks in external files are not supported",
+            ));
         }
     }
     let n_rows = meta.req_len(3, "num_rows")?;
+    // columns are independent: decode each one (across all row groups) in parallel
+    let threads = if file.len() > 1 << 20 {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    let decoded = dsml_core::parallel::par_range(specs.len(), threads, |j| -> Result<Column> {
+        let spec = &specs[j];
+        let mut leaf = Leaf {
+            defs: vec![],
+            reps: vec![],
+            vals: if matches!(spec.phys, Phys::ByteArray | Phys::Fixed(_)) {
+                Values::Str(vec![])
+            } else {
+                Values::Num(vec![])
+            },
+        };
+        for rg in groups {
+            let cm = rg.list(1)[j]
+                .field(3)
+                .ok_or_else(|| bad("column chunk without metadata"))?;
+            read_chunk(file, 0, cm, spec, &mut leaf)?;
+        }
+        finish_leaf(spec, leaf)
+    });
     let mut cols = vec![];
-    for (spec, leaf) in specs.iter().zip(acc) {
-        let c = finish_leaf(spec, leaf)?;
+    for (spec, c) in specs.iter().zip(decoded) {
+        let c = c?;
         if c.len() != n_rows {
             return Err(bad(format!(
                 "column `{}` has {} rows, metadata says {n_rows}",

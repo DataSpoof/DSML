@@ -680,12 +680,10 @@ impl Estimator for SgdModel {
     estimator_common!(Estimator);
 }
 
-/// Linear SVM classifier (hinge loss SGD) – sklearn `LinearSVC` analogue.
-pub fn linear_svc(c: f64) -> SgdModel {
-    let mut m = SgdModel::classifier("hinge");
-    m.max_iter = 50;
-    m.alpha = 1.0 / c.max(1e-12) / 1000.0;
-    m
+/// Linear SVM classifier – scikit-learn `LinearSVC` (dual coordinate descent, see
+/// [`crate::svm::LinearSVC`]).
+pub fn linear_svc(c: f64) -> crate::svm::LinearSVC {
+    crate::svm::LinearSVC::new(c)
 }
 
 // ---------------------------------------------------------------- Bayesian ridge

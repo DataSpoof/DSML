@@ -750,9 +750,474 @@ impl Estimator for OneClassSVM {
     estimator_common!(Estimator);
 }
 
+// ================================================================ LinearSVC
+/// Linear support-vector classifier (scikit-learn `LinearSVC`), solved by dual
+/// coordinate descent with shrinking — the liblinear algorithm (Hsieh et al., 2008).
+/// Each pass costs one sweep over the data and the method converges in far fewer
+/// passes than SGD. `loss` is `"squared_hinge"` (default, as scikit-learn) or
+/// `"hinge"`. With `dual = "auto"` (default) the squared-hinge problem is solved in
+/// the primal by a truncated-Newton method when there are more samples than
+/// features, as scikit-learn does; `"true"` / `"false"` force a solver. Multiclass problems are one-vs-rest, trained in parallel. As in
+/// liblinear the intercept is learned as the weight of a constant feature of value
+/// `intercept_scaling` (so it is regularised too).
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct LinearSVC {
+    pub c: f64,
+    pub loss: String,
+    pub tol: f64,
+    pub max_iter: usize,
+    pub fit_intercept: bool,
+    pub intercept_scaling: f64,
+    pub random_state: Option<u64>,
+    /// `"auto"`, `"true"` (dual coordinate descent) or `"false"` (primal Newton).
+    #[state(default)]
+    pub dual: String,
+    /// One row per one-vs-rest machine (a single row for binary problems).
+    pub coef_: Matrix,
+    pub intercept_: Vec<f64>,
+    pub classes: Vec<f64>,
+    /// Largest number of passes any machine needed.
+    pub n_iter_: usize,
+    n_features: Option<usize>,
+}
+impl Default for LinearSVC {
+    fn default() -> Self {
+        LinearSVC {
+            c: 1.0,
+            loss: "squared_hinge".into(),
+            tol: 1e-4,
+            max_iter: 1000,
+            fit_intercept: true,
+            intercept_scaling: 1.0,
+            random_state: Some(0),
+            dual: "auto".into(),
+            coef_: Matrix::zeros(0, 0),
+            intercept_: vec![],
+            classes: vec![],
+            n_iter_: 0,
+            n_features: None,
+        }
+    }
+}
+hyper_params!(LinearSVC, "LinearSVC"; c: f64, loss: string, tol: f64, max_iter: usize, fit_intercept: bool, intercept_scaling: f64, random_state: opt_u64, dual: string);
+
+/// Dual coordinate descent for one binary L2-regularised SVM (`y` = ±1). Returns
+/// the weights, the bias weight and the number of passes.
+#[allow(clippy::too_many_arguments)]
+fn dcd_binary(
+    x: &Matrix,
+    y: &[f64],
+    c: f64,
+    squared: bool,
+    tol: f64,
+    max_iter: usize,
+    bias: f64,
+    rng: &mut dsml_core::Rng,
+) -> (Vec<f64>, f64, usize) {
+    use dsml_core::simd;
+    let (n, d) = (x.nrows(), x.ncols());
+    // squared hinge: unbounded alphas with a diagonal term; hinge: box [0, C]
+    let (diag, upper) = if squared {
+        (0.5 / c, f64::INFINITY)
+    } else {
+        (0.0, c)
+    };
+    let qd: Vec<f64> = (0..n)
+        .map(|i| simd::dot(x.row(i), x.row(i)) + bias * bias + diag)
+        .collect();
+    let mut w = vec![0.0; d];
+    let mut wb = 0.0;
+    let mut alpha = vec![0.0; n];
+    let mut index: Vec<usize> = (0..n).collect();
+    let mut active = n;
+    let (mut pg_max_old, mut pg_min_old) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut iter = 0;
+    while iter < max_iter {
+        iter += 1;
+        let (mut pg_max, mut pg_min) = (f64::NEG_INFINITY, f64::INFINITY);
+        rng.shuffle(&mut index[..active]);
+        let mut s = 0;
+        while s < active {
+            let i = index[s];
+            let yi = y[i];
+            let row = x.row(i);
+            let g = yi * (simd::dot(&w, row) + wb * bias) - 1.0 + alpha[i] * diag;
+            let mut pg = 0.0;
+            if alpha[i] == 0.0 {
+                if g > pg_max_old {
+                    // shrink: at the lower bound and not about to move
+                    active -= 1;
+                    index.swap(s, active);
+                    continue;
+                } else if g < 0.0 {
+                    pg = g;
+                }
+            } else if alpha[i] == upper {
+                if g < pg_min_old {
+                    active -= 1;
+                    index.swap(s, active);
+                    continue;
+                } else if g > 0.0 {
+                    pg = g;
+                }
+            } else {
+                pg = g;
+            }
+            pg_max = pg_max.max(pg);
+            pg_min = pg_min.min(pg);
+            if pg.abs() > 1e-12 {
+                let old = alpha[i];
+                alpha[i] = (alpha[i] - g / qd[i]).max(0.0).min(upper);
+                let delta = (alpha[i] - old) * yi;
+                simd::axpy(delta, row, &mut w);
+                wb += delta * bias;
+            }
+            s += 1;
+        }
+        if pg_max - pg_min <= tol {
+            if active == n {
+                break;
+            }
+            // converged on the active set: re-check every point before stopping
+            active = n;
+            pg_max_old = f64::INFINITY;
+            pg_min_old = f64::NEG_INFINITY;
+            continue;
+        }
+        pg_max_old = if pg_max <= 0.0 { f64::INFINITY } else { pg_max };
+        pg_min_old = if pg_min >= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            pg_min
+        };
+    }
+    (w, wb, iter)
+}
+
+/// Rows per block in the primal solver's parallel passes (fixed, so results do not
+/// depend on the thread count).
+const SVM_BLOCK: usize = 8192;
+
+/// Sum `f(block_start, block_end)` over fixed row blocks, in parallel for large `n`,
+/// adding the per-block vectors in block order.
+fn block_sum(n: usize, len: usize, f: &(dyn Fn(usize, usize) -> Vec<f64> + Sync)) -> Vec<f64> {
+    let blocks = n.div_ceil(SVM_BLOCK);
+    let threads = if n * len > 200_000 {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    let parts = dsml_core::parallel::par_range(blocks, threads, |b| {
+        f(b * SVM_BLOCK, ((b + 1) * SVM_BLOCK).min(n))
+    });
+    let mut out = vec![0.0; len];
+    for p in parts {
+        for (o, v) in out.iter_mut().zip(&p) {
+            *o += v;
+        }
+    }
+    out
+}
+
+/// Primal truncated-Newton solver for the squared-hinge L2-SVM (as liblinear's
+/// primal solver): minimise `½‖w‖² + C Σ max(0, 1 − yᵢ w·x̃ᵢ)²`, where `x̃` appends
+/// the constant `bias` feature. Each Newton step solves `H s = −g` by conjugate
+/// gradients using Hessian-vector products (`H = I + 2C X̃ᵢᵀ X̃ᵢ` over margin
+/// violators), then backtracks along `s`. Returns the weights, bias weight and steps.
+fn primal_l2svm(
+    x: &Matrix,
+    y: &[f64],
+    c: f64,
+    tol: f64,
+    max_iter: usize,
+    bias: f64,
+) -> (Vec<f64>, f64, usize) {
+    use dsml_core::simd;
+    let (n, d) = (x.nrows(), x.ncols());
+    let d1 = d + 1;
+    let margin = |w: &[f64], i: usize| y[i] * (simd::dot(&w[..d], x.row(i)) + w[d] * bias);
+    // objective at w: [f]
+    let objective = |w: &[f64]| {
+        let loss = block_sum(n, 1, &|a, b| {
+            vec![(a..b)
+                .map(|i| {
+                    let m = 1.0 - margin(w, i);
+                    if m > 0.0 {
+                        m * m
+                    } else {
+                        0.0
+                    }
+                })
+                .sum::<f64>()]
+        })[0];
+        0.5 * simd::dot(w, w) + c * loss
+    };
+    let mut w = vec![0.0; d1];
+    let mut g0_norm = None;
+    let mut f = objective(&w);
+    let mut it = 0;
+    while it < max_iter {
+        it += 1;
+        // active set (margin violators) and gradient g = w − 2C Σ yᵢ(1 − mᵢ) x̃ᵢ
+        let wr = &w;
+        let active: Vec<usize> = (0..n).filter(|&i| margin(wr, i) < 1.0).collect();
+        let act = &active;
+        let mut g = block_sum(act.len(), d1, &|a, b| {
+            let mut acc = vec![0.0; d1];
+            for &i in &act[a..b] {
+                let coef = -2.0 * c * y[i] * (1.0 - margin(wr, i));
+                simd::axpy(coef, x.row(i), &mut acc[..d]);
+                acc[d] += coef * bias;
+            }
+            acc
+        });
+        for (gj, wj) in g.iter_mut().zip(&w) {
+            *gj += wj;
+        }
+        let g_norm = simd::dot(&g, &g).sqrt();
+        let g0 = *g0_norm.get_or_insert(g_norm);
+        if g_norm <= tol * g0.max(1e-300) || g_norm < 1e-12 {
+            break;
+        }
+        // Hessian-vector product over the active set
+        let hv = |v: &[f64]| {
+            let mut out = block_sum(act.len(), d1, &|a, b| {
+                let mut acc = vec![0.0; d1];
+                for &i in &act[a..b] {
+                    let t = 2.0 * c * (simd::dot(&v[..d], x.row(i)) + v[d] * bias);
+                    simd::axpy(t, x.row(i), &mut acc[..d]);
+                    acc[d] += t * bias;
+                }
+                acc
+            });
+            for (o, vj) in out.iter_mut().zip(v) {
+                *o += vj;
+            }
+            out
+        };
+        // conjugate gradients for H s = −g
+        let mut s = vec![0.0; d1];
+        let mut r: Vec<f64> = g.iter().map(|v| -v).collect();
+        let mut p = r.clone();
+        let mut rr = simd::dot(&r, &r);
+        for _ in 0..d1.min(100) {
+            if rr.sqrt() <= 0.1 * g_norm {
+                break;
+            }
+            let hp = hv(&p);
+            let alpha = rr / simd::dot(&p, &hp).max(1e-300);
+            simd::axpy(alpha, &p, &mut s);
+            simd::axpy(-alpha, &hp, &mut r);
+            let rr_new = simd::dot(&r, &r);
+            let beta = rr_new / rr;
+            for (pj, rj) in p.iter_mut().zip(&r) {
+                *pj = rj + beta * *pj;
+            }
+            rr = rr_new;
+        }
+        // backtracking (Armijo) line search along s
+        let gs = simd::dot(&g, &s);
+        let mut step = 1.0;
+        let mut accepted = false;
+        for _ in 0..30 {
+            let trial: Vec<f64> = w.iter().zip(&s).map(|(a, b)| a + step * b).collect();
+            let ft = objective(&trial);
+            if ft <= f + 0.01 * step * gs {
+                w = trial;
+                f = ft;
+                accepted = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    let wb = w[d];
+    w.truncate(d);
+    (w, wb, it)
+}
+
+impl LinearSVC {
+    pub fn new(c: f64) -> Self {
+        LinearSVC {
+            c,
+            ..Default::default()
+        }
+    }
+    fn scores(&self, x: &Matrix) -> Matrix {
+        let mut z = x.matmul(&self.coef_.transpose()).expect("shape");
+        for r in 0..z.nrows() {
+            for (v, b) in z.row_mut(r).iter_mut().zip(&self.intercept_) {
+                *v += b;
+            }
+        }
+        z
+    }
+}
+
+impl Estimator for LinearSVC {
+    fn name(&self) -> &'static str {
+        "LinearSVC"
+    }
+    fn fit(&mut self, x: &Matrix, y: &[f64]) -> Result<()> {
+        let (classes, enc) = prepare_classification(x, y)?;
+        dsml_core::validation::check_positive("C", self.c)?;
+        let squared = match self.loss.as_str() {
+            "squared_hinge" => true,
+            "hinge" => false,
+            other => {
+                return Err(DsmlError::param(
+                    "loss",
+                    format!("unknown '{other}' (squared_hinge, hinge)"),
+                ))
+            }
+        };
+        let dual = match self.dual.as_str() {
+            "" | "auto" => !(squared && x.nrows() > x.ncols()),
+            "true" => true,
+            "false" if squared => false,
+            "false" => {
+                return Err(DsmlError::param(
+                    "dual",
+                    "the primal solver needs loss='squared_hinge'",
+                ))
+            }
+            other => {
+                return Err(DsmlError::param(
+                    "dual",
+                    format!("unknown '{other}' (auto, true, false)"),
+                ))
+            }
+        };
+        let bias = if self.fit_intercept {
+            self.intercept_scaling
+        } else {
+            0.0
+        };
+        // binary: one machine for classes[1]; otherwise one per class
+        let machines: Vec<usize> = if classes.len() == 2 {
+            vec![1]
+        } else {
+            (0..classes.len()).collect()
+        };
+        let base = dsml_core::Rng::from_option(self.random_state);
+        let threads = dsml_core::parallel::default_threads().min(machines.len());
+        let fits = dsml_core::parallel::par_map(&machines, threads, |&cls| {
+            let ys: Vec<f64> = enc
+                .iter()
+                .map(|&e| if e == cls { 1.0 } else { -1.0 })
+                .collect();
+            if dual {
+                let mut rng = base.fork(cls as u64);
+                dcd_binary(
+                    x,
+                    &ys,
+                    self.c,
+                    squared,
+                    self.tol,
+                    self.max_iter,
+                    bias,
+                    &mut rng,
+                )
+            } else {
+                primal_l2svm(x, &ys, self.c, self.tol, self.max_iter, bias)
+            }
+        });
+        let d = x.ncols();
+        let mut coef = Matrix::zeros(machines.len(), d);
+        self.intercept_ = Vec::with_capacity(machines.len());
+        self.n_iter_ = 0;
+        for (r, (w, wb, it)) in fits.into_iter().enumerate() {
+            coef.row_mut(r).copy_from_slice(&w);
+            self.intercept_.push(wb * bias);
+            self.n_iter_ = self.n_iter_.max(it);
+        }
+        self.coef_ = coef;
+        self.classes = classes;
+        self.n_features = Some(d);
+        Ok(())
+    }
+    fn predict(&self, x: &Matrix) -> Result<Vec<f64>> {
+        check_fitted_predict(x, self.n_features, "LinearSVC")?;
+        let z = self.scores(x);
+        Ok((0..z.nrows())
+            .map(|r| {
+                if self.classes.len() == 2 {
+                    self.classes[usize::from(z.get(r, 0) > 0.0)]
+                } else {
+                    self.classes[argmax(z.row(r))]
+                }
+            })
+            .collect())
+    }
+    fn decision_function(&self, x: &Matrix) -> Result<Vec<f64>> {
+        check_fitted_predict(x, self.n_features, "LinearSVC")?;
+        Ok(self.scores(x).col(0))
+    }
+    fn classes(&self) -> &[f64] {
+        &self.classes
+    }
+    fn is_classifier(&self) -> bool {
+        true
+    }
+    fn n_features_in(&self) -> Option<usize> {
+        self.n_features
+    }
+    estimator_common!(Estimator);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linear_svc_primal_and_dual_agree() {
+        let mut rng = dsml_core::Rng::new(4);
+        let x = Matrix::from_fn(3000, 5, |_, _| rng.normal());
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| {
+                if r[0] - 0.7 * r[3] + 0.3 > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut accs = vec![];
+        for dual in ["true", "false"] {
+            let mut m = LinearSVC::new(1.0);
+            m.dual = dual.into();
+            m.fit(&x, &y).unwrap();
+            accs.push(m.score(&x, &y).unwrap());
+        }
+        assert!(accs.iter().all(|a| *a > 0.97), "{accs:?}");
+        assert!((accs[0] - accs[1]).abs() < 0.01);
+        let mut h = LinearSVC::new(1.0);
+        h.loss = "hinge".into();
+        h.fit(&x, &y).unwrap();
+        assert!(h.score(&x, &y).unwrap() > 0.97);
+        h.dual = "false".into();
+        assert!(h.fit(&x, &y).is_err());
+        // multiclass one-vs-rest
+        let y3: Vec<f64> = x
+            .rows_iter()
+            .map(|r| {
+                if r[0] < -0.5 {
+                    0.0
+                } else if r[0] < 0.5 {
+                    1.0
+                } else {
+                    2.0
+                }
+            })
+            .collect();
+        let mut m3 = LinearSVC::new(10.0);
+        m3.fit(&x, &y3).unwrap();
+        assert_eq!(m3.coef_.nrows(), 3);
+        assert!(m3.score(&x, &y3).unwrap() > 0.9);
+    }
     use dsml_core::Rng;
     #[test]
     fn svc_svr_oneclass() {

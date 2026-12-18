@@ -80,6 +80,49 @@ Prediction is timed on the full 10,000-row training matrix.
 | matmul f64                         | 512 × 512    |        8.3 |            – |
 | KMeans (k=8)                       | 10000 × 10   |      108.4 |            – |
 
+## Large datasets
+
+Run `python scripts/bench_large.py --rows 1000000 --libs dsml,sklearn`. It generates 1,000,000 training rows
+× 20 features and 100,000 test rows, then runs each job in its own process and records wall time and peak
+memory. LightGBM and XGBoost columns appear when they are installed; they were not installed for this run.
+Measured on 2026-12-18 on the machine above, with the `dev-opt` profile, while the machine was under other load.
+`GradientBoostingClassifier` was left out because scikit-learn takes about 10 minutes for it at this size.
+At 200,000 rows DSML fitted it in 3.3 s and scikit-learn in 120.5 s.
+
+| model | DSML fit (s) | sklearn fit (s) | DSML fit is | DSML / sklearn predict (s) | score DSML / sklearn | peak MB DSML / sklearn |
+|---|---|---|---|---|---|---|
+| DecisionTreeClassifier | 8.68 | 45.41 | **5.2× faster** | 0.027 / 0.047 | 0.719 / 0.722 | 309 / 443 |
+| RandomForestClassifier (50 trees) | 25.67 | 70.80 | **2.8× faster** | 0.446 / 0.395 | 0.797 / 0.798 | 1066 / 1726 |
+| HistGradientBoostingClassifier | 8.14 | 8.85 | about equal | 0.102 / 0.185 | 0.813 / 0.812 | 315 / 373 |
+| HistGradientBoostingRegressor | 7.34 | 6.00 | 1.2× slower | 0.104 / 0.173 | 0.965 / 0.965 | 309 / 360 |
+| RandomForestRegressor (20 trees) | 22.42 | 96.48 | **4.3× faster** | 0.112 / 0.115 | 0.910 / 0.910 | 639 / 889 |
+| LinearSVC | 0.29 | 1.71 | **5.9× faster** | 0.011 / 0.005 | 0.786 / 0.786 | 309 / 746 |
+| LogisticRegression | 1.12 | 0.65 | 1.7× slower | 0.015 / 0.004 | 0.786 / 0.786 | 309 / 338 |
+| GaussianNB | 0.48 | 0.46 | about equal | 0.043 / 0.046 | 0.787 / 0.787 | 309 / 476 |
+| KNeighborsClassifier (2,000 queries) | 0.08 | 0.09 | about equal | 2.49 / 2.38 | 0.727 / 0.727 | 515 / 351 |
+| LinearRegression | 0.61 | 0.48 | 1.3× slower | 0.004 / 0.003 | 0.788 / 0.788 | 509 / 631 |
+| Ridge | 0.21 | 0.27 | 1.3× faster | 0.003 / 0.003 | 0.788 / 0.788 | 309 / 464 |
+| KMeans (k=8) | 1.79 | 3.09 | **1.7× faster** | – | – | 309 / 550 |
+| MiniBatchKMeans | 0.27 | 4.15 | **15× faster** | – | – | 309 / 338 |
+| StandardScaler | 0.34 | 0.36 | about equal | – | – | 309 / 476 |
+| PCA (10 components) | 0.19 | 0.18 | about equal | – | – | 410 / 459 |
+| read_csv (vs pyarrow) | 2.49 | 0.78 | 3.2× slower | – | – | 1094 / 1003 |
+| read_parquet (vs pyarrow) | 0.68 | 0.67 | about equal | – | – | 406 / 675 |
+
+At 200,000 rows, changes in this release moved DSML as follows:
+* HistGradientBoostingClassifier fit: 6.99 s → about 2 s.
+* KMeans: 1.80 s → 0.45 s.
+* LinearSVC: 1.60 s → 0.07 s.
+* KNN predict: 1.29 s and 916 MB → about 0.8 s and 120 MB.
+* read_csv: 6.36 s → 0.43 s.
+* read_parquet: 0.33 s → 0.12 s.
+
+Large f64 GEMM went from 74 to 141 GFLOP/s, and f32 from 40 to 256 GFLOP/s.
+
+For data that does not fit in memory as `f64`, `HistGradientBoosting*::fit_stream` trains from re-openable
+chunk iterators and keeps 1 byte per cell. `fit_distributed` trains on row shards across processes or
+machines, with a histogram all-reduce per tree node.
+
 ## Reading these numbers honestly
 
 * **Noise.** Run-to-run noise is about ±30%, so treat ratios under 1.5× as a tie.
@@ -90,10 +133,11 @@ Prediction is timed on the full 10,000-row training matrix.
     features it falls back to parallel brute force. A ball tree is not implemented.
   * `LinearRegression` solves least squares through an SVD pseudo-inverse. That is robust to collinear features,
     but slower than scikit-learn and than DSML's own `Ridge`.
-  * `matmul`, PCA and KMeans: DSML's matrix kernel is a row-wise AVX2 `axpy` with runtime CPU detection,
-    threaded for large products. It is **not** cache-blocked or BLAS-tuned, while NumPy uses OpenBLAS or MKL.
-    See the [roadmap](ROADMAP.md).
-  * `HistGradientBoostingClassifier` batch prediction is about 2.5× slower than scikit-learn.
+  * `matmul` and PCA on small inputs: DSML's packed, cache-blocked 6×8 kernel (AVX2/NEON) reaches about
+    140 GFLOP/s on large products on this machine, but OpenBLAS/MKL is still ahead on small matrices,
+    where packing overhead dominates.
+  * The table above was measured before the large-dataset work (histogram trees, the HGB rewrite, Hamerly
+    KMeans). See [Large datasets](#large-datasets) for current numbers.
 
 To reproduce, run:
 

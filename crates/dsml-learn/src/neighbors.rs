@@ -5,36 +5,8 @@
 
 use crate::common::*;
 use dsml_core::parallel::{default_threads, par_range};
+use dsml_core::simd;
 use dsml_core::{DsmlError, Estimator, Matrix, Result};
-
-/// Distance metric.
-/// The `take` smallest `(key(i), i)` for `i < n`, ascending: a sorted buffer that rejects
-/// most candidates with one comparison, falling back to selection when `take` is large.
-fn smallest(n: usize, take: usize, key: impl Fn(usize) -> f64) -> Vec<(f64, usize)> {
-    if take == 0 {
-        return vec![];
-    }
-    if take > 64 {
-        let mut all: Vec<(f64, usize)> = (0..n).map(|i| (key(i), i)).collect();
-        if take < n {
-            all.select_nth_unstable_by(take - 1, |a, b| a.0.total_cmp(&b.0));
-            all.truncate(take);
-        }
-        all.sort_by(|a, b| a.0.total_cmp(&b.0));
-        return all;
-    }
-    let mut best: Vec<(f64, usize)> = Vec::with_capacity(take + 1);
-    for i in 0..n {
-        let d = key(i);
-        if best.len() == take && d >= best[take - 1].0 {
-            continue;
-        }
-        let pos = best.partition_point(|p| p.0 <= d);
-        best.insert(pos, (d, i));
-        best.truncate(take);
-    }
-    best
-}
 
 fn euclidean(a: &[f64], b: &[f64]) -> f64 {
     a.iter()
@@ -44,6 +16,7 @@ fn euclidean(a: &[f64], b: &[f64]) -> f64 {
         .sqrt()
 }
 
+/// Distance metric.
 pub fn distance(metric: &str, p: f64, a: &[f64], b: &[f64]) -> f64 {
     match metric {
         "manhattan" | "cityblock" | "l1" => a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum(),
@@ -368,6 +341,9 @@ impl BallTree {
     }
 }
 
+/// Training rows per tile in the matrix-multiply neighbour search.
+const GEMM_TILE: usize = 2048;
+
 /// Unsupervised neighbour search.
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct NearestNeighbors {
@@ -376,10 +352,11 @@ pub struct NearestNeighbors {
     data: Matrix,
     kd: Option<KdTree>,
     ball: Option<BallTree>,
-    /// Transposed training data and squared row norms for the matrix-multiply search,
-    /// built on first use (not saved; rebuilt after loading).
+    /// Transposed training data in tiles of [`GEMM_TILE`] rows, plus squared row norms,
+    /// for the matrix-multiply search; built on first use (not saved; rebuilt after
+    /// loading).
     #[state(skip)]
-    gemm_cache: std::sync::OnceLock<(Matrix, Vec<f64>)>,
+    gemm_cache: std::sync::OnceLock<(Vec<Matrix>, Vec<f64>)>,
 }
 
 impl NearestNeighbors {
@@ -449,24 +426,32 @@ impl NearestNeighbors {
             res
         };
         if self.uses_gemm() {
-            let mut out = Vec::with_capacity(q.nrows());
-            self.gemm_chunks(q, |chunk, d2| {
-                out.extend(par_range(chunk.nrows(), threads, |r| {
-                    let n = self.data.nrows();
-                    // rank by the matrix-multiply distance, keeping a few spare candidates,
-                    // then recompute those exactly so results match direct computation
-                    let take = (kk + 4).min(n);
-                    let all = smallest(n, take, |i| d2(r, i));
-                    let row = chunk.row(r);
-                    let mut exact: Vec<(f64, usize)> = all
+            let n = self.data.nrows();
+            // rank by the matrix-multiply distance, keeping a few spare candidates, then
+            // recompute those exactly so results match direct computation
+            let take = (kk + 4).min(n);
+            let out = self.gemm_scan(
+                q,
+                threads,
+                || Vec::with_capacity(take + 1),
+                |best: &mut Vec<(f64, usize)>, i, d| {
+                    if best.len() == take && d >= best[take - 1].0 {
+                        return;
+                    }
+                    let pos = best.partition_point(|p| p.0 <= d);
+                    best.insert(pos, (d, i));
+                    best.truncate(take);
+                },
+                |row, best| {
+                    let mut exact: Vec<(f64, usize)> = best
                         .into_iter()
                         .map(|(_, i)| (euclidean(row, self.data.row(i)), i))
                         .collect();
                     exact.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                     exact.truncate(kk);
                     finish(exact)
-                }));
-            })?;
+                },
+            );
             return Ok(out);
         }
         Ok(par_range(q.nrows(), threads, |r| {
@@ -503,34 +488,57 @@ impl NearestNeighbors {
         euclid && self.kd.is_none() && self.ball.is_none() && self.data.nrows() > 64
     }
 
-    /// Calls `f(chunk, d2)` for blocks of query rows, where `d2(r, i)` is the squared
-    /// distance from row `r` of the chunk to training row `i`, computed as
-    /// ‖q‖² + ‖x‖² − 2 q·x from one matrix product per block (no per-query allocation).
-    fn gemm_chunks<F>(&self, q: &Matrix, mut f: F) -> Result<()>
+    /// Tiled matrix-multiply scan. For every query row, `visit(state, i, d2)` sees the
+    /// squared distance `d2 = ‖q‖² + ‖x_i‖² − 2 q·x_i` to every training row `i` (in index
+    /// order), computed from products of 64-query chunks with 2048-row training tiles, so
+    /// the working set stays around a megabyte however large the training set is. Query
+    /// chunks run in parallel; `done(query_row, state)` produces each row's result.
+    fn gemm_scan<S, R>(
+        &self,
+        q: &Matrix,
+        threads: usize,
+        init: impl Fn() -> S + Sync,
+        visit: impl Fn(&mut S, usize, f64) + Sync,
+        done: impl Fn(&[f64], S) -> R + Sync,
+    ) -> Vec<R>
     where
-        F: FnMut(&Matrix, &(dyn Fn(usize, usize) -> f64 + Sync)),
+        R: Send,
     {
-        const CHUNK: usize = 512;
-        let (xt, xn) = self.gemm_cache.get_or_init(|| {
-            let xn = self
-                .data
-                .rows_iter()
-                .map(|r| r.iter().map(|v| v * v).sum())
+        const QUERY_CHUNK: usize = 32;
+        let (tiles, xn) = self.gemm_cache.get_or_init(|| {
+            let xn = self.data.rows_iter().map(|r| simd::dot(r, r)).collect();
+            let tiles = (0..self.data.nrows())
+                .step_by(GEMM_TILE)
+                .map(|t0| {
+                    let idx: Vec<usize> = (t0..(t0 + GEMM_TILE).min(self.data.nrows())).collect();
+                    self.data.select_rows(&idx).transpose()
+                })
                 .collect();
-            (self.data.transpose(), xn)
+            (tiles, xn)
         });
-        for c0 in (0..q.nrows()).step_by(CHUNK) {
-            let idx: Vec<usize> = (c0..(c0 + CHUNK).min(q.nrows())).collect();
+        let parts = par_range(q.nrows().div_ceil(QUERY_CHUNK), threads, |c| {
+            let idx: Vec<usize> =
+                (c * QUERY_CHUNK..((c + 1) * QUERY_CHUNK).min(q.nrows())).collect();
             let chunk = q.select_rows(&idx);
-            let g = chunk.matmul(xt)?;
-            let qn: Vec<f64> = chunk
-                .rows_iter()
-                .map(|r| r.iter().map(|v| v * v).sum())
-                .collect();
-            let d2 = |r: usize, i: usize| (qn[r] + xn[i] - 2.0 * g.get(r, i)).max(0.0);
-            f(&chunk, &d2);
-        }
-        Ok(())
+            let qn: Vec<f64> = chunk.rows_iter().map(|r| simd::dot(r, r)).collect();
+            let mut states: Vec<S> = (0..idx.len()).map(|_| init()).collect();
+            for (t, tile) in tiles.iter().enumerate() {
+                let g = chunk.matmul_serial(tile).expect("shapes match");
+                let base = t * GEMM_TILE;
+                for (r, st) in states.iter_mut().enumerate() {
+                    for (j, gv) in g.row(r).iter().enumerate() {
+                        let i = base + j;
+                        visit(st, i, (qn[r] + xn[i] - 2.0 * gv).max(0.0));
+                    }
+                }
+            }
+            states
+                .into_iter()
+                .enumerate()
+                .map(|(r, st)| done(chunk.row(r), st))
+                .collect::<Vec<R>>()
+        });
+        parts.into_iter().flatten().collect()
     }
     /// Neighbours within a radius.
     pub fn radius_neighbors(&self, q: &Matrix, radius: f64) -> Vec<Vec<(f64, usize)>> {
@@ -540,25 +548,28 @@ impl NearestNeighbors {
             1
         };
         if self.uses_gemm() {
-            let mut out = Vec::with_capacity(q.nrows());
             // a small slack so rounding in the matrix-multiply distance never drops a point
             // that is exactly within the radius; candidates are then checked exactly
             let r2 = radius * radius * (1.0 + 1e-9) + 1e-12;
-            let ok = self.gemm_chunks(q, |chunk, d2| {
-                out.extend(par_range(chunk.nrows(), threads, |r| {
-                    let row = chunk.row(r);
-                    let mut v: Vec<(f64, usize)> = (0..self.data.nrows())
-                        .filter(|&i| d2(r, i) <= r2)
+            return self.gemm_scan(
+                q,
+                threads,
+                Vec::new,
+                |cand: &mut Vec<usize>, i, d| {
+                    if d <= r2 {
+                        cand.push(i)
+                    }
+                },
+                |row, cand| {
+                    let mut v: Vec<(f64, usize)> = cand
+                        .into_iter()
                         .map(|i| (euclidean(row, self.data.row(i)), i))
                         .filter(|(d, _)| *d <= radius)
                         .collect();
                     v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                     v
-                }));
-            });
-            if ok.is_ok() {
-                return out;
-            }
+                },
+            );
         }
         par_range(q.nrows(), threads, |r| {
             let row = q.row(r);

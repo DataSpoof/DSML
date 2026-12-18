@@ -1,8 +1,9 @@
 //! Runtime-dispatched SIMD kernels.
 //!
-//! On x86_64 with AVX2+FMA the hot kernels use 256-bit vector instructions;
-//! everywhere else (including ARM, where LLVM auto-vectorises to NEON) a portable
-//! scalar implementation with 4-way unrolling is used. This is the only module in
+//! On x86_64 with AVX2+FMA the hot kernels use 256-bit vector instructions; on
+//! aarch64 the matrix-multiply kernel uses NEON (always present there); everywhere
+//! else a portable scalar implementation with 4-way unrolling is used (LLVM
+//! auto-vectorises it). This is the only module in
 //! DSML that contains `unsafe` code; each block is small and documented.
 
 /// Dot product.
@@ -19,6 +20,40 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
         }
     }
     dot_scalar(&a[..n], &b[..n])
+}
+
+/// Squared Euclidean distance `Σ (a_i − b_i)²`.
+#[inline]
+pub fn sq_dist(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 8 && avx2_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 and FMA support were verified at runtime just above and
+            // both slices are at least `n` long.
+            return unsafe { x86::sq_dist_avx2(&a[..n], &b[..n]) };
+        }
+    }
+    sq_dist_scalar(&a[..n], &b[..n])
+}
+
+fn sq_dist_scalar(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = [0.0f64; 4];
+    let ca = a.chunks_exact(4);
+    let cb = b.chunks_exact(4);
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for j in 0..4 {
+            let d = x[j] - y[j];
+            acc[j] += d * d;
+        }
+    }
+    acc.iter().sum::<f64>()
+        + ra.iter()
+            .zip(rb)
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f64>()
 }
 
 /// `y += alpha * x`.
@@ -85,6 +120,142 @@ pub fn kernel_4x8(kc: usize, a: &[f64], b: &[f64], c: &mut [f64], ldc: usize) {
     }
     for (r, row) in acc.iter().enumerate() {
         for (x, v) in c[r * ldc..r * ldc + 8].iter_mut().zip(row) {
+            *x += v;
+        }
+    }
+}
+
+/// Rows of the [`kernel_6x8`] micro-tile.
+pub const MR: usize = 6;
+/// Columns of the [`kernel_6x8`] micro-tile.
+pub const NR: usize = 8;
+
+/// Register-blocked 6×8 matrix-multiply kernel on packed panels:
+/// `c[r * ldc + j] += Σ_{p < kc} a[p * 6 + r] * b[p * 8 + j]` for `r < 6`, `j < 8`.
+///
+/// The 48 partial sums occupy 12 of the 16 AVX2 registers (24 of the 32 NEON
+/// registers) for the whole `kc` loop: 1.5× the multiply-adds per load of the 4×8
+/// kernel. `a` is a 6-row panel of A packed column by column and `b` an 8-column
+/// panel of B packed row by row (see `Matrix::matmul`).
+///
+/// # Panics
+/// If a slice is shorter than the kernel reads or writes.
+#[inline]
+pub fn kernel_6x8(kc: usize, a: &[f64], b: &[f64], c: &mut [f64], ldc: usize) {
+    assert!(
+        a.len() >= kc * MR && b.len() >= kc * NR,
+        "kernel_6x8: panel too short"
+    );
+    assert!(
+        ldc >= NR && c.len() >= (MR - 1) * ldc + NR,
+        "kernel_6x8: output too short"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2/FMA verified at runtime; the asserts above guarantee every load
+            // (a[..6kc], b[..8kc]) and every load/store of c (rows 0..6 at stride ldc, 8
+            // columns each) is in bounds.
+            unsafe {
+                x86::kernel_6x8_avx2(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: NEON is part of the aarch64 baseline; the asserts above guarantee every
+        // load (a[..6kc], b[..8kc]) and every load/store of c (rows 0..6 at stride ldc,
+        // 8 columns each) is in bounds.
+        unsafe {
+            neon::kernel_6x8_neon(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc)
+        };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    kernel_6x8_scalar(kc, a, b, c, ldc);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn kernel_6x8_scalar(kc: usize, a: &[f64], b: &[f64], c: &mut [f64], ldc: usize) {
+    let mut acc = [[0.0f64; NR]; MR];
+    for p in 0..kc {
+        let bp = &b[p * NR..p * NR + NR];
+        for (r, row) in acc.iter_mut().enumerate() {
+            let av = a[p * MR + r];
+            for (x, bv) in row.iter_mut().zip(bp) {
+                *x += av * bv;
+            }
+        }
+    }
+    for (r, row) in acc.iter().enumerate() {
+        for (x, v) in c[r * ldc..r * ldc + NR].iter_mut().zip(row) {
+            *x += v;
+        }
+    }
+}
+
+/// Columns of the [`kernel_6x16_f32`] micro-tile (rows are [`MR`]).
+pub const NR_F32: usize = 16;
+
+/// Single-precision twin of [`kernel_6x8`]: a 6×16 tile,
+/// `c[r * ldc + j] += Σ_{p < kc} a[p * 6 + r] * b[p * 16 + j]`. Same register budget
+/// (one AVX2 register holds 8 floats), so twice the multiply-adds per instruction.
+///
+/// # Panics
+/// If a slice is shorter than the kernel reads or writes.
+#[inline]
+pub fn kernel_6x16_f32(kc: usize, a: &[f32], b: &[f32], c: &mut [f32], ldc: usize) {
+    assert!(
+        a.len() >= kc * MR && b.len() >= kc * NR_F32,
+        "kernel_6x16_f32: panel too short"
+    );
+    assert!(
+        ldc >= NR_F32 && c.len() >= (MR - 1) * ldc + NR_F32,
+        "kernel_6x16_f32: output too short"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2/FMA verified at runtime; the asserts above guarantee every load
+            // (a[..6kc], b[..16kc]) and every load/store of c (rows 0..6 at stride ldc, 16
+            // columns each) is in bounds.
+            unsafe {
+                x86::kernel_6x16_f32_avx2(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: NEON is part of the aarch64 baseline; the asserts above guarantee every
+        // load (a[..6kc], b[..16kc]) and every load/store of c (rows 0..6 at stride
+        // ldc, 16 columns each) is in bounds.
+        unsafe {
+            neon::kernel_6x16_f32_neon(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc)
+        };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    kernel_6x16_f32_scalar(kc, a, b, c, ldc);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn kernel_6x16_f32_scalar(kc: usize, a: &[f32], b: &[f32], c: &mut [f32], ldc: usize) {
+    let mut acc = [[0.0f32; NR_F32]; MR];
+    for p in 0..kc {
+        let bp = &b[p * NR_F32..p * NR_F32 + NR_F32];
+        for (r, row) in acc.iter_mut().enumerate() {
+            let av = a[p * MR + r];
+            for (x, bv) in row.iter_mut().zip(bp) {
+                *x += av * bv;
+            }
+        }
+    }
+    for (r, row) in acc.iter().enumerate() {
+        for (x, v) in c[r * ldc..r * ldc + NR_F32].iter_mut().zip(row) {
             *x += v;
         }
     }
@@ -170,6 +341,34 @@ mod x86 {
         }
     }
 
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn sq_dist_avx2(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len();
+        let mut acc = _mm256_setzero_pd();
+        let mut i = 0;
+        // SAFETY (whole fn): callers guarantee a.len() == b.len() == n and the
+        // loads below never read past index n - 1.
+        unsafe {
+            while i + 4 <= n {
+                let d = _mm256_sub_pd(
+                    _mm256_loadu_pd(a.as_ptr().add(i)),
+                    _mm256_loadu_pd(b.as_ptr().add(i)),
+                );
+                acc = _mm256_fmadd_pd(d, d, acc);
+                i += 4;
+            }
+            let mut buf = [0.0f64; 4];
+            _mm256_storeu_pd(buf.as_mut_ptr(), acc);
+            let mut s = buf.iter().sum::<f64>();
+            while i < n {
+                let d = a[i] - b[i];
+                s += d * d;
+                i += 1;
+            }
+            s
+        }
+    }
+
     /// See `super::kernel_4x8`. Caller guarantees `a` has `4 * kc` readable values, `b` has
     /// `8 * kc`, and `c` has rows 0..4 of 8 values at stride `ldc`.
     #[target_feature(enable = "avx2,fma")]
@@ -217,6 +416,87 @@ mod x86 {
         }
     }
 
+    /// See `super::kernel_6x8`. Caller guarantees `a` has `6 * kc` readable values, `b` has
+    /// `8 * kc`, and `c` has rows 0..6 of 8 values at stride `ldc`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn kernel_6x8_avx2(
+        kc: usize,
+        a: *const f64,
+        b: *const f64,
+        c: *mut f64,
+        ldc: usize,
+    ) {
+        // SAFETY (whole fn): bounds are guaranteed by the caller as documented above.
+        unsafe {
+            let mut acc = [_mm256_setzero_pd(); 12];
+            for p in 0..kc {
+                let b0 = _mm256_loadu_pd(b.add(p * 8));
+                let b1 = _mm256_loadu_pd(b.add(p * 8 + 4));
+                let ap = a.add(p * 6);
+                let a0 = _mm256_broadcast_sd(&*ap);
+                acc[0] = _mm256_fmadd_pd(a0, b0, acc[0]);
+                acc[1] = _mm256_fmadd_pd(a0, b1, acc[1]);
+                let a1 = _mm256_broadcast_sd(&*ap.add(1));
+                acc[2] = _mm256_fmadd_pd(a1, b0, acc[2]);
+                acc[3] = _mm256_fmadd_pd(a1, b1, acc[3]);
+                let a2 = _mm256_broadcast_sd(&*ap.add(2));
+                acc[4] = _mm256_fmadd_pd(a2, b0, acc[4]);
+                acc[5] = _mm256_fmadd_pd(a2, b1, acc[5]);
+                let a3 = _mm256_broadcast_sd(&*ap.add(3));
+                acc[6] = _mm256_fmadd_pd(a3, b0, acc[6]);
+                acc[7] = _mm256_fmadd_pd(a3, b1, acc[7]);
+                let a4 = _mm256_broadcast_sd(&*ap.add(4));
+                acc[8] = _mm256_fmadd_pd(a4, b0, acc[8]);
+                acc[9] = _mm256_fmadd_pd(a4, b1, acc[9]);
+                let a5 = _mm256_broadcast_sd(&*ap.add(5));
+                acc[10] = _mm256_fmadd_pd(a5, b0, acc[10]);
+                acc[11] = _mm256_fmadd_pd(a5, b1, acc[11]);
+            }
+            for r in 0..6 {
+                let row = c.add(r * ldc);
+                _mm256_storeu_pd(row, _mm256_add_pd(_mm256_loadu_pd(row), acc[2 * r]));
+                _mm256_storeu_pd(
+                    row.add(4),
+                    _mm256_add_pd(_mm256_loadu_pd(row.add(4)), acc[2 * r + 1]),
+                );
+            }
+        }
+    }
+
+    /// See `super::kernel_6x16_f32`. Caller guarantees `a` has `6 * kc` readable values,
+    /// `b` has `16 * kc`, and `c` has rows 0..6 of 16 values at stride `ldc`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn kernel_6x16_f32_avx2(
+        kc: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        ldc: usize,
+    ) {
+        // SAFETY (whole fn): bounds are guaranteed by the caller as documented above.
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); 12];
+            for p in 0..kc {
+                let b0 = _mm256_loadu_ps(b.add(p * 16));
+                let b1 = _mm256_loadu_ps(b.add(p * 16 + 8));
+                let ap = a.add(p * 6);
+                for r in 0..6 {
+                    let av = _mm256_broadcast_ss(&*ap.add(r));
+                    acc[2 * r] = _mm256_fmadd_ps(av, b0, acc[2 * r]);
+                    acc[2 * r + 1] = _mm256_fmadd_ps(av, b1, acc[2 * r + 1]);
+                }
+            }
+            for r in 0..6 {
+                let row = c.add(r * ldc);
+                _mm256_storeu_ps(row, _mm256_add_ps(_mm256_loadu_ps(row), acc[2 * r]));
+                _mm256_storeu_ps(
+                    row.add(8),
+                    _mm256_add_ps(_mm256_loadu_ps(row.add(8)), acc[2 * r + 1]),
+                );
+            }
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn axpy_avx2(alpha: f64, x: &[f64], y: &mut [f64]) {
         let n = x.len();
@@ -238,6 +518,88 @@ mod x86 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+mod neon {
+    use std::arch::aarch64::*;
+
+    /// See `super::kernel_6x8`. Caller guarantees `a` has `6 * kc` readable values, `b` has
+    /// `8 * kc`, and `c` has rows 0..6 of 8 values at stride `ldc`.
+    pub unsafe fn kernel_6x8_neon(
+        kc: usize,
+        a: *const f64,
+        b: *const f64,
+        c: *mut f64,
+        ldc: usize,
+    ) {
+        // SAFETY (whole fn): bounds are guaranteed by the caller as documented above.
+        unsafe {
+            let mut acc = [vdupq_n_f64(0.0); 24];
+            for p in 0..kc {
+                let bp = b.add(p * 8);
+                let bv = [
+                    vld1q_f64(bp),
+                    vld1q_f64(bp.add(2)),
+                    vld1q_f64(bp.add(4)),
+                    vld1q_f64(bp.add(6)),
+                ];
+                let ap = a.add(p * 6);
+                for r in 0..6 {
+                    let av = vdupq_n_f64(*ap.add(r));
+                    for (j, bj) in bv.iter().enumerate() {
+                        acc[r * 4 + j] = vfmaq_f64(acc[r * 4 + j], av, *bj);
+                    }
+                }
+            }
+            for r in 0..6 {
+                let row = c.add(r * ldc);
+                for j in 0..4 {
+                    let dst = row.add(j * 2);
+                    vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), acc[r * 4 + j]));
+                }
+            }
+        }
+    }
+
+    /// See `super::kernel_6x16_f32`. Caller guarantees `a` has `6 * kc` readable values,
+    /// `b` has `16 * kc`, and `c` has rows 0..6 of 16 values at stride `ldc`.
+    pub unsafe fn kernel_6x16_f32_neon(
+        kc: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        ldc: usize,
+    ) {
+        // SAFETY (whole fn): bounds are guaranteed by the caller as documented above.
+        unsafe {
+            let mut acc = [vdupq_n_f32(0.0); 24];
+            for p in 0..kc {
+                let bp = b.add(p * 16);
+                let bv = [
+                    vld1q_f32(bp),
+                    vld1q_f32(bp.add(4)),
+                    vld1q_f32(bp.add(8)),
+                    vld1q_f32(bp.add(12)),
+                ];
+                let ap = a.add(p * 6);
+                for r in 0..6 {
+                    let av = vdupq_n_f32(*ap.add(r));
+                    for (j, bj) in bv.iter().enumerate() {
+                        acc[r * 4 + j] = vfmaq_f32(acc[r * 4 + j], av, *bj);
+                    }
+                }
+            }
+            for r in 0..6 {
+                let row = c.add(r * ldc);
+                for j in 0..4 {
+                    let dst = row.add(j * 4);
+                    vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), acc[r * 4 + j]));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +612,79 @@ mod tests {
         axpy(2.0, &a, &mut y);
         assert!((y[10] - (1.0 + 2.0 * 5.0)).abs() < 1e-12);
         assert!((sum(&a) - a.iter().sum::<f64>()).abs() < 1e-9);
+        for n in [3, 8, 103] {
+            let e: f64 = a[..n]
+                .iter()
+                .zip(&b[..n])
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum();
+            assert!((sq_dist(&a[..n], &b[..n]) - e).abs() < 1e-9 * (1.0 + e));
+            assert!((sq_dist_scalar(&a[..n], &b[..n]) - e).abs() < 1e-9 * (1.0 + e));
+        }
+    }
+
+    #[test]
+    fn kernel_6x8_matches_scalar() {
+        for kc in [1, 37, 300] {
+            let a: Vec<f64> = (0..kc * MR).map(|i| (i % 9) as f64 - 4.0).collect();
+            let b: Vec<f64> = (0..kc * NR).map(|i| (i % 5) as f64 * 0.5).collect();
+            let ldc = 11;
+            let mut c = vec![1.0; MR * ldc];
+            kernel_6x8(kc, &a, &b, &mut c, ldc);
+            for r in 0..MR {
+                for j in 0..NR {
+                    let e: f64 = 1.0 + (0..kc).map(|p| a[p * MR + r] * b[p * NR + j]).sum::<f64>();
+                    assert!((c[r * ldc + j] - e).abs() < 1e-9, "kc{kc} r{r} j{j}");
+                }
+                for j in NR..ldc {
+                    assert_eq!(c[r * ldc + j], 1.0, "columns past 8 are untouched");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_6x16_f32_matches_scalar() {
+        for kc in [1, 37, 300] {
+            let a: Vec<f32> = (0..kc * MR).map(|i| (i % 9) as f32 - 4.0).collect();
+            let b: Vec<f32> = (0..kc * NR_F32).map(|i| (i % 5) as f32 * 0.5).collect();
+            let ldc = 19;
+            let mut c = vec![1.0f32; MR * ldc];
+            kernel_6x16_f32(kc, &a, &b, &mut c, ldc);
+            for r in 0..MR {
+                for j in 0..NR_F32 {
+                    let e: f32 = 1.0
+                        + (0..kc)
+                            .map(|p| a[p * MR + r] * b[p * NR_F32 + j])
+                            .sum::<f32>();
+                    assert!(
+                        (c[r * ldc + j] - e).abs() <= 1e-3 * (1.0 + e.abs()),
+                        "kc{kc} r{r} j{j}"
+                    );
+                }
+                for j in NR_F32..ldc {
+                    assert_eq!(c[r * ldc + j], 1.0, "columns past 16 are untouched");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn scalar_kernels_match_dispatched() {
+        let kc = 23;
+        let a: Vec<f64> = (0..kc * MR).map(|i| (i % 7) as f64 - 3.0).collect();
+        let b: Vec<f64> = (0..kc * NR).map(|i| (i % 4) as f64).collect();
+        let (mut c1, mut c2) = (vec![0.0; MR * NR], vec![0.0; MR * NR]);
+        kernel_6x8(kc, &a, &b, &mut c1, NR);
+        kernel_6x8_scalar(kc, &a, &b, &mut c2, NR);
+        assert_eq!(c1, c2);
+        let af: Vec<f32> = (0..kc * MR).map(|i| (i % 7) as f32 - 3.0).collect();
+        let bf: Vec<f32> = (0..kc * NR_F32).map(|i| (i % 4) as f32).collect();
+        let (mut d1, mut d2) = (vec![0.0f32; MR * NR_F32], vec![0.0f32; MR * NR_F32]);
+        kernel_6x16_f32(kc, &af, &bf, &mut d1, NR_F32);
+        kernel_6x16_f32_scalar(kc, &af, &bf, &mut d2, NR_F32);
+        assert_eq!(d1, d2);
     }
 
     #[test]

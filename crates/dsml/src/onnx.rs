@@ -55,6 +55,7 @@ pub const SUPPORTED: &[&str] = &[
     "TweedieRegressor",
     "SGDRegressor",
     "SGDClassifier",
+    "LinearSVC",
     "GaussianNB",
     "LinearDiscriminantAnalysis",
     "Pipeline",
@@ -584,7 +585,7 @@ fn estimator_nodes(
             let y = g.op("Exp", &[&c], vec![]);
             add_regression_output(g, &y);
         }
-        "SGDRegressor" | "SGDClassifier" => {
+        "SGDRegressor" | "SGDClassifier" | "LinearSVC" => {
             let coef: Matrix = get_field(s, "coef_")?;
             let b: Vec<f64> = get_field(s, "intercept_")?;
             let w = g.constant_f32(

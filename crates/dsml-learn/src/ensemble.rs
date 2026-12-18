@@ -24,6 +24,12 @@ macro_rules! forest {
             pub oob_score: bool,
             pub n_jobs: i64,
             pub random_state: Option<u64>,
+            /// `"auto"` (histograms from 10,000 rows), `"hist"` or `"exact"`.
+            #[state(default)]
+            pub tree_method: String,
+            /// Bins per feature in histogram mode (2–255; 0 means 255).
+            #[state(default)]
+            pub max_bins: usize,
             pub trees: Vec<Tree>,
             pub oob_score_: Option<f64>,
             classes: Vec<f64>,
@@ -44,6 +50,8 @@ macro_rules! forest {
                     oob_score: false,
                     n_jobs: -1,
                     random_state: Some(0),
+                    tree_method: "auto".into(),
+                    max_bins: crate::binning::MAX_BINS,
                     trees: vec![],
                     oob_score_: None,
                     classes: vec![],
@@ -114,7 +122,7 @@ macro_rules! forest {
                 .concat()
             }
         }
-        hyper_params!($ty, $name; n_estimators: usize, criterion: string, max_depth: opt_usize, min_samples_split: usize, min_samples_leaf: usize, max_features: string, max_leaf_nodes: opt_usize, bootstrap: bool, max_samples: opt_f64, oob_score: bool, n_jobs: i64, random_state: opt_u64);
+        hyper_params!($ty, $name; n_estimators: usize, criterion: string, max_depth: opt_usize, min_samples_split: usize, min_samples_leaf: usize, max_features: string, max_leaf_nodes: opt_usize, bootstrap: bool, max_samples: opt_f64, oob_score: bool, n_jobs: i64, random_state: opt_u64, tree_method: string, max_bins: usize);
         impl Estimator for $ty {
             fn name(&self) -> &'static str {
                 $name
@@ -127,7 +135,14 @@ macro_rules! forest {
                 let base = Rng::from_option(self.random_state);
                 let n_draw = self.max_samples.map(|f| ((f * n as f64).round() as usize).clamp(1, n)).unwrap_or(n);
                 let bootstrap = self.bootstrap;
-                let results: Vec<Result<(Tree, Vec<bool>)>> = par_range(self.n_estimators, resolve_n_jobs(self.n_jobs), |t| {
+                // bin once; every tree reads the same 1-byte columns
+                let max_bins = crate::binning::resolve_max_bins(self.max_bins)?;
+                let hist = crate::binning::resolve_tree_method(&self.tree_method, n, params.splitter != "random" && params.criterion != "absolute_error")?;
+                let binned = hist.then(|| crate::binning::BinnedMatrix::new(x, max_bins));
+                let jobs = resolve_n_jobs(self.n_jobs);
+                // spare threads (fewer trees than cores) go to histogram building inside each tree
+                let inner = (jobs / self.n_estimators.max(1)).max(1);
+                let results: Vec<Result<(Tree, Vec<bool>)>> = par_range(self.n_estimators, jobs, |t| {
                     let mut rng = base.fork(t as u64 + 1);
                     let mut w = vec![0.0; n];
                     if bootstrap {
@@ -139,7 +154,7 @@ macro_rules! forest {
                     }
                     let in_bag: Vec<bool> = w.iter().map(|v| *v > 0.0).collect();
                     let idx: Vec<usize> = (0..n).filter(|&i| in_bag[i]).collect();
-                    Ok((Tree::build(x, &target, &w, idx, &params, &mut rng)?, in_bag))
+                    Ok((Tree::build_with(x, binned.as_ref(), inner, &target, &w, idx, &params, &mut rng)?, in_bag))
                 });
                 let mut trees = Vec::with_capacity(self.n_estimators);
                 let mut bags = Vec::with_capacity(self.n_estimators);
@@ -638,6 +653,12 @@ macro_rules! gbm {
             pub n_iter_no_change: Option<usize>,
             pub validation_fraction: f64,
             pub random_state: Option<u64>,
+            /// `"auto"` (histograms from 10,000 rows), `"hist"` or `"exact"`.
+            #[state(default)]
+            pub tree_method: String,
+            /// Bins per feature in histogram mode (2–255; 0 means 255).
+            #[state(default)]
+            pub max_bins: usize,
             /// stages × trees-per-stage
             pub stages: Vec<Vec<Tree>>,
             pub init_: Vec<f64>,
@@ -659,6 +680,8 @@ macro_rules! gbm {
                     n_iter_no_change: None,
                     validation_fraction: 0.1,
                     random_state: Some(0),
+                    tree_method: "auto".into(),
+                    max_bins: crate::binning::MAX_BINS,
                     stages: vec![],
                     init_: vec![],
                     train_score_: vec![],
@@ -667,7 +690,7 @@ macro_rules! gbm {
                 }
             }
         }
-        hyper_params!($ty, $name; loss: string, n_estimators: usize, learning_rate: f64, max_depth: usize, min_samples_leaf: usize, subsample: f64, max_features: string, alpha: f64, n_iter_no_change: opt_usize, validation_fraction: f64, random_state: opt_u64);
+        hyper_params!($ty, $name; loss: string, n_estimators: usize, learning_rate: f64, max_depth: usize, min_samples_leaf: usize, subsample: f64, max_features: string, alpha: f64, n_iter_no_change: opt_usize, validation_fraction: f64, random_state: opt_u64, tree_method: string, max_bins: usize);
         impl $ty {
             pub fn new(n_estimators: usize, learning_rate: f64) -> Self {
                 $ty { n_estimators, learning_rate, ..Default::default() }
@@ -731,6 +754,9 @@ macro_rules! gbm {
                 self.train_score_.clear();
                 let mut f = Matrix::from_fn(n, k, |_, c| self.init_[c]);
                 let tp = TreeParams { criterion: "friedman_mse".into(), max_depth: Some(self.max_depth), min_samples_leaf: self.min_samples_leaf, max_features: self.max_features.clone(), ..crate::tree::DecisionTreeRegressor::new().params() };
+                let max_bins = crate::binning::resolve_max_bins(self.max_bins)?;
+                let binned = crate::binning::resolve_tree_method(&self.tree_method, n, true)?.then(|| crate::binning::BinnedMatrix::new(&x, max_bins));
+                let threads = dsml_core::parallel::default_threads();
                 let xv = x_all.select_rows(&va);
                 let yv: Vec<f64> = va.iter().map(|&i| y_all[i]).collect();
                 let mut best_val = f64::INFINITY;
@@ -771,7 +797,7 @@ macro_rules! gbm {
                                 }
                             })
                             .collect();
-                        let mut t = Tree::build(&x, &Target::Reg { y: &resid }, &w, sample.clone(), &tp, &mut rng)?;
+                        let mut t = Tree::build_with(&x, binned.as_ref(), threads, &Target::Reg { y: &resid }, &w, sample.clone(), &tp, &mut rng)?;
                         // line search: optimal leaf values per loss
                         let mut members: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
                         for &i in &sample {
@@ -1323,5 +1349,34 @@ mod tests {
         ]);
         vr.fit(&x, &yr).unwrap();
         assert!(vr.score(&x, &yr).unwrap() > 0.7);
+    }
+
+    #[test]
+    fn hist_forest_and_gbm() {
+        let mut rng = Rng::new(3);
+        let x = Matrix::from_fn(6000, 4, |_, _| rng.normal());
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| {
+                if r[0] * r[1] + 0.5 * r[2] > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let tr: Vec<usize> = (0..5000).collect();
+        let te: Vec<usize> = (5000..6000).collect();
+        let (xtr, xte) = (x.select_rows(&tr), x.select_rows(&te));
+        let (ytr, yte) = (&y[..5000], &y[5000..]);
+        let mut rf = RandomForestClassifier::new(30);
+        rf.tree_method = "hist".into();
+        rf.random_state = Some(1);
+        rf.fit(&xtr, ytr).unwrap();
+        assert!(rf.score(&xte, yte).unwrap() > 0.85);
+        let mut gb = GradientBoostingClassifier::new(80, 0.2);
+        gb.tree_method = "hist".into();
+        gb.fit(&xtr, ytr).unwrap();
+        assert!(gb.score(&xte, yte).unwrap() > 0.85);
     }
 }

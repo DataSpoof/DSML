@@ -6,6 +6,7 @@
 #[macro_use]
 mod macros;
 pub mod anomaly;
+pub mod binning;
 pub mod calibration;
 pub mod cluster;
 pub mod common;

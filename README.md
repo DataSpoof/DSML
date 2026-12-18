@@ -82,8 +82,27 @@ equivalent. Reproduce with `python scripts/bench_vs_sklearn.py`. Full numbers ar
 * **Slower: some algorithms.**
   * k-nearest neighbours now trains faster and predicts single rows 12× faster, but predicts large
     batches 2× slower: distances use a blocked GEMM, but there is no ball tree above 16 features.
-  * K-means, PCA and matrix multiply are 1.8–3× slower, because DSML does not use a tuned BLAS library.
+  * At 10,000 rows, K-means, PCA and small matrix multiplies are slower than NumPy's BLAS. At 1M rows,
+    K-means is 1.7× faster and PCA is a tie (see below).
   * Small linear-model training (a few milliseconds) is 1.3–1.6× slower; at that size it is a tie in practice.
+
+### At 1 million rows
+
+1,000,000 training rows × 20 features, with the same data and settings for both libraries. Full table, peak memory and
+method are in [BENCHMARKS.md](BENCHMARKS.md#large-datasets).
+
+| Model | DSML fit | scikit-learn fit | DSML is |
+|---|---|---|---|
+| DecisionTreeClassifier | 8.7 s | 45.4 s | **5.2× faster** |
+| RandomForestClassifier | 25.7 s | 70.8 s | **2.8× faster** |
+| RandomForestRegressor | 22.4 s | 96.5 s | **4.3× faster** |
+| HistGradientBoostingClassifier | 8.1 s | 8.9 s | about equal (predicts 1.8× faster) |
+| LinearSVC | 0.29 s | 1.71 s | **5.9× faster** |
+| KMeans / MiniBatchKMeans | 1.8 s / 0.27 s | 3.1 s / 4.2 s | **1.7× / 15× faster** |
+
+Accuracy matches scikit-learn to the third decimal, and DSML uses less peak memory in nearly every job.
+For data larger than RAM, `HistGradientBoosting*::fit_stream` trains from CSV or Parquet chunks. For
+multiple machines, `fit_distributed` shards rows and all-reduces one histogram per tree node.
 
 ## Why DSML
 

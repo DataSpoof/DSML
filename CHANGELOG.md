@@ -5,6 +5,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (large datasets)
+* **Histogram trees.** `DecisionTree*`, `RandomForest*` and `GradientBoosting*` take
+  `tree_method` (`"auto"`, `"exact"`, `"hist"`) and `max_bins`; `"auto"` bins features into at
+  most 255 quantile bins from 10,000 rows upwards. Bins are shared by every tree in an ensemble.
+  Random splits (`ExtraTrees*`) and the absolute-error criterion keep the exact path.
+* **`HistGradientBoosting*`** was rewritten: row-major bin histograms with the sibling
+  subtraction trick, a persistent thread pool, parallel stable partitioning, O(n) score
+  updates from leaf ranges, and a constant-hessian shortcut for squared error. New options are
+  `subsample` (row bagging) and `goss` (gradient-based one-side sampling).
+* **Out-of-core and distributed boosting.** `fit_stream` trains `HistGradientBoosting*` from
+  re-openable `(X, y)` chunk iterators, for example CSV chunks or Parquet row groups, and keeps
+  only 1 byte per cell. `fit_distributed` trains on row shards across workers: every worker
+  grows identical trees, and per node the workers exchange one histogram through any
+  all-reduce, such as `dsml_distributed::allreduce` or the authenticated TCP ring.
+* **`LinearSVC`** with liblinear-style dual coordinate descent (with shrinking) and a primal
+  Newton-CG solver for squared hinge loss (`dual = "auto"` picks the faster one).
+  `linear::linear_svc` now returns it, and ONNX export supports it.
+* **KMeans** `algorithm` (`"auto"`, `"lloyd"`, `"elkan"`, `"hamerly"`); the default uses
+  Hamerly's bounds. k-means++ seeding, assignment and centre updates run in parallel.
+* **`dsml_core::parallel::scoped_pool`**, a persistent scoped worker pool built from safe Rust.
+  `par_map` now schedules dynamically.
+* **GEMM:** a packed, cache-blocked 6×8 (f64) and 6×16 (f32) micro-kernel for AVX2 and NEON,
+  with split-K for tall-skinny products, parallel `gram`, `matmul_serial` and
+  `matrix::sgemm`. `Tensor` f32 matmul uses `sgemm`.
+* **Fast readers.** `read_csv` parses at the byte level and borrows unquoted cells instead of
+  allocating them; quote-free files are split at line boundaries and parsed on all cores, and
+  type inference runs per column in parallel. Parquet columns are decoded in parallel.
+* `#[state(default)]` lets new estimator fields load from older model artifacts.
+* `scripts/bench_large.py`: 1M+ row benchmarks against scikit-learn, LightGBM and XGBoost
+  (whichever are installed).
+
+### Changed
+* KNN brute-force search streams 2,048-row reference tiles per query chunk instead of
+  materialising the whole distance matrix (~8× less memory).
+
 ### Added (enterprise readiness)
 * **Serving:** the new `dsml-serve` crate and binary. It provides:
   * a governed model registry with stages, approvals with separation of duties, SHA-256 pinning,

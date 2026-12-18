@@ -3,8 +3,174 @@
 //! splitters, sample weights, max_features, depth / leaf constraints, minimal
 //! cost-complexity pruning (`ccp_alpha`) and impurity-based feature importances.
 
+use crate::binning::{BinnedMatrix, MISSING};
 use crate::common::*;
+use dsml_core::parallel::par_map;
 use dsml_core::{DsmlError, Estimator, Matrix, Result, Rng};
+
+/// In histogram mode, nodes with fewer rows than this use the exact sorted search: scanning
+/// up to 255 bins per feature costs more than sorting a few hundred values, and the exact
+/// search is also more precise where it is cheap.
+const HIST_MIN_NODE: usize = 256;
+
+/// Per-feature histograms of one node: `(nbins + 1) * stats` values per feature (the last
+/// slot holds missing values); features that were not evaluated are empty.
+type NodeHist = Vec<Vec<f64>>;
+
+/// What histogram split finding needs besides the binned data.
+struct HistCtx<'a> {
+    b: &'a BinnedMatrix,
+    /// statistics per bin: class weights + count, or (w, w·y, w·y², count)
+    stats: usize,
+    k: usize,
+    wy: Vec<f64>,
+    wy2: Vec<f64>,
+    threads: usize,
+}
+
+impl<'a> HistCtx<'a> {
+    fn new(b: &'a BinnedMatrix, target: &Target, w: &[f64], threads: usize) -> Self {
+        match target {
+            Target::Class { k, .. } => HistCtx {
+                b,
+                stats: k + 1,
+                k: *k,
+                wy: vec![],
+                wy2: vec![],
+                threads,
+            },
+            Target::Reg { y } => HistCtx {
+                b,
+                stats: 4,
+                k: 0,
+                wy: w.iter().zip(*y).map(|(w, y)| w * y).collect(),
+                wy2: w.iter().zip(*y).map(|(w, y)| w * y * y).collect(),
+                threads,
+            },
+        }
+    }
+
+    fn feature_hist(&self, target: &Target, w: &[f64], idx: &[usize], f: usize) -> Vec<f64> {
+        let col = &self.b.cols[f];
+        let nb = self.b.nbins[f];
+        let s = self.stats;
+        let mut h = vec![0.0; (nb + 1) * s];
+        let slot = |c: u8| if c == MISSING { nb * s } else { c as usize * s };
+        match target {
+            Target::Class { y, .. } => {
+                let k = self.k;
+                for &i in idx {
+                    let o = slot(col[i]);
+                    h[o + y[i]] += w[i];
+                    h[o + k] += 1.0;
+                }
+            }
+            Target::Reg { .. } => {
+                for &i in idx {
+                    let o = slot(col[i]);
+                    h[o] += w[i];
+                    h[o + 1] += self.wy[i];
+                    h[o + 2] += self.wy2[i];
+                    h[o + 3] += 1.0;
+                }
+            }
+        }
+        h
+    }
+
+    fn node_hist(&self, target: &Target, w: &[f64], idx: &[usize], feats: &[usize]) -> NodeHist {
+        let threads = if idx.len() * feats.len() >= 1 << 17 {
+            self.threads
+        } else {
+            1
+        };
+        let per = par_map(feats, threads, |&f| self.feature_hist(target, w, idx, f));
+        let mut h: NodeHist = vec![Vec::new(); self.b.ncols()];
+        for (&f, v) in feats.iter().zip(per) {
+            h[f] = v;
+        }
+        h
+    }
+
+    /// Best `(feature, bin, impurity decrease)`; rows with bin `<= bin` (and missing) go left.
+    fn best_split(
+        &self,
+        h: &NodeHist,
+        feats: &[usize],
+        node_imp: f64,
+        p: &TreeParams,
+    ) -> Option<(usize, usize, f64)> {
+        let s = self.stats;
+        let f0 = *feats.first()?;
+        let mut tot = vec![0.0; s];
+        for bin in h[f0].chunks(s) {
+            tot.iter_mut().zip(bin).for_each(|(t, v)| *t += v);
+        }
+        let n_node = tot[s - 1];
+        let total_w = if self.k > 0 {
+            tot[..self.k].iter().sum::<f64>()
+        } else {
+            tot[0]
+        };
+        let min_leaf = p.min_samples_leaf.max(1) as f64;
+        let friedman = p.criterion == "friedman_mse";
+        let mut best: Option<(usize, usize, f64)> = None;
+        let mut left = vec![0.0; s];
+        let mut right = vec![0.0; self.k];
+        for &f in feats {
+            let hf = &h[f];
+            let nb = self.b.nbins[f];
+            left.copy_from_slice(&hf[nb * s..(nb + 1) * s]); // missing values go left
+            for bin in 0..nb.saturating_sub(1) {
+                let o = bin * s;
+                if hf[o + s - 1] == 0.0 {
+                    continue; // empty bin: same partition as the previous threshold
+                }
+                left.iter_mut()
+                    .zip(&hf[o..o + s])
+                    .for_each(|(l, v)| *l += v);
+                let nl = left[s - 1];
+                if nl < min_leaf {
+                    continue;
+                }
+                if n_node - nl < min_leaf {
+                    break;
+                }
+                let gain = if self.k > 0 {
+                    let wl: f64 = left[..self.k].iter().sum();
+                    let wr = total_w - wl;
+                    right
+                        .iter_mut()
+                        .zip(&tot)
+                        .zip(&left)
+                        .for_each(|((r, t), l)| *r = t - l);
+                    node_imp
+                        - (wl * class_impurity(&left[..self.k], wl, &p.criterion)
+                            + wr * class_impurity(&right, wr, &p.criterion))
+                            / total_w
+                } else {
+                    let (wl, sl, sl2) = (left[0], left[1], left[2]);
+                    let (wr, sr, sr2) = (total_w - wl, tot[1] - sl, tot[2] - sl2);
+                    if wl <= 0.0 || wr <= 0.0 {
+                        continue;
+                    }
+                    if friedman {
+                        let diff = sl / wl - sr / wr;
+                        wl * wr * diff * diff / (total_w * total_w)
+                    } else {
+                        let imp_l = sl2 / wl - (sl / wl).powi(2);
+                        let imp_r = sr2 / wr - (sr / wr).powi(2);
+                        node_imp - (wl * imp_l + wr * imp_r) / total_w
+                    }
+                };
+                if best.map(|b| gain > b.2 + 1e-12).unwrap_or(true) {
+                    best = Some((f, bin, gain));
+                }
+            }
+        }
+        best
+    }
+}
 
 /// One node of a fitted tree (leaf when `feature == usize::MAX`).
 #[derive(Clone, Debug, PartialEq, dsml_derive::State)]
@@ -133,7 +299,27 @@ impl Tree {
         p: &TreeParams,
         rng: &mut Rng,
     ) -> Result<Tree> {
+        Self::build_with(x, None, 1, target, w, idx, p, rng)
+    }
+
+    /// Grow a tree. With `binned` (the same rows as `x`, binned once), nodes of at least
+    /// [`HIST_MIN_NODE`] rows find splits from histograms instead of sorting; `threads`
+    /// parallelises histogram construction inside large nodes (use 1 when trees are already
+    /// built in parallel).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with(
+        x: &Matrix,
+        binned: Option<&BinnedMatrix>,
+        threads: usize,
+        target: &Target,
+        w: &[f64],
+        idx: Vec<usize>,
+        p: &TreeParams,
+        rng: &mut Rng,
+    ) -> Result<Tree> {
         let d = x.ncols();
+        let ctx = binned.map(|b| HistCtx::new(b, target, w, threads.max(1)));
+        let all_feats: Vec<usize> = (0..d).collect();
         let mut t = Tree {
             nodes: Vec::new(),
             n_features: d,
@@ -152,9 +338,10 @@ impl Tree {
             value: root_val,
             weighted_n: total_w,
         });
-        let mut stack = vec![(0usize, idx, 0usize)];
+        let mut stack: Vec<(usize, Vec<usize>, usize, Option<NodeHist>)> =
+            vec![(0usize, idx, 0usize, None)];
         let mut leaves = 1usize;
-        while let Some((nid, samples, depth)) = stack.pop() {
+        while let Some((nid, samples, depth, cached)) = stack.pop() {
             let node_imp = t.nodes[nid].impurity;
             let can_split = samples.len() >= p.min_samples_split
                 && samples.len() >= 2 * p.min_samples_leaf
@@ -169,16 +356,45 @@ impl Tree {
             } else {
                 (0..d).collect()
             };
-            let best = find_split(x, target, w, &samples, &feats, p, rng);
-            let Some((f, thr, gain)) = best else { continue };
+            // histogram mode keeps per-node histograms only when every feature is tried
+            // (then a child's histogram is the parent's minus its sibling's)
+            let full = feats.len() == d;
+            let (best, node_hist) = match &ctx {
+                Some(c) if samples.len() >= HIST_MIN_NODE && p.splitter != "random" => {
+                    let h = match cached {
+                        Some(h) if full => h,
+                        _ => c.node_hist(target, w, &samples, &feats),
+                    };
+                    let b = c
+                        .best_split(&h, &feats, node_imp, p)
+                        .map(|(f, bin, g)| (f, c.b.threshold(f, bin), g, Some(bin)));
+                    (b, full.then_some(h))
+                }
+                _ => (
+                    find_split(x, target, w, &samples, &feats, p, rng)
+                        .map(|(f, t, g)| (f, t, g, None)),
+                    None,
+                ),
+            };
+            let Some((f, thr, gain, bin)) = best else {
+                continue;
+            };
             let wn = t.nodes[nid].weighted_n;
             let weighted_decrease = wn / total_w * gain;
             if weighted_decrease < p.min_impurity_decrease || gain < -1e-12 {
                 continue;
             }
-            let (l, r): (Vec<usize>, Vec<usize>) = samples
-                .iter()
-                .partition(|&&i| x.get(i, f).is_nan() || x.get(i, f) <= thr);
+            let (l, r): (Vec<usize>, Vec<usize>) = match (bin, &ctx) {
+                (Some(bin), Some(c)) => {
+                    let col = &c.b.cols[f];
+                    samples
+                        .iter()
+                        .partition(|&&i| col[i] == MISSING || col[i] as usize <= bin)
+                }
+                _ => samples
+                    .iter()
+                    .partition(|&&i| x.get(i, f).is_nan() || x.get(i, f) <= thr),
+            };
             if l.len() < p.min_samples_leaf || r.len() < p.min_samples_leaf {
                 continue;
             }
@@ -202,8 +418,32 @@ impl Tree {
             node.left = li;
             node.right = li + 1;
             leaves += 1;
-            stack.push((li + 1, r, depth + 1));
-            stack.push((li, l, depth + 1));
+            // children's histograms by subtraction: build the smaller one, derive the larger
+            let (mut lh, mut rh) = (None, None);
+            if let (Some(c), Some(parent)) = (&ctx, node_hist) {
+                let need = |s: &Vec<usize>| {
+                    s.len() >= HIST_MIN_NODE && p.max_depth.map(|m| depth + 1 < m).unwrap_or(true)
+                };
+                if need(&l) || need(&r) {
+                    let small_left = l.len() <= r.len();
+                    let small =
+                        c.node_hist(target, w, if small_left { &l } else { &r }, &all_feats);
+                    let large: NodeHist = parent
+                        .iter()
+                        .zip(&small)
+                        .map(|(pv, sv)| pv.iter().zip(sv).map(|(a, b)| a - b).collect())
+                        .collect();
+                    let (hl, hr) = if small_left {
+                        (small, large)
+                    } else {
+                        (large, small)
+                    };
+                    lh = need(&l).then_some(hl);
+                    rh = need(&r).then_some(hr);
+                }
+            }
+            stack.push((li + 1, r, depth + 1, rh));
+            stack.push((li, l, depth + 1, lh));
         }
         if p.ccp_alpha > 0.0 {
             t.prune(p.ccp_alpha, total_w);
@@ -512,6 +752,12 @@ macro_rules! tree_estimator {
             pub max_leaf_nodes: Option<usize>,
             pub ccp_alpha: f64,
             pub random_state: Option<u64>,
+            /// `"auto"` (histograms from 10,000 rows), `"hist"` or `"exact"`.
+            #[state(default)]
+            pub tree_method: String,
+            /// Bins per feature in histogram mode (2–255; 0 means 255).
+            #[state(default)]
+            pub max_bins: usize,
             pub tree_: Tree,
             classes: Vec<f64>,
             fitted: bool,
@@ -530,6 +776,8 @@ macro_rules! tree_estimator {
                     max_leaf_nodes: p.max_leaf_nodes,
                     ccp_alpha: p.ccp_alpha,
                     random_state: Some(0),
+                    tree_method: "auto".into(),
+                    max_bins: crate::binning::MAX_BINS,
                     tree_: Tree::default(),
                     classes: vec![],
                     fitted: false,
@@ -571,13 +819,19 @@ macro_rules! tree_estimator {
                 }
                 let mut rng = Rng::from_option(self.random_state);
                 let idx: Vec<usize> = (0..y.len()).filter(|&i| w[i] > 0.0).collect();
+                let params = self.params();
+                let max_bins = crate::binning::resolve_max_bins(self.max_bins)?;
+                let hist = crate::binning::resolve_tree_method(&self.tree_method, idx.len(), params.splitter != "random" && params.criterion != "absolute_error")?;
+                let threads = dsml_core::parallel::default_threads();
                 if $classifier {
                     let (classes, enc) = prepare_classification_allow_nan(x, y)?;
-                    self.tree_ = Tree::build(x, &Target::Class { y: &enc, k: classes.len() }, w, idx, &self.params(), &mut rng)?;
+                    let binned = hist.then(|| BinnedMatrix::new(x, max_bins));
+                    self.tree_ = Tree::build_with(x, binned.as_ref(), threads, &Target::Class { y: &enc, k: classes.len() }, w, idx, &params, &mut rng)?;
                     self.classes = classes;
                 } else {
                     check_xy_allow_nan(x, y)?;
-                    self.tree_ = Tree::build(x, &Target::Reg { y }, w, idx, &self.params(), &mut rng)?;
+                    let binned = hist.then(|| BinnedMatrix::new(x, max_bins));
+                    self.tree_ = Tree::build_with(x, binned.as_ref(), threads, &Target::Reg { y }, w, idx, &params, &mut rng)?;
                 }
                 self.fitted = true;
                 Ok(())
@@ -610,7 +864,7 @@ macro_rules! tree_estimator {
                 s
             }
         }
-        hyper_params!($ty, $name; criterion: string, splitter: string, max_depth: opt_usize, min_samples_split: usize, min_samples_leaf: usize, max_features: string, min_impurity_decrease: f64, max_leaf_nodes: opt_usize, ccp_alpha: f64, random_state: opt_u64);
+        hyper_params!($ty, $name; criterion: string, splitter: string, max_depth: opt_usize, min_samples_split: usize, min_samples_leaf: usize, max_features: string, min_impurity_decrease: f64, max_leaf_nodes: opt_usize, ccp_alpha: f64, random_state: opt_u64, tree_method: string, max_bins: usize);
         impl Estimator for $ty {
             fn name(&self) -> &'static str {
                 $name
@@ -710,6 +964,42 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
+    }
+    #[test]
+    fn hist_matches_exact_quality() {
+        let mut rng = Rng::new(7);
+        let mut x = Matrix::from_fn(4000, 5, |_, _| rng.normal());
+        for i in (0..4000).step_by(37) {
+            x.set(i, 1, f64::NAN);
+        }
+        let yc: Vec<f64> = x
+            .rows_iter()
+            .map(|r| if r[0] + 0.5 * r[2] > 0.0 { 1.0 } else { 0.0 })
+            .collect();
+        let yr: Vec<f64> = x.rows_iter().map(|r| r[0].sin() * 3.0 + r[2]).collect();
+        for crit in ["gini", "entropy"] {
+            let mut h = DecisionTreeClassifier::new().with_max_depth(8);
+            h.criterion = crit.into();
+            h.tree_method = "hist".into();
+            h.fit(&x, &yc).unwrap();
+            let mut e = DecisionTreeClassifier::new().with_max_depth(8);
+            e.criterion = crit.into();
+            e.tree_method = "exact".into();
+            e.fit(&x, &yc).unwrap();
+            let (sh, se) = (h.score(&x, &yc).unwrap(), e.score(&x, &yc).unwrap());
+            assert!(sh > se - 0.02, "{crit}: hist {sh} exact {se}");
+        }
+        let mut h = DecisionTreeRegressor::new().with_max_depth(10);
+        h.tree_method = "hist".into();
+        h.max_bins = 63;
+        h.fit(&x, &yr).unwrap();
+        assert!(h.score(&x, &yr).unwrap() > 0.9);
+        // round-trip and NaN rows predict without panicking
+        let p = h.predict(&x).unwrap();
+        assert!(p.iter().all(|v| v.is_finite()));
+        let mut bad = DecisionTreeRegressor::new();
+        bad.tree_method = "gpu".into();
+        assert!(bad.fit(&x, &yr).is_err());
     }
     #[test]
     fn handles_nan_features() {

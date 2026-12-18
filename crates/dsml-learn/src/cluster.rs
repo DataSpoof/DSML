@@ -1,10 +1,11 @@
-//! Clustering: KMeans (k-means++ / Lloyd, parallel), MiniBatchKMeans, DBSCAN,
+//! Clustering: KMeans (k-means++ / Hamerly or Lloyd, parallel), MiniBatchKMeans, DBSCAN,
 //! HDBSCAN, OPTICS, MeanShift, Agglomerative (ward / complete / average / single),
 //! Spectral clustering, Birch, Gaussian mixtures (EM) and Affinity Propagation.
 
 use crate::neighbors::NearestNeighbors;
 use dsml_core::matrix::{euclidean, sq_euclidean};
-use dsml_core::parallel::{default_threads, par_range};
+use dsml_core::parallel::{default_threads, par_chunks_mut, par_range};
+use dsml_core::simd;
 use dsml_core::{Clusterer, DsmlError, Matrix, Result, Rng};
 
 fn check(x: &Matrix) -> Result<()> {
@@ -17,7 +18,7 @@ fn check(x: &Matrix) -> Result<()> {
 fn nearest(c: &Matrix, row: &[f64]) -> (usize, f64) {
     let mut best = (0, f64::INFINITY);
     for k in 0..c.nrows() {
-        let d = sq_euclidean(row, c.row(k));
+        let d = simd::sq_dist(row, c.row(k));
         if d < best.1 {
             best = (k, d);
         }
@@ -25,11 +26,37 @@ fn nearest(c: &Matrix, row: &[f64]) -> (usize, f64) {
     best
 }
 
+/// Rows per parallel block in KMeans passes. Blocks are fixed-size and reduced in
+/// order, so results do not depend on the thread count.
+const KM_BLOCK: usize = 8192;
+
+fn km_parallel(n: usize, k: usize, d: usize) -> bool {
+    n * k.max(1) * d.max(1) > 400_000 && default_threads() > 1
+}
+
+/// `d2[i] = min(d2[i], ‖x_i − center‖²)`, in parallel blocks for large inputs.
+fn lower_d2(x: &Matrix, center: &[f64], d2: &mut [f64]) {
+    let upd = |b: usize, chunk: &mut [f64]| {
+        for (j, v) in chunk.iter_mut().enumerate() {
+            *v = v.min(simd::sq_dist(x.row(b * KM_BLOCK + j), center));
+        }
+    };
+    if km_parallel(x.nrows(), 1, x.ncols()) {
+        par_chunks_mut(d2, KM_BLOCK, upd);
+    } else {
+        for (b, chunk) in d2.chunks_mut(KM_BLOCK).enumerate() {
+            upd(b, chunk);
+        }
+    }
+}
+
+/// k-means++ seeding; each distance pass runs in parallel blocks.
 fn kmeans_pp(x: &Matrix, k: usize, rng: &mut Rng) -> Matrix {
     let n = x.nrows();
     let mut c = Matrix::zeros(k, x.ncols());
     c.row_mut(0).copy_from_slice(x.row(rng.gen_range(n)));
-    let mut d2: Vec<f64> = x.rows_iter().map(|r| sq_euclidean(r, c.row(0))).collect();
+    let mut d2 = vec![f64::INFINITY; n];
+    lower_d2(x, c.row(0), &mut d2);
     for i in 1..k {
         let s: f64 = d2.iter().sum();
         let pick = if s > 0.0 {
@@ -38,15 +65,189 @@ fn kmeans_pp(x: &Matrix, k: usize, rng: &mut Rng) -> Matrix {
             rng.gen_range(n)
         };
         c.row_mut(i).copy_from_slice(x.row(pick));
-        for (j, r) in x.rows_iter().enumerate() {
-            d2[j] = d2[j].min(sq_euclidean(r, c.row(i)));
-        }
+        let ci = c.row(i).to_vec();
+        lower_d2(x, &ci, &mut d2);
     }
     c
 }
 
+/// Per-point state of Hamerly's algorithm: an upper bound on the distance to the
+/// assigned centre, a lower bound on the distance to every other centre, and the label.
+#[derive(Clone, Copy)]
+struct KmPoint {
+    upper: f64,
+    lower: f64,
+    label: usize,
+}
+
+/// Distances from `row` to its nearest and second-nearest centre (not squared).
+fn two_nearest(c: &Matrix, row: &[f64]) -> (usize, f64, f64) {
+    let (mut a, mut d1, mut d2) = (0, f64::INFINITY, f64::INFINITY);
+    for k in 0..c.nrows() {
+        let d = simd::sq_dist(row, c.row(k));
+        if d < d1 {
+            d2 = d1;
+            d1 = d;
+            a = k;
+        } else if d < d2 {
+            d2 = d;
+        }
+    }
+    (a, d1.sqrt(), d2.sqrt())
+}
+
+/// One run of exact k-means from `c`: Lloyd's algorithm, or Hamerly's, which keeps a
+/// pair of distance bounds per point and skips points whose assignment provably
+/// cannot change (most of them after the first few iterations). Both produce the
+/// same clustering. Returns (centres, iterations).
+fn kmeans_run(
+    x: &Matrix,
+    mut c: Matrix,
+    max_iter: usize,
+    tol: f64,
+    hamerly: bool,
+) -> (Matrix, usize) {
+    let (n, d, k) = (x.nrows(), x.ncols(), c.nrows());
+    let par = km_parallel(n, k, d);
+    let threads = if par { default_threads() } else { 1 };
+    let for_blocks = |pts: &mut [KmPoint], f: &(dyn Fn(usize, &mut KmPoint) + Sync)| {
+        let body = |b: usize, chunk: &mut [KmPoint]| {
+            for (j, p) in chunk.iter_mut().enumerate() {
+                f(b * KM_BLOCK + j, p);
+            }
+        };
+        if par {
+            par_chunks_mut(pts, KM_BLOCK, body);
+        } else {
+            for (b, chunk) in pts.chunks_mut(KM_BLOCK).enumerate() {
+                body(b, chunk);
+            }
+        }
+    };
+    let mut pts = vec![
+        KmPoint {
+            upper: 0.0,
+            lower: 0.0,
+            label: 0
+        };
+        n
+    ];
+    {
+        let c0 = &c;
+        for_blocks(&mut pts, &|i, p| {
+            let (a, d1, d2) = two_nearest(c0, x.row(i));
+            *p = KmPoint {
+                upper: d1,
+                lower: d2,
+                label: a,
+            };
+        });
+    }
+    let mut it = 0;
+    while it < max_iter {
+        it += 1;
+        // centre update: per-block sums reduced in block order
+        let n_blocks = n.div_ceil(KM_BLOCK);
+        let pts_ref = &pts;
+        let parts = par_range(n_blocks, threads, |b| {
+            let mut sums = vec![0.0; k * d];
+            let mut cnt = vec![0usize; k];
+            for i in b * KM_BLOCK..((b + 1) * KM_BLOCK).min(n) {
+                let a = pts_ref[i].label;
+                cnt[a] += 1;
+                for (s, v) in sums[a * d..(a + 1) * d].iter_mut().zip(x.row(i)) {
+                    *s += v;
+                }
+            }
+            (sums, cnt)
+        });
+        let mut sums = vec![0.0; k * d];
+        let mut cnt = vec![0usize; k];
+        for (s, ct) in parts {
+            for (a, b) in sums.iter_mut().zip(&s) {
+                *a += b;
+            }
+            for (a, b) in cnt.iter_mut().zip(&ct) {
+                *a += b;
+            }
+        }
+        let mut nc = Matrix::zeros(k, d);
+        for j in 0..k {
+            if cnt[j] > 0 {
+                for (v, s) in nc.row_mut(j).iter_mut().zip(&sums[j * d..(j + 1) * d]) {
+                    *v = s / cnt[j] as f64;
+                }
+            } else {
+                // empty cluster: re-seed at the point farthest from its centre
+                let far = (0..n)
+                    .max_by(|&a, &b| pts[a].upper.total_cmp(&pts[b].upper))
+                    .expect("non-empty");
+                nc.row_mut(j).copy_from_slice(x.row(far));
+            }
+        }
+        let moved: Vec<f64> = (0..k)
+            .map(|j| simd::sq_dist(c.row(j), nc.row(j)).sqrt())
+            .collect();
+        c = nc;
+        if moved.iter().map(|m| m * m).sum::<f64>() <= tol {
+            break;
+        }
+        // half the distance from each centre to its nearest other centre
+        let half_gap: Vec<f64> = (0..k)
+            .map(|j| {
+                (0..k)
+                    .filter(|&o| o != j)
+                    .map(|o| simd::sq_dist(c.row(j), c.row(o)))
+                    .fold(f64::INFINITY, f64::min)
+                    .sqrt()
+                    * 0.5
+            })
+            .collect();
+        let (mut m1, mut m2, mut r) = (0.0, 0.0, 0);
+        for (j, &m) in moved.iter().enumerate() {
+            if m > m1 {
+                m2 = m1;
+                m1 = m;
+                r = j;
+            } else if m > m2 {
+                m2 = m;
+            }
+        }
+        let cr = &c;
+        let (moved, half_gap) = (&moved, &half_gap);
+        for_blocks(&mut pts, &|i, p| {
+            let row = x.row(i);
+            if hamerly {
+                p.upper += moved[p.label];
+                p.lower -= if p.label == r { m2 } else { m1 };
+                let bound = half_gap[p.label].max(p.lower);
+                if p.upper <= bound {
+                    return;
+                }
+                p.upper = simd::sq_dist(row, cr.row(p.label)).sqrt();
+                if p.upper <= bound {
+                    return;
+                }
+            }
+            let (a, d1, d2) = two_nearest(cr, row);
+            *p = KmPoint {
+                upper: d1,
+                lower: d2,
+                label: a,
+            };
+        });
+    }
+    (c, it)
+}
+
 // ================================================================ KMeans
 /// K-means clustering.
+///
+/// Exact k-means with k-means++ seeding. `algorithm` selects the solver: `"lloyd"`
+/// (full distance scan each iteration) or `"hamerly"` (the default for `"auto"`;
+/// `"elkan"` is accepted as an alias), which gives the same clustering while
+/// skipping most distance computations once the centres settle. Distance passes and
+/// centre updates run in parallel blocks.
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct KMeans {
     pub n_clusters: usize,
@@ -54,6 +255,9 @@ pub struct KMeans {
     pub max_iter: usize,
     pub tol: f64,
     pub random_state: Option<u64>,
+    /// `"auto"` (= `"hamerly"`), `"hamerly"`, `"elkan"` (alias of `"hamerly"`) or `"lloyd"`.
+    #[state(default)]
+    pub algorithm: String,
     pub cluster_centers_: Matrix,
     pub inertia_: f64,
     pub n_iter_: usize,
@@ -66,6 +270,7 @@ impl KMeans {
             max_iter: 300,
             tol: 1e-4,
             random_state: Some(0),
+            algorithm: "auto".into(),
             cluster_centers_: Matrix::zeros(0, 0),
             inertia_: 0.0,
             n_iter_: 0,
@@ -79,8 +284,20 @@ impl KMeans {
                 format!("must be in [1, n_samples={}]", x.nrows()),
             ));
         }
+        let hamerly = match self.algorithm.as_str() {
+            "" | "auto" | "hamerly" | "elkan" => true,
+            "lloyd" => false,
+            other => {
+                return Err(DsmlError::param(
+                    "algorithm",
+                    format!("unknown '{other}' (auto, hamerly, elkan, lloyd)"),
+                ))
+            }
+        };
+        // tolerance relative to the mean feature variance (as scikit-learn)
+        let tol = self.tol * x.col_stds().iter().map(|s| s * s).sum::<f64>() / x.ncols() as f64;
         let base = Rng::from_option(self.random_state);
-        let threads = if x.nrows() * self.n_clusters > 50_000 {
+        let threads = if km_parallel(x.nrows(), self.n_clusters, x.ncols()) {
             default_threads()
         } else {
             1
@@ -88,46 +305,16 @@ impl KMeans {
         let mut best: Option<(Matrix, f64, usize)> = None;
         for run in 0..self.n_init.max(1) {
             let mut rng = base.fork(run as u64);
-            let mut c = kmeans_pp(x, self.n_clusters, &mut rng);
-            let mut it = 0;
-            let mut inertia = 0.0;
-            while it < self.max_iter {
-                it += 1;
-                let assign: Vec<(usize, f64)> =
-                    par_range(x.nrows(), threads, |i| nearest(&c, x.row(i)));
-                inertia = assign.iter().map(|a| a.1).sum();
-                let mut nc = Matrix::zeros(c.nrows(), c.ncols());
-                let mut cnt = vec![0.0; c.nrows()];
-                for (i, (k, _)) in assign.iter().enumerate() {
-                    cnt[*k] += 1.0;
-                    for (v, xv) in nc.row_mut(*k).iter_mut().zip(x.row(i)) {
-                        *v += xv;
-                    }
-                }
-                for k in 0..c.nrows() {
-                    if cnt[k] > 0.0 {
-                        nc.row_mut(k).iter_mut().for_each(|v| *v /= cnt[k]);
-                    } else {
-                        // empty cluster: re-seed at the farthest point
-                        let far = assign
-                            .iter()
-                            .enumerate()
-                            .max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).expect("finite"))
-                            .map(|v| v.0)
-                            .expect("non-empty");
-                        nc.row_mut(k).copy_from_slice(x.row(far));
-                    }
-                }
-                let shift: f64 = (0..c.nrows())
-                    .map(|k| sq_euclidean(c.row(k), nc.row(k)))
-                    .sum();
-                c = nc;
-                if shift
-                    <= self.tol * x.col_stds().iter().map(|s| s * s).sum::<f64>() / x.ncols() as f64
-                {
-                    break;
-                }
-            }
+            let c0 = kmeans_pp(x, self.n_clusters, &mut rng);
+            let (c, it) = kmeans_run(x, c0, self.max_iter, tol, hamerly);
+            let cr = &c;
+            let inertia: f64 = par_range(x.nrows().div_ceil(KM_BLOCK), threads, |b| {
+                (b * KM_BLOCK..((b + 1) * KM_BLOCK).min(x.nrows()))
+                    .map(|i| nearest(cr, x.row(i)).1)
+                    .sum::<f64>()
+            })
+            .into_iter()
+            .sum();
             if best.as_ref().map(|b| inertia < b.1).unwrap_or(true) {
                 best = Some((c, inertia, it));
             }
@@ -1337,6 +1524,27 @@ impl Clusterer for AffinityPropagation {
 mod tests {
     use super::*;
     use dsml_evaluation::clustering::adjusted_rand_score;
+
+    #[test]
+    fn hamerly_matches_lloyd() {
+        let mut rng = Rng::new(11);
+        // overlapping clusters, many points, enough work for the parallel path
+        let x = Matrix::from_fn(30_000, 6, |i, _| (i % 5) as f64 * 1.5 + rng.normal());
+        let mut fits = vec![];
+        for algo in ["lloyd", "hamerly"] {
+            let mut km = KMeans::new(7);
+            km.n_init = 2;
+            km.algorithm = algo.into();
+            let labels = km.fit_predict(&x).unwrap();
+            fits.push((labels, km.inertia_, km.n_iter_));
+        }
+        assert_eq!(fits[0].0, fits[1].0);
+        assert!((fits[0].1 - fits[1].1).abs() <= 1e-9 * fits[0].1);
+        assert_eq!(fits[0].2, fits[1].2);
+        let mut bad = KMeans::new(2);
+        bad.algorithm = "fast".into();
+        assert!(bad.fit(&x).is_err());
+    }
 
     fn blobs(seed: u64) -> (Matrix, Vec<i64>) {
         let mut rng = Rng::new(seed);

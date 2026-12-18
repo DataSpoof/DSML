@@ -121,3 +121,11 @@ codegen-units = 1
 
 [profile.test]
 opt-level = 2
+
+# Optimised but quick to rebuild, for local iteration and benchmarking work in progress
+# (`--profile dev-opt`). Published numbers use `--release`.
+[profile.dev-opt]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

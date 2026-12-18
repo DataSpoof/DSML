@@ -94,63 +94,11 @@ pub fn broadcast_map(in_shape: &[usize], out_shape: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// `out[m×n] += a[m×k] · b[k×n]` with cache blocking; row blocks run on several threads
-/// when the product is large. Each output element sums its terms in increasing `p`, the
-/// same order as the textbook loop.
+/// `out[m×n] += a[m×k] · b[k×n]` via [`dsml_core::matrix::sgemm`]: packed panels, a
+/// register-blocked 6×16 SIMD kernel (AVX2+FMA / NEON) and parallel row blocks for large
+/// products. Results do not depend on the thread count.
 pub fn gemm_f32(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
-    const MC: usize = 32;
-    const KC: usize = 256;
-    const NC: usize = 512;
-    if m == 0 || n == 0 {
-        return;
-    }
-    let block = |bi: usize, oblk: &mut [f32]| {
-        let r0 = bi * MC;
-        let rows = oblk.len() / n;
-        for j0 in (0..n).step_by(NC) {
-            let j1 = (j0 + NC).min(n);
-            for p0 in (0..k).step_by(KC) {
-                let p1 = (p0 + KC).min(k);
-                for ii in 0..rows {
-                    let arow = &a[(r0 + ii) * k..(r0 + ii + 1) * k];
-                    let orow = &mut oblk[ii * n + j0..ii * n + j1];
-                    for p in p0..p1 {
-                        let av = arow[p];
-                        if av == 0.0 {
-                            continue;
-                        }
-                        let brow = &b[p * n + j0..p * n + j1];
-                        for (o, bv) in orow.iter_mut().zip(brow) {
-                            *o += av * bv;
-                        }
-                    }
-                }
-            }
-        }
-    };
-    let n_blocks = m.div_ceil(MC);
-    let threads = if m * k * n > 4_000_000 {
-        dsml_core::parallel::default_threads().min(n_blocks)
-    } else {
-        1
-    };
-    if threads <= 1 {
-        for (bi, oblk) in out.chunks_mut(MC * n).enumerate() {
-            block(bi, oblk);
-        }
-        return;
-    }
-    let per = n_blocks.div_ceil(threads);
-    let block = &block;
-    std::thread::scope(|s| {
-        for (t, part) in out.chunks_mut(per * MC * n).enumerate() {
-            s.spawn(move || {
-                for (j, oblk) in part.chunks_mut(MC * n).enumerate() {
-                    block(t * per + j, oblk);
-                }
-            });
-        }
-    });
+    dsml_core::matrix::sgemm(a, b, out, m, k, n);
 }
 
 impl Tensor {

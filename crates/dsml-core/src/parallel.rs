@@ -33,6 +33,11 @@ pub fn resolve_n_jobs(n_jobs: i64) -> usize {
 }
 
 /// Parallel map preserving order. Falls back to sequential for 1 thread or tiny inputs.
+///
+/// Work is handed out dynamically: threads claim small chunks from a shared atomic
+/// counter, so uneven items (trees of different depth, say) do not leave threads idle
+/// behind one slow static chunk. Results are reassembled in input order, so the
+/// output is identical to a sequential map.
 pub fn par_map<T, R, F>(items: &[T], threads: usize, f: F) -> Vec<R>
 where
     T: Sync,
@@ -43,18 +48,35 @@ where
     if threads <= 1 || items.len() < 2 {
         return items.iter().map(&f).collect();
     }
-    let chunk = items.len().div_ceil(threads);
-    let f = &f;
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|c| s.spawn(move || c.iter().map(f).collect::<Vec<R>>()))
+    // ~8 chunks per thread balances load without much counter traffic
+    let chunk = items.len().div_ceil(threads * 8).max(1);
+    let n_chunks = items.len().div_ceil(chunk);
+    let next = AtomicUsize::new(0);
+    let (f, next) = (&f, &next);
+    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut mine = Vec::new();
+                    loop {
+                        let c = next.fetch_add(1, Ordering::Relaxed);
+                        if c >= n_chunks {
+                            return mine;
+                        }
+                        let lo = c * chunk;
+                        let hi = (lo + chunk).min(items.len());
+                        mine.push((c, items[lo..hi].iter().map(f).collect::<Vec<R>>()));
+                    }
+                })
+            })
             .collect();
         handles
             .into_iter()
             .flat_map(|h| h.join().expect("DSML worker thread panicked"))
             .collect()
-    })
+    });
+    parts.sort_unstable_by_key(|(c, _)| *c);
+    parts.into_iter().flat_map(|(_, v)| v).collect()
 }
 
 /// Parallel map over `0..n`.
@@ -68,9 +90,10 @@ where
 }
 
 /// Process a buffer in fixed-size mutable chunks in parallel (`f(chunk_index, chunk)`).
-pub fn par_chunks_mut<F>(data: &mut [f64], chunk_len: usize, f: F)
+pub fn par_chunks_mut<T, F>(data: &mut [T], chunk_len: usize, f: F)
 where
-    F: Fn(usize, &mut [f64]) + Sync,
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
 {
     let chunk_len = chunk_len.max(1);
     let n_chunks = data.len().div_ceil(chunk_len);
@@ -94,6 +117,180 @@ where
     });
 }
 
+/// A set of worker threads that live for one [`scoped_pool`] call.
+///
+/// Spawning OS threads is expensive (tens of microseconds each, more on Windows), so
+/// algorithms that run many short parallel steps — one histogram per tree node, say —
+/// should not pay it per step. A `Pool` spawns its workers once; every
+/// [`Pool::run`] then only costs a channel round-trip per task.
+///
+/// The pool is entirely safe Rust: the worker function is fixed when the pool is
+/// created and tasks are plain data, so nothing borrowed outlives the scope. State
+/// that changes between steps is shared through locks the caller owns (typically a
+/// `RwLock` that the workers only read while tasks are in flight).
+pub struct Pool<'w, T, R> {
+    work: &'w (dyn Fn(T) -> R + Sync),
+    shared: Option<&'w PoolQueue<T, R>>,
+    threads: usize,
+}
+
+/// Task queue and result list shared by a pool's threads.
+struct PoolQueue<T, R> {
+    state: std::sync::Mutex<QueueState<T, R>>,
+    /// Signalled when tasks arrive or the pool closes.
+    work_ready: std::sync::Condvar,
+    /// Signalled when a task finishes.
+    task_done: std::sync::Condvar,
+}
+
+struct QueueState<T, R> {
+    tasks: std::collections::VecDeque<(usize, T)>,
+    results: Vec<(usize, std::thread::Result<R>)>,
+    closed: bool,
+}
+
+fn lock<S>(m: &std::sync::Mutex<S>) -> std::sync::MutexGuard<'_, S> {
+    // Task panics are caught before they can poison the lock; recover regardless.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl<T: Send, R: Send> Pool<'_, T, R> {
+    /// Number of threads executing tasks, the calling thread included.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Run `tasks` and return their results in task order. The calling thread works
+    /// through the queue alongside the workers; a single task runs on it directly. A
+    /// panic in a task is re-raised here.
+    pub fn run(&self, tasks: Vec<T>) -> Vec<R> {
+        let q = match self.shared {
+            Some(q) if tasks.len() > 1 => q,
+            _ => return tasks.into_iter().map(self.work).collect(),
+        };
+        let n = tasks.len();
+        {
+            let mut st = lock(&q.state);
+            st.tasks.extend(tasks.into_iter().enumerate());
+        }
+        // wake only as many workers as there are tasks beyond the caller's own
+        for _ in 0..(n - 1).min(self.threads - 1) {
+            q.work_ready.notify_one();
+        }
+        let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+        let mut panic = None;
+        let mut received = 0;
+        let mut st = lock(&q.state);
+        loop {
+            for (i, r) in st.results.drain(..) {
+                received += 1;
+                match r {
+                    Ok(v) => out[i] = Some(v),
+                    Err(e) => panic = Some(e),
+                }
+            }
+            if received == n {
+                break;
+            }
+            if let Some((i, t)) = st.tasks.pop_front() {
+                drop(st);
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.work)(t)));
+                st = lock(&q.state);
+                st.results.push((i, r));
+            } else {
+                st = q.task_done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        drop(st);
+        if let Some(e) = panic {
+            std::panic::resume_unwind(e);
+        }
+        out.into_iter()
+            .map(|v| v.expect("every task answered"))
+            .collect()
+    }
+}
+
+/// Closes the queue when the pool's scope ends (normally or by unwinding), so the
+/// workers exit before the scope joins them.
+struct CloseOnDrop<'a, T, R>(&'a PoolQueue<T, R>);
+
+impl<T, R> Drop for CloseOnDrop<'_, T, R> {
+    fn drop(&mut self) {
+        lock(&self.0.state).closed = true;
+        self.0.work_ready.notify_all();
+    }
+}
+
+/// Run `body` with a [`Pool`] of `threads` threads executing `work`: the calling
+/// thread plus `threads - 1` persistent workers. With `threads <= 1` no threads are
+/// spawned and tasks run inline.
+///
+/// ```
+/// use dsml_core::parallel::scoped_pool;
+/// let data: Vec<u64> = (0..1000).collect();
+/// let sums = scoped_pool(4, |(a, b): (usize, usize)| data[a..b].iter().sum::<u64>(), |pool| {
+///     let first = pool.run(vec![(0, 500), (500, 1000)]);
+///     let second = pool.run(vec![(0, 10)]);
+///     (first, second)
+/// });
+/// assert_eq!(sums.0.iter().sum::<u64>(), 499_500);
+/// assert_eq!(sums.1, vec![45]);
+/// ```
+pub fn scoped_pool<T, R, W, F, O>(threads: usize, work: W, body: F) -> O
+where
+    T: Send,
+    R: Send,
+    W: Fn(T) -> R + Sync,
+    F: FnOnce(&Pool<'_, T, R>) -> O,
+{
+    let threads = threads.max(1);
+    if threads == 1 {
+        return body(&Pool {
+            work: &work,
+            shared: None,
+            threads: 1,
+        });
+    }
+    let work = &work;
+    let queue = PoolQueue {
+        state: std::sync::Mutex::new(QueueState {
+            tasks: std::collections::VecDeque::new(),
+            results: Vec::new(),
+            closed: false,
+        }),
+        work_ready: std::sync::Condvar::new(),
+        task_done: std::sync::Condvar::new(),
+    };
+    let q = &queue;
+    std::thread::scope(move |s| {
+        let _close = CloseOnDrop(q);
+        for _ in 1..threads {
+            s.spawn(move || {
+                let mut st = lock(&q.state);
+                loop {
+                    if let Some((i, t)) = st.tasks.pop_front() {
+                        drop(st);
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(t)));
+                        st = lock(&q.state);
+                        st.results.push((i, r));
+                        q.task_done.notify_one();
+                    } else if st.closed {
+                        return;
+                    } else {
+                        st = q.work_ready.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            });
+        }
+        body(&Pool {
+            work,
+            shared: Some(q),
+            threads,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +302,33 @@ mod tests {
         let mut d = vec![0.0; 100];
         par_chunks_mut(&mut d, 10, |i, c| c.iter_mut().for_each(|x| *x = i as f64));
         assert_eq!(d[95], 9.0);
+    }
+    #[test]
+    fn pool_runs_in_order_and_reraises_panics() {
+        let data: Vec<u64> = (0..10_000).collect();
+        for threads in [1, 4] {
+            let out = scoped_pool(
+                threads,
+                |i: usize| data[i * 100..(i + 1) * 100].iter().sum::<u64>(),
+                |p| {
+                    let a = p.run((0..100).collect());
+                    let b = p.run((0..100).rev().collect());
+                    (a, b)
+                },
+            );
+            assert_eq!(out.0.iter().sum::<u64>(), data.iter().sum::<u64>());
+            assert_eq!(out.0[3], out.1[96]);
+        }
+        let r = std::panic::catch_unwind(|| {
+            scoped_pool(
+                3,
+                |i: usize| {
+                    assert!(i != 5, "boom");
+                    i
+                },
+                |p| p.run((0..10).collect()),
+            )
+        });
+        assert!(r.is_err());
     }
 }

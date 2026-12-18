@@ -17,6 +17,7 @@ dsml-serialization.workspace = true
 
 [dev-dependencies]
 dsml-data.workspace = true
+dsml-distributed.workspace = true
 dsml-security.workspace = true
 
 [lints]

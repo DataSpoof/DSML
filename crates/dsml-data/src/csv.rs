@@ -3,6 +3,7 @@
 //! untrusted files cannot exhaust memory.
 
 use crate::frame::{Column, DataFrame};
+use dsml_core::parallel::{default_threads, par_map};
 use dsml_core::{DsmlError, Result};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -227,12 +228,18 @@ pub fn read_csv(path: impl AsRef<Path>, opt: &CsvOptions) -> Result<DataFrame> {
             opt.max_bytes
         )));
     }
-    let mut r = BufReader::new(std::fs::File::open(path)?);
-    read_csv_from(&mut r, opt)
+    read_all_and_parse(std::fs::File::open(path)?, opt)
 }
 
-/// Read CSV from any reader.
+/// Read CSV from any reader (the whole input is loaded, then parsed in parallel).
 pub fn read_csv_from<R: Read>(r: R, opt: &CsvOptions) -> Result<DataFrame> {
+    read_all_and_parse(r, opt)
+}
+
+/// The record-at-a-time reader (as used by [`CsvChunks`]); the reference the fast
+/// parser is tested against.
+#[cfg(test)]
+fn read_csv_reference<R: Read>(r: R, opt: &CsvOptions) -> Result<DataFrame> {
     let mut br = BufReader::new(r.take(opt.max_bytes));
     let mut header = None;
     let mut line_no = 0;
@@ -365,6 +372,350 @@ pub fn write_csv<W: Write>(df: &DataFrame, w: &mut W) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- fast whole-file path
+//
+// `read_csv` / `read_csv_from` load the input once and parse it at the byte level:
+// unquoted fields are borrowed slices of the buffer (no allocation per cell), a file
+// without quote characters is split at line boundaries and parsed on all cores, and
+// type inference runs per column in parallel. The record rules are exactly those of
+// `read_record` (which `CsvChunks` still uses for streaming): quotes open only at the
+// start of a field, `""` escapes a quote, trailing `\r`/`\n` runs end a line, quoted
+// newlines become `\n`, blank lines are skipped, and every limit is enforced.
+
+use std::borrow::Cow;
+
+/// Bytes per parallel parse chunk (quote-free files only).
+const PARSE_CHUNK: usize = 1 << 20;
+
+/// Whether the `\r` run at `i` ends the physical line (followed by `\n` or the end).
+fn cr_run_ends_line(b: &[u8], mut i: usize) -> bool {
+    while i < b.len() && b[i] == b'\r' {
+        i += 1;
+    }
+    i == b.len() || b[i] == b'\n'
+}
+
+/// Skip the line terminator at `i` (a `\r` run then an optional `\n`).
+fn skip_eol(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i] == b'\r' {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'\n' {
+        i += 1;
+    }
+    i
+}
+
+/// Parse one record starting at byte `i`; returns the fields and the index after the
+/// record. `line` is the 1-based number of the record's first physical line and is
+/// advanced past any quoted newlines.
+fn parse_one<'a>(
+    text: &'a str,
+    mut i: usize,
+    opt: &CsvOptions,
+    line: &mut usize,
+    fields: &mut Vec<Cow<'a, str>>,
+) -> Result<usize> {
+    let b = text.as_bytes();
+    let d = opt.delimiter;
+    fields.clear();
+    loop {
+        let field: Cow<'a, str> = if i < b.len() && b[i] == b'"' {
+            // quoted field, then any literal continuation up to the delimiter
+            let mut s = String::new();
+            i += 1;
+            loop {
+                if i >= b.len() {
+                    return Err(DsmlError::invalid(format!(
+                        "CSV line {line}: unterminated quoted field"
+                    )));
+                }
+                match b[i] {
+                    b'"' => {
+                        if i + 1 < b.len() && b[i + 1] == b'"' {
+                            s.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    b'\n' => {
+                        s.push('\n');
+                        *line += 1;
+                        i += 1;
+                    }
+                    b'\r' if cr_run_ends_line(b, i) => {
+                        i = skip_eol(b, i);
+                        if i < b.len() || b[i - 1] == b'\n' {
+                            s.push('\n');
+                            *line += 1;
+                        }
+                    }
+                    _ => {
+                        let j = b[i..]
+                            .iter()
+                            .position(|&c| matches!(c, b'"' | b'\n' | b'\r'))
+                            .map_or(b.len(), |p| i + p);
+                        let j = if j == i { i + 1 } else { j };
+                        s.push_str(&text[i..j]);
+                        i = j;
+                    }
+                }
+                if s.len() > opt.max_field_len {
+                    return Err(DsmlError::resource(format!(
+                        "CSV line {line}: field longer than {} bytes",
+                        opt.max_field_len
+                    )));
+                }
+            }
+            let j = field_end(b, i, d);
+            s.push_str(&text[i..j]);
+            i = j;
+            Cow::Owned(s)
+        } else {
+            let j = field_end(b, i, d);
+            let f = Cow::Borrowed(&text[i..j]);
+            i = j;
+            f
+        };
+        if field.len() > opt.max_field_len {
+            return Err(DsmlError::resource(format!(
+                "CSV line {line}: field longer than {} bytes",
+                opt.max_field_len
+            )));
+        }
+        fields.push(field);
+        if i < b.len() && b[i] == d {
+            i += 1;
+            continue;
+        }
+        // end of line or input
+        if fields.len() > opt.max_cols {
+            return Err(DsmlError::resource(format!(
+                "CSV line {line}: more than {} columns",
+                opt.max_cols
+            )));
+        }
+        return Ok(skip_eol(b, i));
+    }
+}
+
+/// End of an unquoted field run starting at `i`: the next delimiter, `\n`, or a `\r`
+/// run that ends the line.
+fn field_end(b: &[u8], mut i: usize, d: u8) -> usize {
+    while i < b.len() {
+        let c = b[i];
+        if c == d || c == b'\n' || (c == b'\r' && cr_run_ends_line(b, i)) {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Parse the records of `text[start..end]` (which begins at a record boundary on
+/// physical line `line0 + 1`) into column-major cells.
+fn parse_span<'a>(
+    text: &'a str,
+    (start, end): (usize, usize),
+    line0: usize,
+    ncols: usize,
+    opt: &CsvOptions,
+) -> Result<Vec<Vec<Cow<'a, str>>>> {
+    let span = &text[..end];
+    let mut cols: Vec<Vec<Cow<'a, str>>> = (0..ncols).map(|_| Vec::new()).collect();
+    let mut fields = Vec::with_capacity(ncols);
+    let (mut i, mut line) = (start, line0);
+    while i < end {
+        line += 1;
+        let rec_line = line;
+        i = parse_one(span, i, opt, &mut line, &mut fields)?;
+        if fields.len() == 1 && fields[0].is_empty() {
+            continue; // blank line
+        }
+        if fields.len() != ncols {
+            return Err(DsmlError::invalid(format!(
+                "CSV line {}: expected {ncols} fields, found {}",
+                line.max(rec_line),
+                fields.len()
+            )));
+        }
+        for (c, f) in cols.iter_mut().zip(fields.drain(..)) {
+            c.push(f);
+        }
+    }
+    Ok(cols)
+}
+
+fn header_names(first: Vec<String>, has_header: bool) -> Vec<String> {
+    if !has_header {
+        return (0..first.len()).map(|i| format!("column_{i}")).collect();
+    }
+    let mut h: Vec<String> = first.into_iter().map(|s| s.trim().to_string()).collect();
+    // de-duplicate / fill empty header names
+    for i in 0..h.len() {
+        if h[i].is_empty() {
+            h[i] = format!("column_{i}");
+        }
+        let base = h[i].clone();
+        let mut k = 1;
+        while h[..i].contains(&h[i]) {
+            h[i] = format!("{base}.{k}");
+            k += 1;
+        }
+    }
+    h
+}
+
+/// `Column::infer` on borrowed cells: numeric parsing without copying the text.
+fn infer_column(cells: Vec<Cow<'_, str>>, na: &[&str]) -> Column {
+    let is_na = |s: &str| s.is_empty() || na.iter().any(|n| n.eq_ignore_ascii_case(s));
+    let mut nums = Vec::with_capacity(cells.len());
+    let mut any_value = false;
+    let mut numeric = true;
+    for c in &cells {
+        let t = c.trim();
+        if is_na(t) {
+            nums.push(f64::NAN);
+        } else if let Ok(v) = t.parse::<f64>() {
+            nums.push(v);
+            any_value = true;
+        } else {
+            numeric = false;
+            break;
+        }
+    }
+    if numeric && any_value {
+        return Column::Numeric(nums);
+    }
+    Column::Categorical(
+        cells
+            .into_iter()
+            .map(|c| {
+                if is_na(c.trim()) {
+                    None
+                } else {
+                    Some(c.into_owned())
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Parse a whole CSV text into a DataFrame (see the section comment).
+fn parse_text(text: &str, opt: &CsvOptions) -> Result<DataFrame> {
+    let b = text.as_bytes();
+    let mut line = 0;
+    let mut first = Vec::new();
+    if b.is_empty() {
+        return DataFrame::from_columns(vec![]);
+    }
+    line += 1;
+    let after_first = parse_one(text, 0, opt, &mut line, &mut first)?;
+    let first: Vec<String> = first.into_iter().map(Cow::into_owned).collect();
+    let header = header_names(first.clone(), opt.has_header);
+    let ncols = header.len();
+    let (body_start, body_line) = if opt.has_header {
+        (after_first, line)
+    } else {
+        (0, 0)
+    };
+    // spans of whole records: parallel only when no quote can hide a newline
+    let quote_free = !b[body_start..].contains(&b'"');
+    let mut spans = vec![];
+    if quote_free && b.len() - body_start > 2 * PARSE_CHUNK {
+        let mut s = body_start;
+        while s < b.len() {
+            let target = (s + PARSE_CHUNK).min(b.len());
+            let e = if target == b.len() {
+                b.len()
+            } else {
+                b[target..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(b.len(), |p| target + p + 1)
+            };
+            spans.push((s, e));
+            s = e;
+        }
+    } else {
+        spans.push((body_start, b.len()));
+    }
+    // physical line number before each span
+    let newlines: Vec<usize> = spans
+        .iter()
+        .map(|&(s, e)| b[s..e].iter().filter(|&&c| c == b'\n').count())
+        .collect();
+    let mut line0 = Vec::with_capacity(spans.len());
+    let mut acc = body_line;
+    for n in &newlines {
+        line0.push(acc);
+        acc += n;
+    }
+    let threads = if spans.len() > 1 {
+        default_threads()
+    } else {
+        1
+    };
+    let jobs: Vec<usize> = (0..spans.len()).collect();
+    let parts = par_map(&jobs, threads, |&k| {
+        parse_span(text, spans[k], line0[k], ncols, opt)
+    });
+    let mut cols: Vec<Vec<Cow<'_, str>>> = (0..ncols).map(|_| Vec::new()).collect();
+    for part in parts {
+        for (c, p) in cols.iter_mut().zip(part?) {
+            c.extend(p);
+        }
+    }
+    let rows = cols.first().map_or(0, Vec::len);
+    if rows > opt.max_rows {
+        return Err(DsmlError::resource(format!(
+            "CSV has more than {} rows; use CsvChunks for streaming",
+            opt.max_rows
+        )));
+    }
+    let na: Vec<&str> = opt.na_values.iter().map(|s| s.as_str()).collect();
+    let threads = if rows * ncols > 100_000 {
+        default_threads()
+    } else {
+        1
+    };
+    let mut slots: Vec<Option<Vec<Cow<'_, str>>>> = cols.into_iter().map(Some).collect();
+    let taken: Vec<std::sync::Mutex<Option<Vec<Cow<'_, str>>>>> = slots
+        .iter_mut()
+        .map(|s| std::sync::Mutex::new(s.take()))
+        .collect();
+    let columns = par_map(&taken, threads, |m| {
+        let cells = m
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        infer_column(cells, &na)
+    });
+    DataFrame::from_columns(header.into_iter().zip(columns).collect())
+}
+
+/// Read up to `max_bytes` from `r`, validate UTF-8 and parse.
+fn read_all_and_parse<R: Read>(r: R, opt: &CsvOptions) -> Result<DataFrame> {
+    let mut buf = Vec::new();
+    r.take(opt.max_bytes).read_to_end(&mut buf)?;
+    let text = match std::str::from_utf8(&buf) {
+        Ok(t) => t,
+        Err(e) => {
+            let line = 1 + buf[..e.valid_up_to()]
+                .iter()
+                .filter(|&&c| c == b'\n')
+                .count();
+            return Err(DsmlError::invalid(format!(
+                "CSV line {line}: invalid UTF-8"
+            )));
+        }
+    };
+    parse_text(text, opt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +750,73 @@ mod tests {
         };
         assert!(read_csv_str("a\n1\n2\n", &lim).is_err());
     }
+    #[test]
+    fn fast_parser_matches_reference_reader() {
+        let cases = [
+            "a,b,c\n1,\"x, y\",2.5\n2,\"he said \"\"hi\"\"\",NA\n3,\"multi\nline\",4\n",
+            "a,b\r\n1,2\r\n\r\n3,4\r\n",
+            "a,b\n1,2\n3,4",
+            "a,b\n1,\"q\"tail\n2,ab\"c\n",
+            "a,b\n\"\",x\n\"\"\"\",y\n",
+            "a,b\n1,\"crlf\r\ninside\"\n2,z\n",
+            "a,b\n1,mid\rcr\n2,end\r\r\n",
+            "x\n\n\n5\n",
+            ",a,a\n1,2,3\n",
+            "a,b\n1,2,3\n",
+            "a,b\n1,\"open\n",
+            "a;b\n1;2,5\n",
+            "a,b\n1,NA\nnull,?\n",
+            "a,b\n1,2\n,\n",
+            "a\n 1 \n2\n",
+            "a,b\n1,2\n3",
+            "",
+            "only_header\n",
+            "a,b\n1,\"x\"\"\n",
+        ];
+        for (k, case) in cases.iter().enumerate() {
+            for has_header in [true, false] {
+                let mut opt = CsvOptions {
+                    has_header,
+                    ..Default::default()
+                };
+                if case.contains(';') {
+                    opt.delimiter = b';';
+                }
+                let fast = read_csv_str(case, &opt);
+                let reference = read_csv_reference(case.as_bytes(), &opt);
+                match (fast, reference) {
+                    // Debug output compares NaN cells as equal
+                    (Ok(a), Ok(b)) => assert_eq!(
+                        format!("{a:?}"),
+                        format!("{b:?}"),
+                        "case {k} header={has_header}"
+                    ),
+                    (Err(_), Err(_)) => {}
+                    (a, b) => panic!("case {k} header={has_header}: {a:?} vs {b:?}"),
+                }
+            }
+        }
+        // large quote-free input takes the parallel path
+        let mut big = String::from("x,y,label\n");
+        for i in 0..200_000 {
+            big.push_str(&format!("{},{}.5,c{}\n", i, i % 97, i % 3));
+        }
+        let opt = CsvOptions::default();
+        let fast = read_csv_str(&big, &opt).unwrap();
+        assert_eq!(fast, read_csv_reference(big.as_bytes(), &opt).unwrap()); // no NaN here
+        assert_eq!(fast.nrows(), 200_000);
+        // errors report the right physical line from any chunk
+        big.push_str("1,2\n");
+        let e = read_csv_str(&big, &opt).unwrap_err().to_string();
+        assert!(e.contains("line 200002"), "{e}");
+        let lim = CsvOptions {
+            max_field_len: 3,
+            ..Default::default()
+        };
+        assert!(read_csv_str("a\n\"abcdef\"\n", &lim).is_err());
+        assert!(read_csv_from(&[0x61u8, 0x0a, 0xff, 0x0a][..], &opt).is_err());
+    }
+
     #[test]
     fn formula_injection_is_neutralised() {
         let df = DataFrame::from_columns(vec![(

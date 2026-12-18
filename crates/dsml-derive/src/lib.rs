@@ -6,6 +6,8 @@
 //! * structs with named fields, tuple structs and unit structs;
 //! * enums with unit, tuple and struct variants;
 //! * `#[state(skip)]` on a field, which is not saved and is restored with `Default::default()`;
+//! * `#[state(default)]` on a field, which is saved but falls back to `Default::default()` when
+//!   loading an artifact written before the field existed;
 //! * `#[state(after_load = "method")]` on the type, which calls `self.method()` after loading
 //!   (for example to rebuild a search index).
 //!
@@ -26,6 +28,9 @@ pub fn derive_state(input: TokenStream) -> TokenStream {
 struct Field {
     name: String, // ident for named fields, index for tuple fields
     skip: bool,
+    /// `#[state(default)]`: saved, but restored with `Default::default()` when an older
+    /// artifact does not have it (lets new fields be added without breaking old files).
+    default: bool,
 }
 
 enum Shape {
@@ -79,9 +84,11 @@ fn split_commas(tokens: Vec<TokenTree>) -> Vec<Vec<TokenTree>> {
     out
 }
 
-/// Strip leading attributes (recording `skip`) and visibility; return (skip, rest).
-fn strip_attrs_vis(seg: Vec<TokenTree>) -> Result<(bool, Vec<TokenTree>), String> {
+/// Strip leading attributes (recording `skip` / `default`) and visibility;
+/// return ((skip, default), rest).
+fn strip_attrs_vis(seg: Vec<TokenTree>) -> Result<((bool, bool), Vec<TokenTree>), String> {
     let mut skip = false;
+    let mut default = false;
     let mut i = 0;
     while i < seg.len() {
         match (&seg[i], seg.get(i + 1)) {
@@ -92,6 +99,7 @@ fn strip_attrs_vis(seg: Vec<TokenTree>) -> Result<(bool, Vec<TokenTree>), String
                     for a in args {
                         match a {
                             TokenTree::Ident(id) if id.to_string() == "skip" => skip = true,
+                            TokenTree::Ident(id) if id.to_string() == "default" => default = true,
                             TokenTree::Punct(_) => {}
                             other => {
                                 return Err(format!("unknown #[state(...)] field option `{other}`"))
@@ -112,7 +120,7 @@ fn strip_attrs_vis(seg: Vec<TokenTree>) -> Result<(bool, Vec<TokenTree>), String
             _ => break,
         }
     }
-    Ok((skip, seg[i..].to_vec()))
+    Ok(((skip, default), seg[i..].to_vec()))
 }
 
 fn parse_fields(group: &proc_macro::Group) -> Result<Shape, String> {
@@ -121,11 +129,12 @@ fn parse_fields(group: &proc_macro::Group) -> Result<Shape, String> {
         Delimiter::Brace => {
             let mut fields = vec![];
             for seg in segs {
-                let (skip, rest) = strip_attrs_vis(seg)?;
+                let ((skip, default), rest) = strip_attrs_vis(seg)?;
                 match rest.first() {
                     Some(TokenTree::Ident(id)) => fields.push(Field {
                         name: id.to_string(),
                         skip,
+                        default,
                     }),
                     _ => return Err("could not parse a named field".into()),
                 }
@@ -135,10 +144,11 @@ fn parse_fields(group: &proc_macro::Group) -> Result<Shape, String> {
         Delimiter::Parenthesis => {
             let mut fields = vec![];
             for (i, seg) in segs.into_iter().enumerate() {
-                let (skip, _) = strip_attrs_vis(seg)?;
+                let ((skip, default), _) = strip_attrs_vis(seg)?;
                 fields.push(Field {
                     name: i.to_string(),
                     skip,
+                    default,
                 });
             }
             Ok(Shape::Tuple(fields))
@@ -165,6 +175,11 @@ fn from_state_named(fields: &[Field], src: &str) -> String {
         .map(|f| {
             if f.skip {
                 format!("{}: ::std::default::Default::default(),", f.name)
+            } else if f.default {
+                format!(
+                    "{}: ::dsml_core::state::get_field_or_default({src}, {:?})?,",
+                    f.name, f.name
+                )
             } else {
                 format!(
                     "{}: ::dsml_core::state::get_field({src}, {:?})?,",
@@ -181,6 +196,11 @@ fn from_state_tuple(fields: &[Field], src: &str) -> String {
         .map(|f| {
             if f.skip {
                 "::std::default::Default::default(),".to_string()
+            } else if f.default {
+                format!(
+                    "::dsml_core::state::get_field_or_default({src}, {:?})?,",
+                    f.name
+                )
             } else {
                 format!("::dsml_core::state::get_field({src}, {:?})?,", f.name)
             }

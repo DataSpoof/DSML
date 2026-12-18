@@ -122,6 +122,20 @@ pub fn get_field<T: Stateful>(s: &State, name: &str) -> Result<T> {
     T::from_state(s.field(name)?).map_err(|e| DsmlError::invalid(format!("field `{name}`: {e}")))
 }
 
+/// Read a named field, or `T::default()` when the field is absent (fields added after an
+/// artifact was written; used by `#[state(default)]`).
+pub fn get_field_or_default<T: Stateful + Default>(s: &State, name: &str) -> Result<T> {
+    match s {
+        State::Map(m) => match m.iter().find(|(k, _)| k == name) {
+            Some((_, v)) => {
+                T::from_state(v).map_err(|e| DsmlError::invalid(format!("field `{name}`: {e}")))
+            }
+            None => Ok(T::default()),
+        },
+        other => Err(bad("a map", other)),
+    }
+}
+
 // ---------------------------------------------------------------- primitives
 
 impl Stateful for f64 {
