@@ -59,7 +59,10 @@ impl Estimator for LinearRegression {
             }
         }
         let yc: Vec<f64> = y.iter().map(|v| v - ym).collect();
-        self.coef_ = dsml_numerical::linalg::lstsq(&xc, &yc)?;
+        self.coef_ = match normal_equations(&xc, &yc) {
+            Some(c) => c,
+            None => dsml_numerical::linalg::lstsq(&xc, &yc)?,
+        };
         self.intercept_ = ym - dot(&self.coef_, &xm);
         self.n_features = Some(x.ncols());
         Ok(())
@@ -75,6 +78,59 @@ impl Estimator for LinearRegression {
         Some(self.coef_.iter().map(|c| c.abs()).collect())
     }
     estimator_common!(Estimator);
+}
+
+/// Rows per block of the parallel Gram / gradient passes. Blocks are reduced in
+/// order, so results do not depend on the thread count.
+const ROW_BLOCK: usize = 8192;
+
+/// Least squares through the normal equations `XᵀX w = Xᵀy` with a Cholesky solve,
+/// for tall, well-conditioned problems: one parallel pass over the data instead of
+/// a QR factorisation. Returns `None` (the caller falls back to QR) when the data is
+/// not tall enough or `XᵀX` is ill-conditioned — the normal equations square the
+/// condition number, so they are used only while `cond(XᵀX) < 1e8`.
+fn normal_equations(x: &Matrix, y: &[f64]) -> Option<Vec<f64>> {
+    let (n, d) = x.shape();
+    if d == 0 || n < 4 * d || n < 2 * ROW_BLOCK {
+        return None;
+    }
+    let blocks = n.div_ceil(ROW_BLOCK);
+    let parts =
+        dsml_core::parallel::par_range(blocks, dsml_core::parallel::default_threads(), |b| {
+            let mut g = vec![0.0; d * d];
+            let mut v = vec![0.0; d];
+            for r in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
+                let row = x.row(r);
+                for i in 0..d {
+                    if row[i] != 0.0 {
+                        dsml_core::simd::axpy(row[i], &row[i..], &mut g[i * d + i..(i + 1) * d]);
+                    }
+                }
+                dsml_core::simd::axpy(y[r], row, &mut v);
+            }
+            (g, v)
+        });
+    let (mut g, mut v) = (vec![0.0; d * d], vec![0.0; d]);
+    for (pg, pv) in parts {
+        g.iter_mut().zip(&pg).for_each(|(a, b)| *a += b);
+        v.iter_mut().zip(&pv).for_each(|(a, b)| *a += b);
+    }
+    let gm = Matrix::from_fn(
+        d,
+        d,
+        |i, j| if i <= j { g[i * d + j] } else { g[j * d + i] },
+    );
+    let l = dsml_numerical::linalg::cholesky(&gm).ok()?;
+    let diag: Vec<f64> = (0..d).map(|i| l.get(i, i)).collect();
+    let (lo, hi) = diag
+        .iter()
+        .fold((f64::INFINITY, 0.0f64), |(a, b), &v| (a.min(v), b.max(v)));
+    // cond(XᵀX) ≥ (max Lᵢᵢ / min Lᵢᵢ)²; require a comfortable margin below 1e8
+    if !(lo > 0.0) || (hi / lo).powi(2) > 1e6 {
+        return None;
+    }
+    let w = dsml_numerical::linalg::cholesky_solve(&l, &v);
+    w.iter().all(|c| c.is_finite()).then_some(w)
 }
 
 // ---------------------------------------------------------------- Ridge
@@ -335,29 +391,42 @@ impl Estimator for LogisticRegression {
         let p = d + 1;
         let reg = 1.0 / (self.c * swsum);
         let fit_b = self.fit_intercept;
+        let blocks = n.div_ceil(ROW_BLOCK);
+        let threads = if n * d * k > 200_000 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
         let obj = |w: &[f64]| -> (f64, Vec<f64>) {
-            let wm = Matrix::from_vec(k, p, w.to_vec()).expect("size");
+            // loss and gradient per row block in parallel, summed in block order
+            let parts = dsml_core::parallel::par_range(blocks, threads, |b| {
+                let mut loss = 0.0;
+                let mut grad = vec![0.0; k * p];
+                let mut z = vec![0.0; k];
+                for i in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
+                    let xi = x.row(i);
+                    for c in 0..k {
+                        let row = &w[c * p..(c + 1) * p];
+                        z[c] = dot(&row[..d], xi) + if fit_b { row[d] } else { 0.0 };
+                    }
+                    let lse = dsml_numerical::special::logsumexp(&z);
+                    loss += sw[i] * (lse - z[enc[i]]);
+                    for c in 0..k {
+                        let g = sw[i] * ((z[c] - lse).exp() - if enc[i] == c { 1.0 } else { 0.0 });
+                        let gr = &mut grad[c * p..(c + 1) * p];
+                        dsml_core::simd::axpy(g, xi, &mut gr[..d]);
+                        if fit_b {
+                            gr[d] += g;
+                        }
+                    }
+                }
+                (loss, grad)
+            });
             let mut loss = 0.0;
             let mut grad = vec![0.0; k * p];
-            let mut z = vec![0.0; k];
-            for i in 0..n {
-                let xi = x.row(i);
-                for c in 0..k {
-                    let row = wm.row(c);
-                    z[c] = dot(&row[..d], xi) + if fit_b { row[d] } else { 0.0 };
-                }
-                let lse = dsml_numerical::special::logsumexp(&z);
-                loss += sw[i] * (lse - z[enc[i]]);
-                for c in 0..k {
-                    let g = sw[i] * ((z[c] - lse).exp() - if enc[i] == c { 1.0 } else { 0.0 });
-                    let gr = &mut grad[c * p..(c + 1) * p];
-                    for (gj, xj) in gr[..d].iter_mut().zip(xi) {
-                        *gj += g * xj;
-                    }
-                    if fit_b {
-                        gr[d] += g;
-                    }
-                }
+            for (l, g) in parts {
+                loss += l;
+                grad.iter_mut().zip(&g).for_each(|(a, b)| *a += b);
             }
             loss /= swsum;
             grad.iter_mut().for_each(|g| *g /= swsum);

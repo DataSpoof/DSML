@@ -228,7 +228,54 @@ pub fn read_csv(path: impl AsRef<Path>, opt: &CsvOptions) -> Result<DataFrame> {
             opt.max_bytes
         )));
     }
-    read_all_and_parse(std::fs::File::open(path)?, opt)
+    parse_bytes(read_file(path.as_ref(), size)?, opt)
+}
+
+/// Read a whole file of known `size`, in parallel positioned reads for large files.
+fn read_file(path: &Path, size: u64) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let size = usize::try_from(size).map_err(|_| DsmlError::resource("file too large"))?;
+    #[cfg(any(unix, windows))]
+    if size >= 16 << 20 {
+        const PIECE: usize = 8 << 20;
+        let mut buf = vec![0u8; size];
+        let errors = std::sync::Mutex::new(Vec::new());
+        dsml_core::parallel::par_chunks_mut(&mut buf, PIECE, |k, chunk| {
+            let mut off = 0;
+            while off < chunk.len() {
+                let pos = (k * PIECE + off) as u64;
+                #[cfg(unix)]
+                let r = std::os::unix::fs::FileExt::read_at(&file, &mut chunk[off..], pos);
+                #[cfg(windows)]
+                let r = std::os::windows::fs::FileExt::seek_read(&file, &mut chunk[off..], pos);
+                match r {
+                    Ok(0) => {
+                        errors
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "file shrank while reading",
+                            ));
+                        return;
+                    }
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        errors.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+                        return;
+                    }
+                }
+            }
+        });
+        if let Some(e) = errors.into_inner().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Err(e.into());
+        }
+        return Ok(buf);
+    }
+    let mut buf = Vec::with_capacity(size);
+    (&file).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Read CSV from any reader (the whole input is loaded, then parsed in parallel).
@@ -603,6 +650,191 @@ fn infer_column(cells: Vec<Cow<'_, str>>, na: &[&str]) -> Column {
     )
 }
 
+/// Cells of one column within one parse chunk: numbers parsed on the fly (NaN for
+/// NA; the flag records whether any cell was a real value), or raw text.
+enum ColAcc<'a> {
+    Num(Vec<f64>, bool),
+    Text(Vec<Cow<'a, str>>),
+}
+
+/// NA test with the same rules as [`Column::infer`].
+struct NaRule<'n> {
+    na: &'n [&'n str],
+    /// Whether some NA marker itself parses as a number (e.g. `-999`): then every
+    /// cell must be checked against the list before parsing.
+    numeric_marker: bool,
+}
+
+impl NaRule<'_> {
+    fn is_na(&self, t: &str) -> bool {
+        t.is_empty() || self.na.iter().any(|n| n.eq_ignore_ascii_case(t))
+    }
+    /// The cell as a number (NaN for NA), or `None` if it is text.
+    #[inline]
+    fn number(&self, cell: &str) -> Option<f64> {
+        let t = cell.trim();
+        if self.numeric_marker && self.is_na(t) {
+            return Some(f64::NAN);
+        }
+        match t.parse::<f64>() {
+            Ok(v) if v.is_finite() => Some(v),
+            // "nan", "inf", ... might be NA markers; check the list for those
+            Ok(v) => Some(if self.is_na(t) { f64::NAN } else { v }),
+            Err(_) => self.is_na(t).then_some(f64::NAN),
+        }
+    }
+}
+
+/// Like [`parse_span`], but numbers are parsed as the records are read, so numeric
+/// columns never hold per-cell strings. Columns in `text_cols` keep their raw cells;
+/// returns `Ok(Err(c))` when column `c` turns out to be text (the caller re-parses
+/// the chunk with `c` marked as text).
+fn parse_span_typed<'a>(
+    text: &'a str,
+    (start, end): (usize, usize),
+    line0: usize,
+    ncols: usize,
+    opt: &CsvOptions,
+    rule: &NaRule<'_>,
+    text_cols: &[bool],
+) -> Result<std::result::Result<Vec<ColAcc<'a>>, usize>> {
+    let span = &text[..end];
+    let guess = (end - start) / (8 * ncols).max(1);
+    let mut cols: Vec<ColAcc<'a>> = text_cols
+        .iter()
+        .map(|&t| {
+            if t {
+                ColAcc::Text(Vec::with_capacity(guess))
+            } else {
+                ColAcc::Num(Vec::with_capacity(guess), false)
+            }
+        })
+        .collect();
+    let mut fields = Vec::with_capacity(ncols);
+    let (mut i, mut line) = (start, line0);
+    while i < end {
+        line += 1;
+        let rec_line = line;
+        i = parse_one(span, i, opt, &mut line, &mut fields)?;
+        if fields.len() == 1 && fields[0].is_empty() {
+            continue; // blank line
+        }
+        if fields.len() != ncols {
+            return Err(DsmlError::invalid(format!(
+                "CSV line {}: expected {ncols} fields, found {}",
+                line.max(rec_line),
+                fields.len()
+            )));
+        }
+        for (c, (acc, f)) in cols.iter_mut().zip(fields.drain(..)).enumerate() {
+            match acc {
+                ColAcc::Text(v) => v.push(f),
+                ColAcc::Num(v, any) => match rule.number(&f) {
+                    Some(x) => {
+                        *any |= !x.is_nan() || !rule.is_na(f.trim());
+                        v.push(x);
+                    }
+                    None => return Ok(Err(c)),
+                },
+            }
+        }
+    }
+    Ok(Ok(cols))
+}
+
+/// Fast path of [`parse_text`] for quote-free bodies: chunks are parsed in parallel
+/// straight into typed columns. Returns `None` when a column is numeric in some
+/// chunks and text in others (the caller then uses the general path, which keeps
+/// the original text of every cell).
+#[allow(clippy::too_many_arguments)]
+fn parse_typed(
+    text: &str,
+    spans: &[(usize, usize)],
+    line0: &[usize],
+    header: Vec<String>,
+    opt: &CsvOptions,
+    rule: &NaRule<'_>,
+) -> Result<Option<DataFrame>> {
+    let ncols = header.len();
+    let jobs: Vec<usize> = (0..spans.len()).collect();
+    let parts = par_map(&jobs, default_threads(), |&k| -> Result<Vec<ColAcc<'_>>> {
+        let mut text_cols = vec![false; ncols];
+        loop {
+            match parse_span_typed(text, spans[k], line0[k], ncols, opt, rule, &text_cols)? {
+                Ok(cols) => return Ok(cols),
+                Err(c) => text_cols[c] = true,
+            }
+        }
+    });
+    let mut parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+    let rows: usize = parts
+        .iter()
+        .map(|p| match p.first() {
+            Some(ColAcc::Num(v, _)) => v.len(),
+            Some(ColAcc::Text(v)) => v.len(),
+            None => 0,
+        })
+        .sum();
+    if rows > opt.max_rows {
+        return Err(DsmlError::resource(format!(
+            "CSV has more than {} rows; use CsvChunks for streaming",
+            opt.max_rows
+        )));
+    }
+    // regroup chunk pieces by column
+    let mut by_col: Vec<Vec<ColAcc<'_>>> = (0..ncols)
+        .map(|_| Vec::with_capacity(parts.len()))
+        .collect();
+    for part in parts.iter_mut() {
+        for (c, acc) in part.drain(..).enumerate() {
+            by_col[c].push(acc);
+        }
+    }
+    let mixed = by_col.iter().any(|pieces| {
+        let text = pieces
+            .iter()
+            .filter(|a| matches!(a, ColAcc::Text(_)))
+            .count();
+        text > 0 && text < pieces.len()
+    });
+    if mixed {
+        return Ok(None);
+    }
+    let slots: Vec<std::sync::Mutex<Vec<ColAcc<'_>>>> =
+        by_col.into_iter().map(std::sync::Mutex::new).collect();
+    let columns = par_map(&slots, default_threads(), |m| {
+        let pieces = std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut nums = Vec::with_capacity(rows);
+        let mut cells = Vec::new();
+        let mut any = false;
+        let mut numeric = true;
+        for acc in pieces {
+            match acc {
+                ColAcc::Num(v, a) => {
+                    nums.extend_from_slice(&v);
+                    any |= a;
+                }
+                ColAcc::Text(v) => {
+                    numeric = false;
+                    cells.extend(v);
+                }
+            }
+        }
+        if numeric {
+            if any {
+                Column::Numeric(nums)
+            } else {
+                Column::Categorical(vec![None; nums.len()])
+            }
+        } else {
+            infer_column(cells, rule.na)
+        }
+    });
+    Ok(Some(DataFrame::from_columns(
+        header.into_iter().zip(columns).collect(),
+    )?))
+}
+
 /// Parse a whole CSV text into a DataFrame (see the section comment).
 fn parse_text(text: &str, opt: &CsvOptions) -> Result<DataFrame> {
     let b = text.as_bytes();
@@ -643,15 +875,30 @@ fn parse_text(text: &str, opt: &CsvOptions) -> Result<DataFrame> {
         spans.push((body_start, b.len()));
     }
     // physical line number before each span
-    let newlines: Vec<usize> = spans
-        .iter()
-        .map(|&(s, e)| b[s..e].iter().filter(|&&c| c == b'\n').count())
-        .collect();
+    let newlines: Vec<usize> = par_map(
+        &spans,
+        if spans.len() > 1 {
+            default_threads()
+        } else {
+            1
+        },
+        |&(s, e)| b[s..e].iter().filter(|&&c| c == b'\n').count(),
+    );
     let mut line0 = Vec::with_capacity(spans.len());
     let mut acc = body_line;
     for n in &newlines {
         line0.push(acc);
         acc += n;
+    }
+    let na: Vec<&str> = opt.na_values.iter().map(|s| s.as_str()).collect();
+    if spans.len() > 1 {
+        let rule = NaRule {
+            na: &na,
+            numeric_marker: na.iter().any(|m| m.trim().parse::<f64>().is_ok()),
+        };
+        if let Some(df) = parse_typed(text, &spans, &line0, header.clone(), opt, &rule)? {
+            return Ok(df);
+        }
     }
     let threads = if spans.len() > 1 {
         default_threads()
@@ -675,7 +922,6 @@ fn parse_text(text: &str, opt: &CsvOptions) -> Result<DataFrame> {
             opt.max_rows
         )));
     }
-    let na: Vec<&str> = opt.na_values.iter().map(|s| s.as_str()).collect();
     let threads = if rows * ncols > 100_000 {
         default_threads()
     } else {
@@ -701,6 +947,11 @@ fn parse_text(text: &str, opt: &CsvOptions) -> Result<DataFrame> {
 fn read_all_and_parse<R: Read>(r: R, opt: &CsvOptions) -> Result<DataFrame> {
     let mut buf = Vec::new();
     r.take(opt.max_bytes).read_to_end(&mut buf)?;
+    parse_bytes(buf, opt)
+}
+
+/// Validate UTF-8 and parse.
+fn parse_bytes(buf: Vec<u8>, opt: &CsvOptions) -> Result<DataFrame> {
     let text = match std::str::from_utf8(&buf) {
         Ok(t) => t,
         Err(e) => {
@@ -805,6 +1056,35 @@ mod tests {
         let fast = read_csv_str(&big, &opt).unwrap();
         assert_eq!(fast, read_csv_reference(big.as_bytes(), &opt).unwrap()); // no NaN here
         assert_eq!(fast.nrows(), 200_000);
+        // typed fast path: NA markers, numeric-looking markers, late text, all-NA
+        let mut wide = String::from("a,b,c,d,e\n");
+        for i in 0..150_000 {
+            let b = if i % 7 == 0 {
+                "NA".to_string()
+            } else {
+                format!("{}.25", i % 13)
+            };
+            let c = if i == 149_000 {
+                "late-text".to_string()
+            } else {
+                format!("{i}")
+            };
+            let d = if i % 5 == 0 { "-999" } else { "nan" };
+            wide.push_str(&format!("{i},{b},{c},{d}, \n"));
+        }
+        for marker in [false, true] {
+            let mut o = CsvOptions::default();
+            if marker {
+                o.na_values.push("-999".into());
+            }
+            let fast = read_csv_str(&wide, &o).unwrap();
+            let reference = read_csv_reference(wide.as_bytes(), &o).unwrap();
+            assert_eq!(
+                format!("{fast:?}"),
+                format!("{reference:?}"),
+                "marker={marker}"
+            );
+        }
         // errors report the right physical line from any chunk
         big.push_str("1,2\n");
         let e = read_csv_str(&big, &opt).unwrap_err().to_string();

@@ -251,17 +251,32 @@ impl DataFrame {
                 .filter(|&i| self.columns[i].is_numeric())
                 .collect(),
         };
-        let mut m = Matrix::zeros(self.nrows(), idx.len());
-        for (j, &i) in idx.iter().enumerate() {
-            let v = self.columns[i].as_numeric().ok_or_else(|| {
-                DsmlError::invalid(format!(
-                    "column '{}' is categorical; encode it first",
-                    self.names[i]
-                ))
-            })?;
-            m.set_col(j, v);
+        let cols: Vec<&[f64]> = idx
+            .iter()
+            .map(|&i| {
+                self.columns[i].as_numeric().ok_or_else(|| {
+                    DsmlError::invalid(format!(
+                        "column '{}' is categorical; encode it first",
+                        self.names[i]
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let (n, d) = (self.nrows(), cols.len());
+        let mut data = vec![0.0; n * d];
+        if d > 0 {
+            // row blocks in parallel: each block reads every column once, sequentially
+            const ROWS: usize = 4096;
+            dsml_core::parallel::par_chunks_mut(&mut data, ROWS * d, |b, chunk| {
+                let r0 = b * ROWS;
+                for (j, col) in cols.iter().enumerate() {
+                    for (k, row) in chunk.chunks_exact_mut(d).enumerate() {
+                        row[j] = col[r0 + k];
+                    }
+                }
+            });
         }
-        Ok(m)
+        Matrix::from_vec(n, d, data)
     }
     /// Split off a target column: (features frame, target as f64 codes, class names if categorical).
     pub fn split_target(&self, target: &str) -> Result<(DataFrame, Vec<f64>, Option<Vec<String>>)> {

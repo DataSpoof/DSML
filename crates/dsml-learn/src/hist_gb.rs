@@ -41,7 +41,7 @@ pub struct HTree {
     pub nodes: Vec<HNode>,
 }
 impl HTree {
-    #[inline]
+    #[cfg(test)]
     fn predict_binned(&self, bins: &[u8]) -> f64 {
         let mut i = 0;
         loop {
@@ -74,6 +74,75 @@ impl HTree {
                 b as u16 <= n.bin_threshold
             };
             j = if go_left { n.left } else { n.right };
+        }
+    }
+}
+
+/// All trees of a model flattened into one node array with raw-value thresholds, for
+/// prediction without binning. A node with bin threshold `t` sends a value left iff
+/// its bin is `<= t`, i.e. iff `v <= edges[t]` (always, for the last bin); NaN
+/// follows the learned missing direction — exactly the binned decision.
+struct FlatForest {
+    nodes: Vec<FlatNode>,
+    /// Root index of each tree, in boosting order (iteration-major, then output).
+    roots: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct FlatNode {
+    /// Raw-value threshold, or the leaf value for leaves.
+    thr: f64,
+    feature: u32,
+    left: u32,
+    right: u32,
+    leaf: bool,
+    missing_left: bool,
+}
+
+impl FlatForest {
+    fn new(trees: &[Vec<HTree>], binner: &Binner) -> Self {
+        let mut nodes = Vec::new();
+        let mut roots = Vec::new();
+        for t in trees.iter().flatten() {
+            let base = nodes.len() as u32;
+            roots.push(base);
+            for n in &t.nodes {
+                let thr = if n.leaf {
+                    n.value
+                } else {
+                    let e = &binner.edges[n.feature];
+                    e.get(n.bin_threshold as usize)
+                        .copied()
+                        .unwrap_or(f64::INFINITY)
+                };
+                nodes.push(FlatNode {
+                    thr,
+                    feature: n.feature as u32,
+                    left: base + n.left as u32,
+                    right: base + n.right as u32,
+                    leaf: n.leaf,
+                    missing_left: n.missing_left,
+                });
+            }
+        }
+        FlatForest { nodes, roots }
+    }
+
+    #[inline]
+    fn eval(&self, root: u32, row: &[f64]) -> f64 {
+        let mut i = root as usize;
+        loop {
+            let n = &self.nodes[i];
+            if n.leaf {
+                return n.thr;
+            }
+            let v = row[n.feature as usize];
+            let left = if v.is_nan() {
+                n.missing_left
+            } else {
+                v <= n.thr
+            };
+            i = if left { n.left } else { n.right } as usize;
         }
     }
 }
@@ -1234,32 +1303,28 @@ macro_rules! hgb {
             fn raw(&self, x: &Matrix) -> Matrix {
                 let b = self.binner.as_ref().expect("fitted");
                 let k = self.baseline.len();
-                // Rows are independent: score blocks of rows in parallel. Each row still adds
-                // the trees in the same order, so results are identical to a sequential loop.
-                const BLOCK: usize = 128;
-                let n_blocks = x.nrows().div_ceil(BLOCK);
-                let work = x.nrows() * self.trees.len().max(1);
+                let forest = FlatForest::new(&self.trees, b);
+                // Row blocks in parallel; inside a block the trees are the outer loop, so a
+                // tree's nodes stay in cache across the block. Each row still adds the
+                // trees in order, so results equal a row-by-row loop exactly.
+                const BLOCK: usize = 64;
+                let n = x.nrows();
+                let n_blocks = n.div_ceil(BLOCK);
+                let work = n * self.trees.len().max(1);
                 let threads = if work > 20_000 { default_threads() } else { 1 };
                 let blocks = par_range(n_blocks, threads, |bi| {
                     let r0 = bi * BLOCK;
-                    let r1 = (r0 + BLOCK).min(x.nrows());
-                    let mut out = Vec::with_capacity((r1 - r0) * k);
-                    let mut bins = vec![0u8; x.ncols()];
-                    for r in r0..r1 {
-                        for (j, v) in x.row(r).iter().enumerate() {
-                            bins[j] = b.bin(j, *v);
+                    let r1 = (r0 + BLOCK).min(n);
+                    let mut out: Vec<f64> = (r0..r1).flat_map(|_| self.baseline.iter().copied()).collect();
+                    for (t, &root) in forest.roots.iter().enumerate() {
+                        let c = t % k;
+                        for (j, r) in (r0..r1).enumerate() {
+                            out[j * k + c] += forest.eval(root, x.row(r));
                         }
-                        let mut acc = self.baseline.clone();
-                        for it in &self.trees {
-                            for (a, t) in acc.iter_mut().zip(it) {
-                                *a += t.predict_binned(&bins);
-                            }
-                        }
-                        out.extend_from_slice(&acc);
                     }
                     out
                 });
-                Matrix::from_vec(x.nrows(), k, blocks.concat()).expect("shape")
+                Matrix::from_vec(n, k, blocks.concat()).expect("shape")
             }
         }
         impl Estimator for $ty {
@@ -1472,5 +1537,47 @@ mod tests {
         assert!(max_diff < 1e-6, "{max_diff}");
         assert!(fitted[0].0.score(&x, &y).unwrap() > 0.9);
         assert!(fitted[0].0.n_iter() <= 40);
+    }
+
+    #[test]
+    fn flat_forest_matches_binned_traversal() {
+        let mut rng = Rng::new(5);
+        let mut x = Matrix::from_fn(3000, 5, |_, _| (rng.normal() * 4.0).round() / 4.0);
+        for i in (0..3000).step_by(17) {
+            x.set(i, 2, f64::NAN);
+        }
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| {
+                if r[0] + r[1] * r[2].max(0.0) > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut m = HistGradientBoostingClassifier::new(30, 0.2);
+        m.max_bins = 31;
+        m.fit(&x, &y).unwrap();
+        let b = m.binner.as_ref().unwrap();
+        // probe values: training values (on bin edges), NaN and infinities
+        let mut probe = x.select_rows(&(0..500).collect::<Vec<_>>());
+        probe.set(0, 0, f64::INFINITY);
+        probe.set(1, 1, f64::NEG_INFINITY);
+        probe.set(2, 3, f64::NAN);
+        let raw = m.raw(&probe);
+        for r in 0..probe.nrows() {
+            let bins: Vec<u8> = probe
+                .row(r)
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| b.bin(j, v))
+                .collect();
+            let want = m
+                .trees
+                .iter()
+                .fold(m.baseline[0], |acc, it| acc + it[0].predict_binned(&bins));
+            assert_eq!(raw.get(r, 0), want, "row {r}");
+        }
     }
 }
