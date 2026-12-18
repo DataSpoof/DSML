@@ -201,7 +201,8 @@ impl<'a> TReader<'a> {
                     let id = if delta == 0 {
                         self.zigzag()? as i16
                     } else {
-                        last + delta as i16
+                        last.checked_add(delta as i16)
+                            .ok_or_else(|| bad("Thrift field id out of range"))?
                     };
                     last = id;
                     m.insert(id, self.value(ft, depth + 1)?);
@@ -1651,6 +1652,18 @@ mod tests {
             b2[i] ^= 0x5A; // scramble the first page
         }
         assert!(read_parquet(&b2).is_err());
+    }
+
+    #[test]
+    fn thrift_field_id_overflow_is_an_error() {
+        // fuzz crash: field id i16::MAX (zigzag varint) followed by a delta-encoded field
+        let data = [0x05, 0xFE, 0xFF, 0x03, 0x00, 0x15, 0x00, 0x00];
+        assert!(TReader { d: &data, p: 0 }.read_struct().is_err());
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&data);
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(MAGIC);
+        assert!(read_parquet(&file).is_err());
     }
 
     #[test]

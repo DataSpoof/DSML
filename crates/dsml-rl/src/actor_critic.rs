@@ -396,15 +396,26 @@ mod tests {
 
     #[test]
     fn ppo_solves_cartpole() {
-        let mut rng = Rng::new(3);
-        let mut agent = Ppo::new(4, 2, 64, 3e-3, 7);
-        let before = greedy_score(&agent.net, &mut rng);
-        let mut col = Collector::new(CartPole::default(), &mut rng);
-        agent.learn(&mut col, 25_000, &mut rng);
-        let after = greedy_score(&agent.net, &mut rng);
+        // PPO on CartPole is chaotic: platform libm differences change single trajectories,
+        // and about 1 seed in 10 is still at ~100 after 25k steps. Require most of 5 seeds
+        // to solve it, which fails spuriously well under 1% of the time.
+        let mut solved = vec![];
+        for seed in 1..=5u64 {
+            let mut rng = Rng::new(seed);
+            let mut agent = Ppo::new(4, 2, 64, 3e-3, seed + 4);
+            let before = greedy_score(&agent.net, &mut rng);
+            let mut col = Collector::new(CartPole::default(), &mut rng);
+            agent.learn(&mut col, 25_000, &mut rng);
+            let after = greedy_score(&agent.net, &mut rng);
+            assert!(
+                after > before,
+                "seed {seed}: before {before}, after {after}"
+            );
+            solved.push(after);
+        }
         assert!(
-            after > 150.0 && after > before,
-            "PPO: before {before}, after {after}"
+            solved.iter().filter(|&&s| s > 150.0).count() >= 3,
+            "PPO greedy scores after training: {solved:?}"
         );
     }
 

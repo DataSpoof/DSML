@@ -94,6 +94,8 @@ All notable changes to this project are documented here. The format follows
 * `SOURCE_DATE_EPOCH` makes model artifacts byte-reproducible.
 
 ### Security
+* The nightly fuzzer found an integer overflow in the Parquet footer's Thrift field-id
+  decoding; malformed footers now return an error instead of panicking.
 * Fuzzing found two crashes, both now fixed with regression tests:
   * the Arrow IPC reader could be made to allocate unbounded memory from a forged field length;
   * the Parquet reader overflowed on negative or huge header counts.
