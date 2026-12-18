@@ -6,6 +6,25 @@
 //! auto-vectorises it). This is the only module in
 //! DSML that contains `unsafe` code; each block is small and documented.
 
+/// Hint the CPU to start loading the cache line holding `x` into L1, so a later read
+/// does not stall. Used for gathers whose addresses are known ahead of time (e.g. the
+/// rows of a tree leaf). A no-op on targets without a stable prefetch intrinsic.
+#[inline(always)]
+pub fn prefetch<T>(x: &T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        #[allow(unsafe_code)]
+        // SAFETY: SSE is part of the x86_64 baseline, and a prefetch never faults or
+        // changes memory; `x` is a valid reference in any case.
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>((x as *const T).cast::<i8>())
+        };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = x;
+}
+
 /// Dot product.
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -309,6 +328,7 @@ pub fn avx2_available() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod x86 {
+
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2,fma")]

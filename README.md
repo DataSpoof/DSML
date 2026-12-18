@@ -96,13 +96,14 @@ method are in [BENCHMARKS.md](BENCHMARKS.md#large-datasets).
 | DecisionTreeClassifier | 8.7 s | 45.4 s | **5.2× faster** |
 | RandomForestClassifier | 25.7 s | 70.8 s | **2.8× faster** |
 | RandomForestRegressor | 22.4 s | 96.5 s | **4.3× faster** |
-| HistGradientBoostingClassifier | 8.1 s | 8.9 s | about equal (predicts 1.8× faster) |
+| HistGradientBoostingClassifier | 5.1 s | 9.0 s | **1.8× faster** (and faster than LightGBM / XGBoost) |
 | LinearSVC | 0.29 s | 1.71 s | **5.9× faster** |
 | KMeans / MiniBatchKMeans | 1.8 s / 0.27 s | 3.1 s / 4.2 s | **1.7× / 15× faster** |
 
 Accuracy matches scikit-learn to the third decimal, and DSML uses less peak memory in nearly every job.
-Against the specialised boosting libraries, LightGBM and XGBoost train 1.3–1.6× faster than DSML's
-histogram gradient boosting. DSML predicts about 2× faster than LightGBM and uses the least memory.
+Against the specialised boosting libraries, DSML's histogram gradient boosting trains 1.2–1.4× faster than
+LightGBM and XGBoost on this data (4.8–5.1 s vs 5.8–6.7 s for the classifier), with the same accuracy and the
+least memory.
 For data larger than RAM, `HistGradientBoosting*::fit_stream` trains from CSV or Parquet chunks. For
 multiple machines, `fit_distributed` shards rows and all-reduces one histogram per tree node.
 

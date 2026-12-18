@@ -141,6 +141,34 @@ struct PoolQueue<T, R> {
     work_ready: std::sync::Condvar,
     /// Signalled when a task finishes.
     task_done: std::sync::Condvar,
+    /// Tasks queued but not yet taken, readable without the lock (for spinning).
+    pending: std::sync::atomic::AtomicUsize,
+    /// Results not yet collected by the caller, readable without the lock.
+    finished: std::sync::atomic::AtomicUsize,
+    /// Workers blocked in `work_ready.wait`; only these need an OS wake-up.
+    sleepers: std::sync::atomic::AtomicUsize,
+    /// Whether the caller is blocked in `task_done.wait`.
+    caller_waiting: std::sync::atomic::AtomicBool,
+}
+
+/// Spin iterations before a thread blocks (roughly 0.1–0.3 ms, yielding the core
+/// every 256 iterations). This covers the gap between consecutive `run` calls in a
+/// tight loop without an OS wake-up, which under load can take far longer.
+const SPIN: usize = 1 << 12;
+
+/// Spin until `ready()` or the budget runs out; returns whether it became ready.
+fn spin_until(ready: impl Fn() -> bool) -> bool {
+    for i in 0..SPIN {
+        if ready() {
+            return true;
+        }
+        if i % 256 == 255 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    ready()
 }
 
 struct QueueState<T, R> {
@@ -168,13 +196,17 @@ impl<T: Send, R: Send> Pool<'_, T, R> {
             Some(q) if tasks.len() > 1 => q,
             _ => return tasks.into_iter().map(self.work).collect(),
         };
+        use std::sync::atomic::Ordering::SeqCst;
         let n = tasks.len();
         {
             let mut st = lock(&q.state);
             st.tasks.extend(tasks.into_iter().enumerate());
+            q.pending.fetch_add(n, SeqCst);
         }
-        // wake only as many workers as there are tasks beyond the caller's own
-        for _ in 0..(n - 1).min(self.threads - 1) {
+        // spinning workers pick the tasks up by themselves; wake only sleeping ones,
+        // and no more than there are tasks beyond the caller's own
+        let wake = (n - 1).min(q.sleepers.load(SeqCst));
+        for _ in 0..wake {
             q.work_ready.notify_one();
         }
         let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
@@ -183,6 +215,7 @@ impl<T: Send, R: Send> Pool<'_, T, R> {
         let mut st = lock(&q.state);
         loop {
             for (i, r) in st.results.drain(..) {
+                q.finished.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 received += 1;
                 match r {
                     Ok(v) => out[i] = Some(v),
@@ -193,12 +226,22 @@ impl<T: Send, R: Send> Pool<'_, T, R> {
                 break;
             }
             if let Some((i, t)) = st.tasks.pop_front() {
+                q.pending.fetch_sub(1, SeqCst);
                 drop(st);
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.work)(t)));
                 st = lock(&q.state);
                 st.results.push((i, r));
+                q.finished.fetch_add(1, SeqCst);
             } else {
-                st = q.task_done.wait(st).unwrap_or_else(|e| e.into_inner());
+                // the remaining tasks are running on workers: spin, then block
+                drop(st);
+                spin_until(|| q.finished.load(SeqCst) > 0);
+                st = lock(&q.state);
+                if st.results.is_empty() {
+                    q.caller_waiting.store(true, SeqCst);
+                    st = q.task_done.wait(st).unwrap_or_else(|e| e.into_inner());
+                    q.caller_waiting.store(false, SeqCst);
+                }
             }
         }
         drop(st);
@@ -261,24 +304,41 @@ where
         }),
         work_ready: std::sync::Condvar::new(),
         task_done: std::sync::Condvar::new(),
+        pending: std::sync::atomic::AtomicUsize::new(0),
+        finished: std::sync::atomic::AtomicUsize::new(0),
+        sleepers: std::sync::atomic::AtomicUsize::new(0),
+        caller_waiting: std::sync::atomic::AtomicBool::new(false),
     };
     let q = &queue;
     std::thread::scope(move |s| {
         let _close = CloseOnDrop(q);
         for _ in 1..threads {
             s.spawn(move || {
+                use std::sync::atomic::Ordering::SeqCst;
                 let mut st = lock(&q.state);
                 loop {
                     if let Some((i, t)) = st.tasks.pop_front() {
+                        q.pending.fetch_sub(1, SeqCst);
                         drop(st);
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(t)));
                         st = lock(&q.state);
                         st.results.push((i, r));
-                        q.task_done.notify_one();
+                        q.finished.fetch_add(1, SeqCst);
+                        if q.caller_waiting.load(SeqCst) {
+                            q.task_done.notify_one();
+                        }
                     } else if st.closed {
                         return;
                     } else {
-                        st = q.work_ready.wait(st).unwrap_or_else(|e| e.into_inner());
+                        // spin briefly for the next `run`, then block
+                        drop(st);
+                        spin_until(|| q.pending.load(SeqCst) > 0);
+                        st = lock(&q.state);
+                        if st.tasks.is_empty() && !st.closed {
+                            q.sleepers.fetch_add(1, SeqCst);
+                            st = q.work_ready.wait(st).unwrap_or_else(|e| e.into_inner());
+                            q.sleepers.fetch_sub(1, SeqCst);
+                        }
                     }
                 }
             });

@@ -37,6 +37,15 @@ All notable changes to this project are documented here. The format follows
   (whichever are installed).
 
 ### Changed
+* `HistGradientBoosting*` fits 1.6× faster at 1M rows and now trains faster than LightGBM and
+  XGBoost on dense data. The gains come from:
+  * `f32` partial histograms (merged in `f64`);
+  * software prefetch for sparse leaves;
+  * double-buffered row partitioning;
+  * lock-free in-place gradient and score updates.
+  Results stay deterministic and independent of the thread count.
+* `scoped_pool` workers spin briefly before sleeping, and OS wake-ups go only to sleeping workers.
+* `dsml_core::simd::prefetch`, a safe software-prefetch hint.
 * KNN brute-force search streams 2,048-row reference tiles per query chunk instead of
   materialising the whole distance matrix (~8× less memory).
 

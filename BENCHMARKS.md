@@ -93,8 +93,8 @@ At 200,000 rows DSML fitted it in 3.3 s and scikit-learn in 120.5 s.
 |---|---|---|---|---|---|---|
 | DecisionTreeClassifier | 8.68 | 45.41 | **5.2× faster** | 0.027 / 0.047 | 0.719 / 0.722 | 309 / 443 |
 | RandomForestClassifier (50 trees) | 25.67 | 70.80 | **2.8× faster** | 0.446 / 0.395 | 0.797 / 0.798 | 1066 / 1726 |
-| HistGradientBoostingClassifier | 8.14 | 8.85 | about equal | 0.102 / 0.185 | 0.813 / 0.812 | 315 / 373 |
-| HistGradientBoostingRegressor | 7.34 | 6.00 | 1.2× slower | 0.104 / 0.173 | 0.965 / 0.965 | 309 / 360 |
+| HistGradientBoostingClassifier | 5.13 | 9.04 | **1.8× faster** | 0.113 / 0.182 | 0.813 / 0.812 | 309 / 371 |
+| HistGradientBoostingRegressor | 4.25 | 5.62 | **1.3× faster** | 0.100 / 0.178 | 0.965 / 0.965 | 309 / 359 |
 | RandomForestRegressor (20 trees) | 22.42 | 96.48 | **4.3× faster** | 0.112 / 0.115 | 0.910 / 0.910 | 639 / 889 |
 | LinearSVC | 0.29 | 1.71 | **5.9× faster** | 0.011 / 0.005 | 0.786 / 0.786 | 309 / 746 |
 | LogisticRegression | 1.12 | 0.65 | 1.7× slower | 0.015 / 0.004 | 0.786 / 0.786 | 309 / 338 |
@@ -121,26 +121,42 @@ Large f64 GEMM went from 74 to 141 GFLOP/s, and f32 from 40 to 256 GFLOP/s.
 
 ### Gradient boosting against LightGBM and XGBoost
 
-Same 1M-row data and comparable settings: 100 trees, 31 leaves, learning rate 0.1, histogram method,
-all cores. Versions: LightGBM 4.7.0, XGBoost 3.4.1, scikit-learn 1.10.0.
+Same 1M-row data and comparable settings: 100 trees, 31 leaves, learning rate 0.1, histogram method, all
+cores. DSML was built in `release`. Versions: LightGBM 4.7.0, XGBoost 3.4.1, scikit-learn 1.10.0.
+Measured on 2026-12-18 on a quiet machine.
 
 | model | library | fit (s) | predict 100k rows (s) | score | peak MB |
 |---|---|---|---|---|---|
-| HistGradientBoostingClassifier | DSML | 8.51 | 0.095 | 0.8127 | **315** |
-| | scikit-learn | 8.69 | 0.173 | 0.8124 | 371 |
-| | LightGBM | 6.65 | 0.245 | 0.8128 | 395 |
-| | XGBoost | 6.75 | 0.087 | 0.8123 | 407 |
-| HistGradientBoostingRegressor | DSML | 7.69 | 0.097 | 0.9650 | **309** |
-| | scikit-learn | 6.15 | 0.187 | 0.9653 | 355 |
-| | LightGBM | 5.63 | 0.217 | 0.9659 | 388 |
-| | XGBoost | 5.64 | 0.085 | 0.9671 | 408 |
+| HistGradientBoostingClassifier | **DSML** | **5.13** | 0.113 | 0.8127 | **309** |
+| | scikit-learn | 9.04 | 0.182 | 0.8124 | 371 |
+| | LightGBM | 6.69 | 0.235 | 0.8128 | 396 |
+| | XGBoost | 5.82 | 0.082 | 0.8123 | 408 |
+| HistGradientBoostingRegressor | **DSML** | **4.25** | 0.100 | 0.9650 | **309** |
+| | scikit-learn | 5.62 | 0.178 | 0.9653 | 359 |
+| | LightGBM | 5.46 | 0.200 | 0.9659 | 388 |
+| | XGBoost | 6.11 | 0.078 | 0.9671 | 408 |
 
-In a second run with DSML built in `release` (LTO), DSML took 9.3 s / 8.0 s, LightGBM 6.1 s / 4.9 s and
-XGBoost 5.7 s / 5.7 s. Conclusions:
-* **Training:** LightGBM and XGBoost train 1.3–1.6× faster than DSML.
-* **Prediction:** DSML predicts about 2× faster than LightGBM and about as fast as XGBoost.
+A repeat run gave the following fit times:
+
+| model | DSML (s) | scikit-learn (s) | LightGBM (s) | XGBoost (s) |
+|---|---|---|---|---|
+| HistGradientBoostingClassifier | 4.83 | 8.50 | 6.18 | 6.30 |
+| HistGradientBoostingRegressor | 4.01 | 5.78 | 5.49 | 5.78 |
+
+Conclusions:
+* **Training:** DSML is the fastest of the four on this dense data, 1.2–1.4× faster than LightGBM and XGBoost.
+  Before this round of optimisation DSML took 8.1 s and 7.1 s, and was the slowest.
+* **Prediction:** DSML is about 2× faster than LightGBM; XGBoost is fastest.
 * **Memory:** DSML uses the least.
 * **Accuracy:** all four agree to the third decimal.
+
+This benchmark does not exercise LightGBM's strengths on sparse, one-hot or categorical data (exclusive feature
+bundling, native categorical splits). The training speed-up came from these changes:
+* `f32` partial histograms (one vector add per update);
+* software prefetch for sparse leaves;
+* double-buffered row partitioning;
+* lock-free in-place updates of gradients and scores;
+* a worker pool that spins briefly instead of sleeping between rounds.
 
 For data that does not fit in memory as `f64`, `HistGradientBoosting*::fit_stream` trains from re-openable
 chunk iterators and keeps 1 byte per cell. `fit_distributed` trains on row shards across processes or
