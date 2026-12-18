@@ -24,6 +24,12 @@ pub const EDGE_SAMPLE: usize = 200_000;
 #[derive(Clone, Debug, PartialEq, Default, dsml_derive::State)]
 pub struct Binner {
     pub edges: Vec<Vec<f64>>,
+    /// Per feature: whether it is categorical. A categorical feature with `m`
+    /// categories has edges `0.5, 1.5, …, m - 1.5`, so category `c` lands in bin `c`;
+    /// values that are not one of the training categories bin as [`MISSING`].
+    /// Empty means no categorical features.
+    #[state(default)]
+    pub categorical: Vec<bool>,
 }
 
 impl Binner {
@@ -69,7 +75,56 @@ impl Binner {
                 e
             }
         });
-        Binner { edges }
+        Binner {
+            edges,
+            categorical: vec![],
+        }
+    }
+
+    /// Like [`Binner::fit`], with the features flagged in `categorical` binned one bin
+    /// per category. Category values must be integers in `0..max_bins - 1` (NaN for
+    /// missing), as in scikit-learn.
+    pub fn fit_categorical(
+        x: &Matrix,
+        max_bins: usize,
+        categorical: &[bool],
+    ) -> dsml_core::Result<Self> {
+        let mut b = Binner::fit(x, max_bins);
+        if !categorical.iter().any(|&c| c) {
+            return Ok(b);
+        }
+        if categorical.len() != x.ncols() {
+            return Err(dsml_core::DsmlError::shape(
+                "categorical feature mask",
+                x.ncols(),
+                categorical.len(),
+            ));
+        }
+        let limit = max_bins.clamp(2, MAX_BINS) - 1;
+        for (f, _) in categorical.iter().enumerate().filter(|(_, &c)| c) {
+            let mut m = 0usize;
+            for i in 0..x.nrows() {
+                let v = x.get(i, f);
+                if v.is_nan() {
+                    continue;
+                }
+                if v < 0.0 || v.fract() != 0.0 || v >= limit as f64 {
+                    return Err(dsml_core::DsmlError::invalid(format!(
+                        "categorical feature {f}: value {v} is not an integer category in 0..{limit}"
+                    )));
+                }
+                m = m.max(v as usize + 1);
+            }
+            b.edges[f] = (0..m.saturating_sub(1)).map(|c| c as f64 + 0.5).collect();
+        }
+        b.categorical = categorical.to_vec();
+        Ok(b)
+    }
+
+    /// Whether feature `f` is categorical.
+    #[inline]
+    pub fn is_categorical(&self, f: usize) -> bool {
+        self.categorical.get(f).copied().unwrap_or(false)
     }
 
     /// Number of non-missing bins of feature `f`.
@@ -81,6 +136,14 @@ impl Binner {
     pub fn bin(&self, f: usize, v: f64) -> u8 {
         if v.is_nan() {
             return MISSING;
+        }
+        if self.is_categorical(f) {
+            let m = self.edges[f].len() + 1;
+            return if v >= 0.0 && v.fract() == 0.0 && v < m as f64 {
+                v as u8
+            } else {
+                MISSING
+            };
         }
         self.edges[f].partition_point(|e| *e < v) as u8
     }

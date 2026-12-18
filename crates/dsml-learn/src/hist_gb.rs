@@ -33,6 +33,29 @@ pub struct HNode {
     pub right: usize,
     pub value: f64,
     pub leaf: bool,
+    /// Categorical split: bitset (4 words) of the category bins sent left. Empty for
+    /// numeric splits (`bin <= bin_threshold` goes left) and leaves.
+    #[state(default)]
+    pub cat_left: Vec<u64>,
+}
+
+impl HNode {
+    /// Whether a bin (possibly [`MISSING`]) goes left at this split node.
+    #[inline]
+    fn bin_left(&self, b: u8) -> bool {
+        if b == MISSING {
+            self.missing_left
+        } else if self.cat_left.is_empty() {
+            b as u16 <= self.bin_threshold
+        } else {
+            bit(&self.cat_left, b)
+        }
+    }
+}
+
+#[inline]
+fn bit(words: &[u64], b: u8) -> bool {
+    (words[b as usize >> 6] >> (b & 63)) & 1 == 1
 }
 
 /// A fitted histogram tree.
@@ -49,13 +72,11 @@ impl HTree {
             if n.leaf {
                 return n.value;
             }
-            let b = bins[n.feature];
-            let go_left = if b == MISSING {
-                n.missing_left
+            i = if n.bin_left(bins[n.feature]) {
+                n.left
             } else {
-                b as u16 <= n.bin_threshold
+                n.right
             };
-            i = if go_left { n.left } else { n.right };
         }
     }
     /// Predict row `i` of column-major binned data.
@@ -67,13 +88,11 @@ impl HTree {
             if n.leaf {
                 return n.value;
             }
-            let b = cols[n.feature][i];
-            let go_left = if b == MISSING {
-                n.missing_left
+            j = if n.bin_left(cols[n.feature][i]) {
+                n.left
             } else {
-                b as u16 <= n.bin_threshold
+                n.right
             };
-            j = if go_left { n.left } else { n.right };
         }
     }
 }
@@ -84,6 +103,8 @@ impl HTree {
 /// follows the learned missing direction — exactly the binned decision.
 struct FlatForest {
     nodes: Vec<FlatNode>,
+    /// Categorical splits: (left bitset, number of categories), indexed by `FlatNode::cat`.
+    cats: Vec<([u64; 4], usize)>,
     /// Root index of each tree, in boosting order (iteration-major, then output).
     roots: Vec<u32>,
 }
@@ -97,12 +118,15 @@ struct FlatNode {
     right: u32,
     leaf: bool,
     missing_left: bool,
+    /// Index into `FlatForest::cats`, or `u32::MAX` for a numeric split.
+    cat: u32,
 }
 
 impl FlatForest {
     fn new(trees: &[Vec<HTree>], binner: &Binner) -> Self {
         let mut nodes = Vec::new();
         let mut roots = Vec::new();
+        let mut cats = Vec::new();
         for t in trees.iter().flatten() {
             let base = nodes.len() as u32;
             roots.push(base);
@@ -115,7 +139,16 @@ impl FlatForest {
                         .copied()
                         .unwrap_or(f64::INFINITY)
                 };
+                let cat = if n.leaf || n.cat_left.is_empty() {
+                    u32::MAX
+                } else {
+                    let mut w = [0u64; 4];
+                    w.copy_from_slice(&n.cat_left);
+                    cats.push((w, binner.edges[n.feature].len() + 1));
+                    (cats.len() - 1) as u32
+                };
                 nodes.push(FlatNode {
+                    cat,
                     thr,
                     feature: n.feature as u32,
                     left: base + n.left as u32,
@@ -125,7 +158,7 @@ impl FlatForest {
                 });
             }
         }
-        FlatForest { nodes, roots }
+        FlatForest { nodes, roots, cats }
     }
 
     #[inline]
@@ -137,7 +170,15 @@ impl FlatForest {
                 return n.thr;
             }
             let v = row[n.feature as usize];
-            let left = if v.is_nan() {
+            let left = if n.cat != u32::MAX {
+                // same rule as `Binner::bin` for categorical features
+                let (words, m) = &self.cats[n.cat as usize];
+                if v >= 0.0 && v.fract() == 0.0 && v < *m as f64 {
+                    bit(words, v as u8)
+                } else {
+                    n.missing_left
+                }
+            } else if v.is_nan() {
                 n.missing_left
             } else {
                 v <= n.thr
@@ -291,7 +332,21 @@ struct SplitInfo {
     gl: f64,
     hl: f64,
     nl: f64,
+    /// Categorical split: bitset of the bins sent left.
+    cat: Option<[u64; 4]>,
 }
+
+/// Per-leaf constraints on split search.
+struct NodeCons<'a> {
+    /// Bounds on the (unscaled) leaf value from monotonic constraints.
+    lo: f64,
+    hi: f64,
+    /// Features allowed by interaction constraints (`None` = all).
+    allowed: Option<&'a [bool]>,
+}
+
+/// Smoothing added to the hessian sum when ordering categories (LightGBM `cat_smooth`).
+const CAT_SMOOTH: f64 = 10.0;
 
 fn best_split(
     hist: &Hist,
@@ -300,33 +355,79 @@ fn best_split(
     ht: f64,
     n: f64,
     p: &GrowParams,
+    cons: &NodeCons<'_>,
 ) -> Option<SplitInfo> {
-    let score = |g: f64, h: f64| g * g / (h + p.l2);
+    let value = |g: f64, h: f64| (-g / (h + p.l2)).clamp(cons.lo, cons.hi);
+    // loss reduction of a leaf with sums (g, h) at its (constrained) optimal value;
+    // equals g² / (h + λ) when unconstrained
+    let score = |g: f64, h: f64| {
+        let w = value(g, h);
+        -(2.0 * g * w + (h + p.l2) * w * w)
+    };
     let parent = score(gt, ht);
     let msl = p.min_samples_leaf as f64;
     let mut best: Option<SplitInfo> = None;
+    let mut order: Vec<(f64, usize)> = Vec::new();
     for (f, &nb) in nbins.iter().enumerate() {
+        if cons.allowed.is_some_and(|a| !a[f]) {
+            continue;
+        }
         let hf = hist.feature(f);
         let miss = hf[MISSING as usize];
+        let mono = p.monotonic.get(f).copied().unwrap_or(0);
+        let is_cat = p.categorical.get(f).copied().unwrap_or(false);
+        // bins in scan order: ascending for numeric features; for categorical ones the
+        // non-empty categories sorted by gradient / hessian, so a prefix is a subset
+        order.clear();
+        if is_cat {
+            order.extend(
+                hf.iter()
+                    .enumerate()
+                    .take(nb)
+                    .filter(|(_, e)| e[2] > 0.0)
+                    .map(|(b, e)| (e[0] / (e[1] + CAT_SMOOTH), b)),
+            );
+            order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        }
+        let steps = if is_cat {
+            order.len().saturating_sub(1)
+        } else {
+            nb.saturating_sub(1)
+        };
         for missing_left in [false, true] {
             let (mut gl, mut hl, mut nl) = if missing_left {
                 (miss[0], miss[1], miss[2])
             } else {
                 (0.0, 0.0, 0.0)
             };
-            for (b, e) in hf.iter().enumerate().take(nb.saturating_sub(1)) {
+            for j in 0..steps {
+                let b = if is_cat { order[j].1 } else { j };
+                let e = hf[b];
                 gl += e[0];
                 hl += e[1];
                 nl += e[2];
-                if e[2] == 0.0 && !(missing_left && b == 0) {
+                if !is_cat && e[2] == 0.0 && !(missing_left && j == 0) {
                     continue; // same partition as the previous bin
                 }
                 let nr = n - nl;
                 if nl < msl || nr < msl {
                     continue;
                 }
+                if mono != 0 && !is_cat {
+                    let (wl, wr) = (value(gl, hl), value(gt - gl, ht - hl));
+                    if (mono > 0 && wl > wr) || (mono < 0 && wl < wr) {
+                        continue;
+                    }
+                }
                 let gain = score(gl, hl) + score(gt - gl, ht - hl) - parent;
                 if gain > best.as_ref().map(|s| s.gain).unwrap_or(1e-12) {
+                    let cat = is_cat.then(|| {
+                        let mut w = [0u64; 4];
+                        for &(_, c) in &order[..=j] {
+                            w[c >> 6] |= 1 << (c & 63);
+                        }
+                        w
+                    });
                     best = Some(SplitInfo {
                         gain,
                         feature: f,
@@ -335,6 +436,7 @@ fn best_split(
                         gl,
                         hl,
                         nl,
+                        cat,
                     });
                 }
             }
@@ -349,7 +451,11 @@ fn best_split(
 /// Whether a row with bin `b` goes left under split `s` (branch-free).
 #[inline]
 fn goes_left(b: u8, s: &SplitInfo) -> bool {
-    (b != MISSING && b <= s.bin) | (b == MISSING && s.missing_left)
+    match &s.cat {
+        None => (b != MISSING && b <= s.bin) | (b == MISSING && s.missing_left),
+        // bit 255 (MISSING) is never set
+        Some(w) => bit(w, b) | (b == MISSING && s.missing_left),
+    }
 }
 
 /// Number of rows of `rows` that go left under `s`.
@@ -445,6 +551,8 @@ struct Prepared {
     cv: Vec<usize>,
     classes: Vec<f64>,
     n_features: usize,
+    /// Query-group row offsets (ranking only; empty otherwise).
+    groups: Vec<usize>,
 }
 
 struct GrowParams {
@@ -453,6 +561,202 @@ struct GrowParams {
     min_samples_leaf: usize,
     l2: f64,
     lr: f64,
+    /// Per feature: +1 increasing, -1 decreasing, 0 free (empty = none).
+    monotonic: Vec<i8>,
+    /// Per feature: categorical (empty = none).
+    categorical: Vec<bool>,
+    /// Interaction-constraint groups, every feature in at least one (empty = none).
+    groups: Vec<Vec<usize>>,
+}
+
+/// Training objective.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loss {
+    LogLoss,
+    Squared,
+    Absolute,
+    Quantile(f64),
+    Poisson,
+    Gamma,
+    Tweedie(f64),
+    LambdaRank,
+}
+
+impl Loss {
+    fn parse(name: &str, quantile: f64, power: f64, classifier: bool) -> Result<Loss> {
+        let l = match (classifier, name) {
+            (true, "" | "log_loss") => Loss::LogLoss,
+            (false, "" | "squared_error") => Loss::Squared,
+            (false, "absolute_error") => Loss::Absolute,
+            (false, "quantile") => {
+                if !(quantile > 0.0 && quantile < 1.0) {
+                    return Err(DsmlError::param("quantile", "must be in (0, 1)"));
+                }
+                Loss::Quantile(quantile)
+            }
+            (false, "poisson") => Loss::Poisson,
+            (false, "gamma") => Loss::Gamma,
+            (false, "tweedie") => {
+                if !(1.0..=2.0).contains(&power) || power == 1.0 || power == 2.0 {
+                    return Err(DsmlError::param(
+                        "tweedie_power",
+                        "must be in (1, 2); use loss = poisson or gamma for 1 or 2",
+                    ));
+                }
+                Loss::Tweedie(power)
+            }
+            (false, "lambdarank") => Loss::LambdaRank,
+            _ => {
+                return Err(DsmlError::param(
+                    "loss",
+                    if classifier {
+                        "classifiers support log_loss"
+                    } else {
+                        "one of squared_error, absolute_error, quantile, poisson, gamma, tweedie, lambdarank"
+                    },
+                ))
+            }
+        };
+        Ok(l)
+    }
+    /// Constant hessian (1): histograms then need no hessian pass.
+    fn const_hess(self) -> bool {
+        matches!(self, Loss::Squared | Loss::Absolute | Loss::Quantile(_))
+    }
+    /// Raw scores are log-means (predictions are `exp(raw)`).
+    fn log_link(self) -> bool {
+        matches!(self, Loss::Poisson | Loss::Gamma | Loss::Tweedie(_))
+    }
+    /// Quantile that leaf values are re-fitted to after each tree (LightGBM-style leaf
+    /// renewal), for losses whose gradient carries no magnitude.
+    fn renew_quantile(self) -> Option<f64> {
+        match self {
+            Loss::Absolute => Some(0.5),
+            Loss::Quantile(a) => Some(a),
+            _ => None,
+        }
+    }
+    /// Gradient and hessian of a regression loss at raw score `f`.
+    #[inline]
+    fn grad(self, y: f64, f: f64) -> (f64, f64) {
+        match self {
+            Loss::Squared => (f - y, 1.0),
+            Loss::Absolute => ((f - y).signum() * f64::from(u8::from(f != y)), 1.0),
+            Loss::Quantile(a) => (if y > f { -a } else { 1.0 - a }, 1.0),
+            Loss::Poisson => {
+                let mu = f.exp();
+                (mu - y, mu.max(1e-16))
+            }
+            Loss::Gamma => {
+                let t = y * (-f).exp();
+                (1.0 - t, t.max(1e-16))
+            }
+            Loss::Tweedie(p) => {
+                let (a, b) = (((1.0 - p) * f).exp(), ((2.0 - p) * f).exp());
+                (-y * a + b, (-y * (1.0 - p) * a + (2.0 - p) * b).max(1e-16))
+            }
+            Loss::LogLoss | Loss::LambdaRank => unreachable!("not a pointwise regression loss"),
+        }
+    }
+    /// Pointwise loss (up to constants) for early stopping.
+    fn loss(self, y: f64, f: f64) -> f64 {
+        match self {
+            Loss::Squared => (f - y).powi(2),
+            Loss::Absolute => (f - y).abs(),
+            Loss::Quantile(a) => {
+                let d = y - f;
+                if d >= 0.0 {
+                    a * d
+                } else {
+                    (a - 1.0) * d
+                }
+            }
+            Loss::Poisson => f.exp() - y * f,
+            Loss::Gamma => y * (-f).exp() + f,
+            Loss::Tweedie(p) => {
+                -y * ((1.0 - p) * f).exp() / (1.0 - p) + ((2.0 - p) * f).exp() / (2.0 - p)
+            }
+            Loss::LogLoss | Loss::LambdaRank => 0.0,
+        }
+    }
+    /// Check the targets are in the loss's domain.
+    fn check_targets(self, y: &[f64]) -> Result<()> {
+        let bad = match self {
+            Loss::Poisson | Loss::Tweedie(_) => {
+                y.iter().any(|&v| v < 0.0) || y.iter().all(|&v| v == 0.0)
+            }
+            Loss::Gamma => y.iter().any(|&v| v <= 0.0),
+            Loss::LambdaRank => y
+                .iter()
+                .any(|&v| !(0.0..=31.0).contains(&v) || v.fract() != 0.0),
+            _ => false,
+        };
+        if bad {
+            return Err(DsmlError::invalid(match self {
+                Loss::Gamma => "gamma loss needs strictly positive targets",
+                Loss::LambdaRank => "lambdarank needs integer relevance labels in 0..=31",
+                _ => "poisson / tweedie loss needs non-negative targets that are not all zero",
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// `a`-quantile of `v` (linear interpolation), reordering `v`; O(len).
+fn quantile_select(v: &mut [f64], a: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let pos = a * (v.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let len = v.len();
+    let (_, &mut x, rest) = v.select_nth_unstable_by(lo, f64::total_cmp);
+    if lo + 1 >= len || pos == lo as f64 {
+        return x;
+    }
+    let y = rest.iter().copied().fold(f64::INFINITY, f64::min);
+    x + (pos - lo as f64) * (y - x)
+}
+
+/// LambdaMART gradients of one query group (NDCG, σ = 1), accumulated into `g`, `h`.
+fn lambdarank_group(y: &[f64], f: &[f64], g: &mut [f64], h: &mut [f64]) {
+    let m = y.len();
+    g.iter_mut().for_each(|v| *v = 0.0);
+    h.iter_mut().for_each(|v| *v = 0.0);
+    let gain = |l: f64| l.exp2() - 1.0;
+    let disc = |r: usize| 1.0 / ((r + 2) as f64).log2();
+    let mut ideal: Vec<f64> = y.to_vec();
+    ideal.sort_by(|a, b| b.total_cmp(a));
+    let max_dcg: f64 = ideal
+        .iter()
+        .enumerate()
+        .map(|(r, &l)| gain(l) * disc(r))
+        .sum();
+    if max_dcg <= 0.0 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| f[b].total_cmp(&f[a]).then(a.cmp(&b)));
+    let mut rank = vec![0; m];
+    for (r, &i) in order.iter().enumerate() {
+        rank[i] = r;
+    }
+    for i in 0..m {
+        for j in 0..m {
+            if y[i] <= y[j] {
+                continue;
+            }
+            let delta =
+                (gain(y[i]) - gain(y[j])).abs() * (disc(rank[i]) - disc(rank[j])).abs() / max_dcg;
+            let rho = 1.0 / (1.0 + (f[i] - f[j]).exp());
+            g[i] -= rho * delta;
+            g[j] += rho * delta;
+            let hh = rho * (1.0 - rho) * delta;
+            h[i] += hh;
+            h[j] += hh;
+        }
+    }
+    h.iter_mut().for_each(|v| *v = v.max(1e-16));
 }
 
 /// Per-fit state shared with the pool workers. Every element is written by at most
@@ -474,6 +778,8 @@ struct Shared {
 
 /// Units of parallel work, run by the fit's persistent [`scoped_pool`] workers.
 enum Task {
+    /// LambdaMART gradients of query groups `g0..g1`.
+    RankGrad { g0: usize, g1: usize },
     /// Histogram of `rows[buf][lo..hi]` for features `f0..f1`.
     Hist {
         buf: usize,
@@ -541,6 +847,9 @@ struct Ctx<'a> {
     k: usize,
     enc: &'a [usize],
     y: &'a [f64],
+    loss: Loss,
+    /// Query-group row offsets (ranking only).
+    groups: &'a [usize],
 }
 
 impl Ctx<'_> {
@@ -623,10 +932,27 @@ impl Ctx<'_> {
                         st(&sh.g[i], p - yi);
                         st(&sh.h[i], (p * (1.0 - p)).max(1e-16));
                     } else {
-                        st(&sh.g[i], ld(&sh.fs[i]) - self.y[i]);
+                        let (g, h) = self.loss.grad(self.y[i], ld(&sh.fs[i]));
+                        st(&sh.g[i], g);
                         if !self.const_hess {
-                            st(&sh.h[i], 1.0);
+                            st(&sh.h[i], h);
                         }
+                    }
+                }
+                Out::Done
+            }
+            Task::RankGrad { g0, g1 } => {
+                let (mut f, mut g, mut h) = (vec![], vec![], vec![]);
+                for q in g0..g1 {
+                    let (a, b) = (self.groups[q], self.groups[q + 1]);
+                    f.clear();
+                    f.extend(sh.fs[a..b].iter().map(ld));
+                    g.resize(b - a, 0.0);
+                    h.resize(b - a, 0.0);
+                    lambdarank_group(&self.y[a..b], &f, &mut g, &mut h);
+                    for (j, i) in (a..b).enumerate() {
+                        st(&sh.g[i], g[j]);
+                        st(&sh.h[i], h[j]);
                     }
                 }
                 Out::Done
@@ -797,7 +1123,7 @@ fn grow_tree(
     n_rows: usize,
     p: &GrowParams,
     red: &mut Reducer<'_>,
-) -> (HTree, Vec<(usize, usize, usize, f64)>) {
+) -> (HTree, Vec<(usize, usize, usize, usize, f64)>) {
     struct Leaf {
         node: usize,
         /// Row buffer holding this leaf's rows.
@@ -811,8 +1137,32 @@ fn grow_tree(
         h: f64,
         depth: usize,
         split: Option<SplitInfo>,
+        /// Monotonic-constraint bounds on the unscaled leaf value.
+        lo: f64,
+        hi: f64,
+        /// Interaction groups still usable below this leaf, and the features they allow.
+        active: Option<Vec<bool>>,
+        allowed: Option<Vec<bool>>,
     }
-    let leaf_value = |gs: f64, hs: f64| -p.lr * gs / (hs + p.l2);
+    let raw_value = |gs: f64, hs: f64, lo: f64, hi: f64| (-gs / (hs + p.l2)).clamp(lo, hi);
+    let leaf_value = |gs: f64, hs: f64, lo: f64, hi: f64| p.lr * raw_value(gs, hs, lo, hi);
+    let allowed_of = |active: &[bool]| {
+        let mut a = vec![false; ctx.nbins.len()];
+        for (grp, _) in p.groups.iter().zip(active).filter(|(_, &on)| on) {
+            for &f in grp {
+                a[f] = true;
+            }
+        }
+        a
+    };
+    let find = |l: &Leaf| {
+        let cons = NodeCons {
+            lo: l.lo,
+            hi: l.hi,
+            allowed: l.allowed.as_deref(),
+        };
+        best_split(&l.hist, ctx.nbins, l.g, l.h, l.count, p, &cons)
+    };
     let new_leaf = |value: f64| HNode {
         feature: 0,
         bin_threshold: 0,
@@ -821,6 +1171,7 @@ fn grow_tree(
         right: 0,
         value,
         leaf: true,
+        cat_left: vec![],
     };
     let hist = build_hist(pool, ctx, 0, 0, n_rows, red);
     // root sums from the first feature's histogram (every row lands in one slot)
@@ -831,7 +1182,12 @@ fn grow_tree(
             (a + e[0], b + e[1], c + e[2])
         });
     let mut tree = HTree {
-        nodes: vec![new_leaf(leaf_value(gt, ht))],
+        nodes: vec![new_leaf(leaf_value(
+            gt,
+            ht,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ))],
     };
     let can_split = |l: &Leaf| {
         p.max_depth.map(|m| l.depth < m).unwrap_or(true)
@@ -848,9 +1204,18 @@ fn grow_tree(
         h: ht,
         depth: 0,
         split: None,
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+        active: None,
+        allowed: None,
     };
+    if !p.groups.is_empty() {
+        let active = vec![true; p.groups.len()];
+        root.allowed = Some(allowed_of(&active));
+        root.active = Some(active);
+    }
     if can_split(&root) {
-        root.split = best_split(&root.hist, ctx.nbins, gt, ht, nt, p);
+        root.split = find(&root);
     }
     let mut leaves = vec![root];
     let mut n_leaves = 1;
@@ -883,20 +1248,43 @@ fn grow_tree(
         } else {
             (large_hist, small_hist)
         };
+        // monotonic constraint: children's values stay on their side of the midpoint
+        let ((llo, lhi), (rlo, rhi)) = match p.monotonic.get(s.feature).copied().unwrap_or(0) {
+            m if m != 0 && s.cat.is_none() => {
+                let mid = (raw_value(lg, lh, leaf.lo, leaf.hi)
+                    + raw_value(rg, rh, leaf.lo, leaf.hi))
+                    / 2.0;
+                if m > 0 {
+                    ((leaf.lo, mid), (mid, leaf.hi))
+                } else {
+                    ((mid, leaf.hi), (leaf.lo, mid))
+                }
+            }
+            _ => ((leaf.lo, leaf.hi), (leaf.lo, leaf.hi)),
+        };
+        // interaction constraints: keep only the groups that contain the split feature
+        let child_active = leaf.active.as_ref().map(|a| {
+            a.iter()
+                .zip(&p.groups)
+                .map(|(&on, grp)| on && grp.contains(&s.feature))
+                .collect::<Vec<bool>>()
+        });
+        let child_allowed = child_active.as_deref().map(allowed_of);
         let ln = tree.nodes.len();
-        tree.nodes.push(new_leaf(leaf_value(lg, lh)));
-        tree.nodes.push(new_leaf(leaf_value(rg, rh)));
+        tree.nodes.push(new_leaf(leaf_value(lg, lh, llo, lhi)));
+        tree.nodes.push(new_leaf(leaf_value(rg, rh, rlo, rhi)));
         let nd = &mut tree.nodes[leaf.node];
         nd.leaf = false;
         nd.feature = s.feature;
         nd.bin_threshold = s.bin as u16;
         nd.missing_left = s.missing_left;
+        nd.cat_left = s.cat.map(|w| w.to_vec()).unwrap_or_default();
         nd.left = ln;
         nd.right = ln + 1;
         n_leaves += 1;
-        for (node, (start, end), count, hist, gg, hh) in [
-            (ln, lr, ln_count, lhist, lg, lh),
-            (ln + 1, rr, rn_count, rhist, rg, rh),
+        for (node, (start, end), count, hist, gg, hh, (lo, hi)) in [
+            (ln, lr, ln_count, lhist, lg, lh, (llo, lhi)),
+            (ln + 1, rr, rn_count, rhist, rg, rh, (rlo, rhi)),
         ] {
             let mut l = Leaf {
                 node,
@@ -909,18 +1297,26 @@ fn grow_tree(
                 h: hh,
                 depth: leaf.depth + 1,
                 split: None,
+                lo,
+                hi,
+                active: child_active.clone(),
+                allowed: child_allowed.clone(),
             };
             if can_split(&l) {
-                l.split = best_split(&l.hist, ctx.nbins, gg, hh, count, p);
+                l.split = find(&l);
             }
             leaves.push(l);
         }
     }
     let ranges = leaves
         .iter()
-        .map(|l| (l.buf, l.start, l.end, tree.nodes[l.node].value))
+        .map(|l| (l.node, l.buf, l.start, l.end, tree.nodes[l.node].value))
         .collect();
     (tree, ranges)
+}
+
+fn binner_ref_is_cat(b: &Option<Binner>, f: usize) -> bool {
+    b.as_ref().is_some_and(|b| b.is_categorical(f))
 }
 
 macro_rules! hgb {
@@ -946,6 +1342,32 @@ macro_rules! hgb {
             /// the largest |gradient|, sample 10 % of the rest and up-weight them.
             #[state(default)]
             pub goss: bool,
+            /// Objective. Classifiers: `log_loss`. Regressors: `squared_error` (default),
+            /// `absolute_error`, `quantile` (see `quantile`), `poisson`, `gamma`,
+            /// `tweedie` (see `tweedie_power`) or `lambdarank` (with
+            /// [`fit_ranking`](Self::fit_ranking)). Empty means the default.
+            #[state(default)]
+            pub loss: String,
+            /// Target quantile for `loss = "quantile"`.
+            #[state(default)]
+            pub quantile: f64,
+            /// Tweedie variance power in (1, 2) for `loss = "tweedie"`.
+            #[state(default)]
+            pub tweedie_power: f64,
+            /// Per feature: +1 (prediction non-decreasing in it), -1 (non-increasing) or
+            /// 0. Empty means unconstrained. Not for multiclass classification.
+            #[state(default)]
+            pub monotonic_cst: Vec<i8>,
+            /// Groups of features allowed to interact: a branch only splits on features
+            /// sharing a group with every feature above it. Features in no group form a
+            /// group of their own. Empty means unconstrained.
+            #[state(default)]
+            pub interaction_cst: Vec<Vec<usize>>,
+            /// Indices of categorical features, split natively by category subsets.
+            /// Their values must be integer codes in `0..max_bins - 1` (NaN = missing);
+            /// unseen categories at prediction time follow the missing-value branch.
+            #[state(default)]
+            pub categorical_features: Vec<usize>,
             pub binner: Option<Binner>,
             /// iterations × trees-per-iteration
             pub trees: Vec<Vec<HTree>>,
@@ -955,10 +1377,10 @@ macro_rules! hgb {
         }
         impl Default for $ty {
             fn default() -> Self {
-                $ty { learning_rate: 0.1, max_iter: 100, max_leaf_nodes: 31, max_depth: None, min_samples_leaf: 20, l2_regularization: 0.0, max_bins: 255, early_stopping: false, n_iter_no_change: 10, validation_fraction: 0.1, random_state: Some(0), subsample: 1.0, goss: false, binner: None, trees: vec![], baseline: vec![], classes: vec![], n_features: None }
+                $ty { learning_rate: 0.1, max_iter: 100, max_leaf_nodes: 31, max_depth: None, min_samples_leaf: 20, l2_regularization: 0.0, max_bins: 255, early_stopping: false, n_iter_no_change: 10, validation_fraction: 0.1, random_state: Some(0), subsample: 1.0, goss: false, loss: String::new(), quantile: 0.5, tweedie_power: 1.5, monotonic_cst: vec![], interaction_cst: vec![], categorical_features: vec![], binner: None, trees: vec![], baseline: vec![], classes: vec![], n_features: None }
             }
         }
-        hyper_params!($ty, $name; learning_rate: f64, max_iter: usize, max_leaf_nodes: usize, max_depth: opt_usize, min_samples_leaf: usize, l2_regularization: f64, max_bins: usize, early_stopping: bool, n_iter_no_change: usize, validation_fraction: f64, random_state: opt_u64, subsample: f64, goss: bool);
+        hyper_params!($ty, $name; learning_rate: f64, max_iter: usize, max_leaf_nodes: usize, max_depth: opt_usize, min_samples_leaf: usize, l2_regularization: f64, max_bins: usize, early_stopping: bool, n_iter_no_change: usize, validation_fraction: f64, random_state: opt_u64, subsample: f64, goss: bool, loss: string, quantile: f64, tweedie_power: f64);
         impl $ty {
             fn check_params(&self) -> Result<f64> {
                 if self.max_bins < 2 || self.max_bins > 255 {
@@ -972,6 +1394,94 @@ macro_rules! hgb {
                     return Err(DsmlError::param("goss", "use either goss or subsample < 1, not both"));
                 }
                 Ok(subsample)
+            }
+
+            fn loss_fn(&self) -> Result<Loss> {
+                Loss::parse(&self.loss, self.quantile, self.tweedie_power, $classifier)
+            }
+
+            /// Categorical-feature mask for `d` features.
+            fn cat_mask(&self, d: usize) -> Result<Vec<bool>> {
+                let mut m = vec![false; d];
+                for &f in &self.categorical_features {
+                    if f >= d {
+                        return Err(DsmlError::param("categorical_features", format!("feature {f} out of range for {d} features")));
+                    }
+                    m[f] = true;
+                }
+                Ok(m)
+            }
+
+            /// Validated (monotonic, interaction groups) for `d` features and `k` outputs.
+            fn constraints(&self, d: usize, k: usize, categorical: &[bool], loss: Loss) -> Result<(Vec<i8>, Vec<Vec<usize>>)> {
+                let mono = self.monotonic_cst.clone();
+                if !mono.is_empty() {
+                    if mono.len() != d {
+                        return Err(DsmlError::param("monotonic_cst", format!("needs one entry per feature ({d})")));
+                    }
+                    if mono.iter().any(|&m| !(-1..=1).contains(&m)) {
+                        return Err(DsmlError::param("monotonic_cst", "entries must be -1, 0 or 1"));
+                    }
+                    if k > 1 && mono.iter().any(|&m| m != 0) {
+                        return Err(DsmlError::unsupported("monotonic_cst is not supported for multiclass classification"));
+                    }
+                    if mono.iter().zip(categorical).any(|(&m, &c)| m != 0 && c) {
+                        return Err(DsmlError::param("monotonic_cst", "categorical features cannot be monotonic"));
+                    }
+                    if loss.renew_quantile().is_some() && mono.iter().any(|&m| m != 0) {
+                        return Err(DsmlError::unsupported("monotonic_cst is not supported with absolute_error / quantile loss"));
+                    }
+                }
+                let mut groups = Vec::new();
+                if !self.interaction_cst.is_empty() {
+                    let mut listed = vec![false; d];
+                    for grp in &self.interaction_cst {
+                        if let Some(&f) = grp.iter().find(|&&f| f >= d) {
+                            return Err(DsmlError::param("interaction_cst", format!("feature {f} out of range for {d} features")));
+                        }
+                        for &f in grp {
+                            listed[f] = true;
+                        }
+                        groups.push(grp.clone());
+                    }
+                    groups.extend((0..d).filter(|&f| !listed[f]).map(|f| vec![f]));
+                }
+                Ok((mono, groups))
+            }
+
+            /// Learning to rank (LambdaMART, NDCG): rows of `x` come in query groups of
+            /// `group_sizes` consecutive rows; `y` holds integer relevance labels (0..=31).
+            /// Needs `loss = "lambdarank"`; `predict` then returns ranking scores.
+            pub fn fit_ranking(&mut self, x: &Matrix, y: &[f64], group_sizes: &[usize]) -> Result<()> {
+                if $classifier || self.loss_fn()? != Loss::LambdaRank {
+                    return Err(DsmlError::param("loss", "fit_ranking needs a regressor with loss = \"lambdarank\""));
+                }
+                check_xy_allow_nan(x, y)?;
+                self.check_params()?;
+                if self.early_stopping {
+                    return Err(DsmlError::unsupported("early stopping is not supported for ranking"));
+                }
+                if group_sizes.iter().sum::<usize>() != x.nrows() || group_sizes.contains(&0) {
+                    return Err(DsmlError::invalid("group_sizes must be positive and sum to the number of rows"));
+                }
+                let mut groups = vec![0];
+                for &g in group_sizes {
+                    groups.push(groups[groups.len() - 1] + g);
+                }
+                let binner = Binner::fit_categorical(x, self.max_bins, &self.cat_mask(x.ncols())?)?;
+                let prep = Prepared {
+                    binned: binner.transform(x),
+                    y: y.to_vec(),
+                    enc: vec![],
+                    binned_v: vec![],
+                    yv: vec![],
+                    cv: vec![],
+                    classes: vec![],
+                    n_features: x.ncols(),
+                    binner,
+                    groups,
+                };
+                self.train(prep, None)
             }
 
             /// Sorted (train, validation) row indices: a random `validation_fraction`
@@ -1029,7 +1539,7 @@ macro_rules! hgb {
                     y_all.extend_from_slice(&y);
                 }
                 let d = d.ok_or_else(|| DsmlError::invalid("fit_stream: the stream is empty"))?;
-                let binner = Binner::fit(&Matrix::from_vec(sample.len() / d, d, sample)?, self.max_bins);
+                let binner = Binner::fit_categorical(&Matrix::from_vec(sample.len() / d, d, sample)?, self.max_bins, &self.cat_mask(d)?)?;
                 let (classes, enc_all) = if $classifier {
                     let c = check_classification_targets(&y_all)?;
                     let e = encode_labels(&y_all, &c)?;
@@ -1071,6 +1581,7 @@ macro_rules! hgb {
                     classes,
                     n_features: d,
                     binner,
+                    groups: vec![],
                 };
                 self.train(prep, None)
             }
@@ -1098,6 +1609,10 @@ macro_rules! hgb {
                 if self.goss || (self.subsample != 0.0 && self.subsample < 1.0) {
                     return Err(DsmlError::unsupported("fit_distributed does not support row sampling"));
                 }
+                let loss = self.loss_fn()?;
+                if loss.renew_quantile().is_some() || loss == Loss::LambdaRank {
+                    return Err(DsmlError::unsupported("fit_distributed supports squared_error, poisson, gamma, tweedie and log_loss"));
+                }
                 if binner.edges.len() != x.ncols() {
                     return Err(DsmlError::shape("fit_distributed binner features", binner.edges.len(), x.ncols()));
                 }
@@ -1121,6 +1636,7 @@ macro_rules! hgb {
                     classes: if $classifier { classes.to_vec() } else { vec![] },
                     n_features: x.ncols(),
                     binner,
+                    groups: vec![],
                 };
                 self.train(prep, Some(reducer))
             }
@@ -1129,7 +1645,11 @@ macro_rules! hgb {
             /// over all workers.
             fn train(&mut self, prep: Prepared, mut red: Reducer<'_>) -> Result<()> {
                 let subsample = self.check_params()?;
-                let Prepared { binner, binned, y, enc, binned_v, yv, cv, classes, n_features } = prep;
+                let Prepared { binner, binned, y, enc, binned_v, yv, cv, classes, n_features, groups } = prep;
+                let loss = self.loss_fn()?;
+                if !$classifier {
+                    loss.check_targets(&y)?;
+                }
                 let mut rng = Rng::from_option(self.random_state).fork(1);
                 let n = y.len();
                 let nbins: Vec<usize> = (0..binned.len()).map(|f| binner.n_bins(f)).collect();
@@ -1155,7 +1675,12 @@ macro_rules! hgb {
                 self.baseline = if $classifier {
                     if k == 1 { let p = (stats[1] / total).clamp(1e-6, 1.0 - 1e-6); vec![(p / (1.0 - p)).ln()] } else { (0..k).map(|c| (stats[c] / total).max(1e-6).ln()).collect() }
                 } else {
-                    vec![stats[0] / total]
+                    vec![match loss {
+                        Loss::Squared => stats[0] / total,
+                        Loss::Absolute | Loss::Quantile(_) => quantile_select(&mut y.clone(), loss.renew_quantile().unwrap_or(0.5)),
+                        Loss::LambdaRank => 0.0,
+                        _ => (stats[0] / total).max(1e-12).ln(),
+                    }]
                 };
                 let va_len = yv.len();
                 let validating = if red.is_some() { self.early_stopping } else { va_len > 0 };
@@ -1163,8 +1688,10 @@ macro_rules! hgb {
                 self.binner = Some(binner);
                 self.trees.clear();
                 self.n_features = Some(n_features);
-                let gp = GrowParams { max_leaf_nodes: self.max_leaf_nodes.max(2), max_depth: self.max_depth, min_samples_leaf: self.min_samples_leaf.max(1), l2: self.l2_regularization.max(0.0) + 1e-12, lr: self.learning_rate };
-                let const_hess = !$classifier && !self.goss;
+                let categorical: Vec<bool> = (0..n_features).map(|f| binner_ref_is_cat(&self.binner, f)).collect();
+                let (monotonic, igroups) = self.constraints(n_features, k, &categorical, loss)?;
+                let gp = GrowParams { max_leaf_nodes: self.max_leaf_nodes.max(2), max_depth: self.max_depth, min_samples_leaf: self.min_samples_leaf.max(1), l2: self.l2_regularization.max(0.0) + 1e-12, lr: self.learning_rate, monotonic, categorical, groups: igroups };
+                let const_hess = !$classifier && loss.const_hess() && !self.goss;
                 if n > u32::MAX as usize {
                     return Err(DsmlError::resource("HistGradientBoosting supports at most 2^32 - 1 training rows per worker"));
                 }
@@ -1182,7 +1709,18 @@ macro_rules! hgb {
                         rowbins[i * d + f] = b;
                     }
                 }
-                let ctx = Ctx { binned: &binned, rowbins: &rowbins, nbins: &nbins, shared: &shared, classifier: $classifier, const_hess, k, enc: &enc, y: &y };
+                let ctx = Ctx { binned: &binned, rowbins: &rowbins, nbins: &nbins, shared: &shared, classifier: $classifier, const_hess, k, enc: &enc, y: &y, loss, groups: &groups };
+                // ranking: gradient tasks over whole query groups, ~GBLOCK rows each
+                let mut rank_tasks = vec![];
+                if loss == Loss::LambdaRank {
+                    let mut g0 = 0;
+                    for q in 1..groups.len() {
+                        if groups[q] - groups[g0] >= 16_384 || q == groups.len() - 1 {
+                            rank_tasks.push((g0, q));
+                            g0 = q;
+                        }
+                    }
+                }
                 let mut fv: Vec<f64> = (0..va_len * k).map(|j| self.baseline[j % k]).collect();
                 let (mut best, mut since) = (f64::INFINITY, 0usize);
                 const GBLOCK: usize = 16_384;
@@ -1196,7 +1734,11 @@ macro_rules! hgb {
                         }
                         let mut iter_trees = Vec::with_capacity(k);
                         for c in 0..k {
-                            pool.run(blocks(n).map(|(r0, r1)| Task::Grad { r0, r1, c }).collect());
+                            if loss == Loss::LambdaRank {
+                                pool.run(rank_tasks.iter().map(|&(g0, g1)| Task::RankGrad { g0, g1 }).collect());
+                            } else {
+                                pool.run(blocks(n).map(|(r0, r1)| Task::Grad { r0, r1, c }).collect());
+                            }
                             // row sampling: GOSS or uniform subsample
                             let sample: Option<Vec<usize>> = if goss {
                                 let gabs: Vec<f64> = shared.g.iter().map(|a| ld(a).abs()).collect();
@@ -1240,7 +1782,20 @@ macro_rules! hgb {
                                     n
                                 }
                             };
-                            let (t, ranges) = grow_tree(pool, &ctx, n_rows, &gp, &mut red);
+                            let (mut t, mut ranges) = grow_tree(pool, &ctx, n_rows, &gp, &mut red);
+                            if let Some(a) = loss.renew_quantile() {
+                                // leaf renewal: each leaf's value becomes the quantile of its residuals
+                                let lr = gp.lr;
+                                let vals = par_range(ranges.len(), default_threads(), |j| {
+                                    let (_, buf, s, e, _) = ranges[j];
+                                    let mut r: Vec<f64> = shared.rows[buf][s..e].iter().map(|i| { let i = i.load(Relaxed) as usize; y[i] - ld(&shared.fs[i]) }).collect();
+                                    lr * quantile_select(&mut r, a)
+                                });
+                                for (rg, v) in ranges.iter_mut().zip(vals) {
+                                    t.nodes[rg.0].value = v;
+                                    rg.4 = v;
+                                }
+                            }
                             let t = if n_rows < n {
                                 // rows outside the sample: traverse the tree on binned columns
                                 let ta = Arc::new(t);
@@ -1249,7 +1804,7 @@ macro_rules! hgb {
                             } else {
                                 // every row's leaf is known from the leaf row ranges
                                 let mut tasks = vec![];
-                                for (buf, s, e, v) in ranges {
+                                for (_, buf, s, e, v) in ranges {
                                     for lo in (s..e).step_by(GBLOCK) {
                                         tasks.push(Task::AddLeaf { buf, lo, hi: (lo + GBLOCK).min(e), v, c });
                                     }
@@ -1269,7 +1824,7 @@ macro_rules! hgb {
                             let local = if $classifier {
                                 fv.chunks(k).zip(&cv).map(|(f, &ci)| if k == 1 { let p = dsml_numerical::special::sigmoid(f[0]).clamp(1e-15, 1.0 - 1e-15); if ci == 1 { -p.ln() } else { -(1.0 - p).ln() } } else { dsml_numerical::special::logsumexp(f) - f[ci] }).sum::<f64>()
                             } else {
-                                fv.iter().zip(&yv).map(|(f, y)| (f - y).powi(2)).sum::<f64>()
+                                fv.iter().zip(&yv).map(|(f, y)| loss.loss(*y, *f)).sum::<f64>()
                             };
                             // validation loss over every worker's held-out rows
                             let mut lv = [local, va_len as f64];
@@ -1337,7 +1892,10 @@ macro_rules! hgb {
                 let (tr, va) = self.validation_split(x_all.nrows());
                 let x_sel;
                 let x: &Matrix = if va.is_empty() { x_all } else { x_sel = x_all.select_rows(&tr); &x_sel };
-                let binner = Binner::fit(x, self.max_bins);
+                if self.loss_fn()? == Loss::LambdaRank {
+                    return Err(DsmlError::param("loss", "lambdarank needs query groups: use fit_ranking"));
+                }
+                let binner = Binner::fit_categorical(x, self.max_bins, &self.cat_mask(x.ncols())?)?;
                 let prep = Prepared {
                     binned: binner.transform(x),
                     y: tr.iter().map(|&i| y_all[i]).collect(),
@@ -1349,6 +1907,7 @@ macro_rules! hgb {
                     classes,
                     n_features: x_all.ncols(),
                     binner,
+                    groups: vec![],
                 };
                 self.train(prep, None)
             }
@@ -1357,7 +1916,11 @@ macro_rules! hgb {
                 if $classifier {
                     return Ok(proba_to_labels(&self.predict_proba(x)?, &self.classes));
                 }
-                Ok(self.raw(x).col(0))
+                let raw = self.raw(x).col(0);
+                if self.loss_fn()?.log_link() {
+                    return Ok(raw.into_iter().map(f64::exp).collect());
+                }
+                Ok(raw)
             }
             fn predict_proba(&self, x: &Matrix) -> Result<Matrix> {
                 if !$classifier {
@@ -1579,5 +2142,247 @@ mod tests {
                 .fold(m.baseline[0], |acc, it| acc + it[0].predict_binned(&bins));
             assert_eq!(raw.get(r, 0), want, "row {r}");
         }
+    }
+
+    fn paths(t: &HTree, i: usize, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        let n = &t.nodes[i];
+        if n.leaf {
+            out.push(path.clone());
+            return;
+        }
+        path.push(n.feature);
+        paths(t, n.left, path, out);
+        paths(t, n.right, path, out);
+        path.pop();
+    }
+
+    #[test]
+    fn monotonic_and_interaction_constraints() {
+        let mut rng = Rng::new(3);
+        let x = Matrix::from_fn(3000, 4, |_, _| rng.uniform(-2.0, 2.0));
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| r[0] + (3.0 * r[0]).sin() + r[1] * r[2] + 0.3 * rng.normal())
+            .collect();
+        let mut m = HistGradientBoostingRegressor::new(60, 0.2);
+        m.monotonic_cst = vec![1, 0, 0, -1];
+        m.interaction_cst = vec![vec![0, 1], vec![2, 3]];
+        m.fit(&x, &y).unwrap();
+        // non-decreasing in feature 0 for fixed other features
+        for r in 0..20 {
+            let base = x.row(r).to_vec();
+            let grid = Matrix::from_fn(50, 4, |i, j| {
+                if j == 0 {
+                    -2.0 + 4.0 * i as f64 / 49.0
+                } else {
+                    base[j]
+                }
+            });
+            let p = m.predict(&grid).unwrap();
+            assert!(p.windows(2).all(|w| w[1] >= w[0] - 1e-12), "row {r}: {p:?}");
+            let grid3 = Matrix::from_fn(50, 4, |i, j| {
+                if j == 3 {
+                    -2.0 + 4.0 * i as f64 / 49.0
+                } else {
+                    base[j]
+                }
+            });
+            let p3 = m.predict(&grid3).unwrap();
+            assert!(p3.windows(2).all(|w| w[1] <= w[0] + 1e-12));
+        }
+        // every root-to-leaf path stays inside one interaction group
+        for it in &m.trees {
+            let mut out = vec![];
+            paths(&it[0], 0, &mut vec![], &mut out);
+            for p in out {
+                let ok =
+                    p.iter().all(|f| [0, 1].contains(f)) || p.iter().all(|f| [2, 3].contains(f));
+                assert!(ok, "path {p:?}");
+            }
+        }
+        let bad = HistGradientBoostingRegressor {
+            monotonic_cst: vec![1],
+            ..Default::default()
+        };
+        assert!(bad.clone().fit(&x, &y).is_err());
+    }
+
+    #[test]
+    fn native_categorical_splits() {
+        let mut rng = Rng::new(4);
+        let n = 4000;
+        let mut x = Matrix::from_fn(n, 2, |_, j| {
+            if j == 0 {
+                rng.gen_range(12) as f64
+            } else {
+                rng.normal()
+            }
+        });
+        for i in (0..n).step_by(37) {
+            x.set(i, 0, f64::NAN);
+        }
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| f64::from(u8::from([1.0, 4.0, 7.0, 10.0].contains(&r[0]))))
+            .collect();
+        // one split per tree: only a category-subset split can isolate {1, 4, 7, 10}
+        let mut cat = HistGradientBoostingClassifier::new(20, 0.5);
+        cat.max_leaf_nodes = 2;
+        cat.categorical_features = vec![0];
+        cat.fit(&x, &y).unwrap();
+        let mut num = cat.clone();
+        num.categorical_features = vec![];
+        num.fit(&x, &y).unwrap();
+        let acc = |m: &HistGradientBoostingClassifier| {
+            m.predict(&x)
+                .unwrap()
+                .iter()
+                .zip(&y)
+                .filter(|(a, b)| a == b)
+                .count() as f64
+                / n as f64
+        };
+        assert!(acc(&cat) > 0.99, "categorical {}", acc(&cat));
+        assert!(
+            acc(&num) < acc(&cat) - 0.05,
+            "numeric {} vs categorical {}",
+            acc(&num),
+            acc(&cat)
+        );
+        // flattened predictor agrees with the binned traversal, unseen categories included
+        let mut probe = x.select_rows(&(0..300).collect::<Vec<_>>());
+        probe.set(0, 0, 11.5);
+        probe.set(1, 0, 40.0);
+        probe.set(2, 0, -1.0);
+        let b = cat.binner.as_ref().unwrap();
+        let raw = cat.raw(&probe);
+        for r in 0..probe.nrows() {
+            let bins: Vec<u8> = probe
+                .row(r)
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| b.bin(j, v))
+                .collect();
+            let want = cat
+                .trees
+                .iter()
+                .fold(cat.baseline[0], |a, it| a + it[0].predict_binned(&bins));
+            assert_eq!(raw.get(r, 0), want, "row {r}");
+        }
+        // non-integer categories are rejected at fit time
+        let mut bad = x.clone();
+        bad.set(5, 0, 2.5);
+        assert!(cat.clone().fit(&bad, &y).is_err());
+    }
+
+    #[test]
+    fn quantile_absolute_poisson_losses() {
+        let mut rng = Rng::new(6);
+        let n = 6000;
+        let x = Matrix::from_fn(n, 3, |_, _| rng.uniform(-1.0, 1.0));
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| 2.0 * r[0] + rng.normal() * (1.0 + r[1].abs()))
+            .collect();
+        for (loss, a) in [
+            ("quantile", 0.9),
+            ("quantile", 0.2),
+            ("absolute_error", 0.5),
+        ] {
+            let mut m = HistGradientBoostingRegressor::new(80, 0.1);
+            m.loss = loss.into();
+            m.quantile = a;
+            m.fit(&x, &y).unwrap();
+            let p = m.predict(&x).unwrap();
+            let below = p.iter().zip(&y).filter(|(p, y)| y <= p).count() as f64 / n as f64;
+            assert!((below - a).abs() < 0.05, "{loss} {a}: coverage {below}");
+        }
+        // Poisson: counts with log-mean 0.5 + x0
+        let yc: Vec<f64> = x
+            .rows_iter()
+            .map(|r| {
+                let lam = (0.5 + r[0]).exp();
+                // Knuth sampling
+                let (l, mut k, mut p) = ((-lam).exp(), 0.0, 1.0);
+                loop {
+                    p *= rng.uniform(0.0, 1.0);
+                    if p <= l {
+                        break k;
+                    }
+                    k += 1.0;
+                }
+            })
+            .collect();
+        let mut m = HistGradientBoostingRegressor::new(100, 0.1);
+        m.loss = "poisson".into();
+        m.fit(&x, &yc).unwrap();
+        let p = m.predict(&x).unwrap();
+        assert!(p.iter().all(|&v| v > 0.0));
+        let err: f64 = x
+            .rows_iter()
+            .zip(&p)
+            .map(|(r, &v)| (v.ln() - (0.5 + r[0])).abs())
+            .sum::<f64>()
+            / n as f64;
+        assert!(err < 0.25, "mean |log error| {err}");
+        let (mp, my) = (
+            p.iter().sum::<f64>() / n as f64,
+            yc.iter().sum::<f64>() / n as f64,
+        );
+        assert!(
+            (mp / my - 1.0).abs() < 0.05,
+            "mean prediction {mp} vs mean target {my}"
+        );
+        let mut bad = m.clone();
+        assert!(
+            bad.fit(&x, &y).is_err(),
+            "negative targets must be rejected"
+        );
+    }
+
+    #[test]
+    fn lambdarank_learns_relevance() {
+        let mut rng = Rng::new(8);
+        let (groups, size) = (200, 20);
+        let x = Matrix::from_fn(groups * size, 3, |_, _| rng.normal());
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| (r[0] * 1.5 + 1.5 + 0.3 * r[2]).round().clamp(0.0, 4.0))
+            .collect();
+        let mut m = HistGradientBoostingRegressor::new(50, 0.1);
+        m.loss = "lambdarank".into();
+        assert!(m.fit(&x, &y).is_err(), "plain fit needs groups");
+        m.fit_ranking(&x, &y, &vec![size; groups]).unwrap();
+        let s = m.predict(&x).unwrap();
+        let ndcg = |scores: &[f64]| {
+            let mut total = 0.0;
+            for q in 0..groups {
+                let (a, b) = (q * size, (q + 1) * size);
+                let mut idx: Vec<usize> = (a..b).collect();
+                idx.sort_by(|&i, &j| scores[j].total_cmp(&scores[i]));
+                let dcg: f64 = idx
+                    .iter()
+                    .take(10)
+                    .enumerate()
+                    .map(|(r, &i)| (y[i].exp2() - 1.0) / ((r + 2) as f64).log2())
+                    .sum();
+                let mut ideal: Vec<f64> = y[a..b].to_vec();
+                ideal.sort_by(|p, q| q.total_cmp(p));
+                let best: f64 = ideal
+                    .iter()
+                    .take(10)
+                    .enumerate()
+                    .map(|(r, &l)| (l.exp2() - 1.0) / ((r + 2) as f64).log2())
+                    .sum();
+                total += if best > 0.0 { dcg / best } else { 1.0 };
+            }
+            total / groups as f64
+        };
+        let random: Vec<f64> = (0..y.len()).map(|_| rng.normal()).collect();
+        let (got, base) = (ndcg(&s), ndcg(&random));
+        assert!(
+            got > 0.95 && got > base + 0.2,
+            "ndcg {got} vs random {base}"
+        );
     }
 }

@@ -342,7 +342,7 @@ impl BallTree {
 }
 
 /// Training rows per tile in the matrix-multiply neighbour search.
-const GEMM_TILE: usize = 2048;
+const GEMM_TILE: usize = 512;
 
 /// Unsupervised neighbour search.
 #[derive(Clone, Debug, dsml_derive::State)]
@@ -434,6 +434,13 @@ impl NearestNeighbors {
                 q,
                 threads,
                 || Vec::with_capacity(take + 1),
+                |best: &Vec<(f64, usize)>| {
+                    if best.len() == take {
+                        best[take - 1].0
+                    } else {
+                        f64::INFINITY
+                    }
+                },
                 |best: &mut Vec<(f64, usize)>, i, d| {
                     if best.len() == take && d >= best[take - 1].0 {
                         return;
@@ -498,13 +505,16 @@ impl NearestNeighbors {
         q: &Matrix,
         threads: usize,
         init: impl Fn() -> S + Sync,
+        bound: impl Fn(&S) -> f64 + Sync,
         visit: impl Fn(&mut S, usize, f64) + Sync,
         done: impl Fn(&[f64], S) -> R + Sync,
     ) -> Vec<R>
     where
         R: Send,
     {
-        const QUERY_CHUNK: usize = 32;
+        // Large query chunks: every chunk streams the whole training set once, so fewer
+        // chunks means less memory traffic; still at least one chunk per thread.
+        let query_chunk = q.nrows().div_ceil(threads.max(1)).clamp(32, 256);
         let (tiles, xn) = self.gemm_cache.get_or_init(|| {
             let xn = self.data.rows_iter().map(|r| simd::dot(r, r)).collect();
             let tiles = (0..self.data.nrows())
@@ -516,9 +526,9 @@ impl NearestNeighbors {
                 .collect();
             (tiles, xn)
         });
-        let parts = par_range(q.nrows().div_ceil(QUERY_CHUNK), threads, |c| {
+        let parts = par_range(q.nrows().div_ceil(query_chunk), threads, |c| {
             let idx: Vec<usize> =
-                (c * QUERY_CHUNK..((c + 1) * QUERY_CHUNK).min(q.nrows())).collect();
+                (c * query_chunk..((c + 1) * query_chunk).min(q.nrows())).collect();
             let chunk = q.select_rows(&idx);
             let qn: Vec<f64> = chunk.rows_iter().map(|r| simd::dot(r, r)).collect();
             let mut states: Vec<S> = (0..idx.len()).map(|_| init()).collect();
@@ -526,9 +536,20 @@ impl NearestNeighbors {
                 let g = chunk.matmul_serial(tile).expect("shapes match");
                 let base = t * GEMM_TILE;
                 for (r, st) in states.iter_mut().enumerate() {
-                    for (j, gv) in g.row(r).iter().enumerate() {
-                        let i = base + j;
-                        visit(st, i, (qn[r] + xn[i] - 2.0 * gv).max(0.0));
+                    // cheap pre-filter on `xn - 2g` against the state's current bound (with
+                    // slack for rounding); `visit` still applies its own exact test
+                    let limit = |st: &S| {
+                        let b = bound(st);
+                        b - qn[r] + 1e-9 * (b.abs() + qn[r].abs()) + 1e-300
+                    };
+                    let mut lim = limit(st);
+                    let xs = &xn[base..base + tile.ncols()];
+                    for (j, (gv, xv)) in g.row(r).iter().zip(xs).enumerate() {
+                        let v = xv - 2.0 * gv;
+                        if v <= lim {
+                            visit(st, base + j, (qn[r] + v).max(0.0));
+                            lim = limit(st);
+                        }
                     }
                 }
             }
@@ -555,6 +576,7 @@ impl NearestNeighbors {
                 q,
                 threads,
                 Vec::new,
+                |_: &Vec<usize>| r2,
                 |cand: &mut Vec<usize>, i, d| {
                     if d <= r2 {
                         cand.push(i)
