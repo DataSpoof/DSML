@@ -101,6 +101,8 @@ method are in [BENCHMARKS.md](BENCHMARKS.md#large-datasets).
 | KMeans / MiniBatchKMeans | 1.8 s / 0.27 s | 3.1 s / 4.2 s | **1.7× / 15× faster** |
 
 Accuracy matches scikit-learn to the third decimal, and DSML uses less peak memory in nearly every job.
+Against the specialised boosting libraries, LightGBM and XGBoost train 1.3–1.6× faster than DSML's
+histogram gradient boosting. DSML predicts about 2× faster than LightGBM and uses the least memory.
 For data larger than RAM, `HistGradientBoosting*::fit_stream` trains from CSV or Parquet chunks. For
 multiple machines, `fit_distributed` shards rows and all-reduces one histogram per tree node.
 
