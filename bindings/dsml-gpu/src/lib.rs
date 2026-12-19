@@ -24,8 +24,11 @@
 //! uploads its inputs and reads the result back; there is no persistent device-resident
 //! tensor type or autograd on the GPU yet.
 
+pub mod hist;
 mod shaders;
 pub mod train;
+
+pub use hist::GpuHistBackend;
 
 use dsml_core::{DsmlError, Result};
 use dsml_tensor::Tensor;

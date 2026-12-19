@@ -13,6 +13,7 @@ rust-version = "1.85"
 [dependencies]
 dsml-core = { path = "../../crates/dsml-core" }
 dsml-tensor = { path = "../../crates/dsml-tensor" }
+dsml-learn = { path = "../../crates/dsml-learn" }
 wgpu = "31"
 
 [profile.release]

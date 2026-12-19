@@ -171,12 +171,58 @@ name = "dsml-core"
 version = "0.1.0"
 
 [[package]]
+name = "dsml-derive"
+version = "0.1.0"
+
+[[package]]
+name = "dsml-evaluation"
+version = "0.1.0"
+dependencies = [
+ "dsml-core",
+ "dsml-numerical",
+]
+
+[[package]]
 name = "dsml-gpu"
 version = "0.1.0"
 dependencies = [
  "dsml-core",
+ "dsml-learn",
  "dsml-tensor",
  "wgpu",
+]
+
+[[package]]
+name = "dsml-learn"
+version = "0.1.0"
+dependencies = [
+ "dsml-core",
+ "dsml-derive",
+ "dsml-evaluation",
+ "dsml-numerical",
+ "dsml-serialization",
+]
+
+[[package]]
+name = "dsml-numerical"
+version = "0.1.0"
+dependencies = [
+ "dsml-core",
+]
+
+[[package]]
+name = "dsml-security"
+version = "0.1.0"
+dependencies = [
+ "dsml-core",
+]
+
+[[package]]
+name = "dsml-serialization"
+version = "0.1.0"
+dependencies = [
+ "dsml-core",
+ "dsml-security",
 ]
 
 [[package]]

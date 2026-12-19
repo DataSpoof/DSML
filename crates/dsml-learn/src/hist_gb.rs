@@ -879,6 +879,84 @@ impl<F: FnMut(&mut [f64])> HistReducer for F {
 
 type Reducer<'r> = Option<&'r mut dyn HistReducer>;
 
+/// A histogram builder outside the CPU pool, e.g. a GPU (see the `dsml-gpu` crate).
+/// Training with a backend uses quantized gradients: integer sums make the result
+/// independent of the order in which the device adds them.
+pub trait HistBackend {
+    /// Row-major bins of the `n` training rows (`n × d` bytes; 255 = missing).
+    /// Called once per fit.
+    fn load_bins(&mut self, rowbins: &[u8], n: usize, d: usize) -> Result<()>;
+    /// Per-row quantized gradient and hessian, packed as `(g as i8 as u8) << 8 | h`.
+    /// Called after every gradient pass.
+    fn load_gradients(&mut self, gh: &[u16]) -> Result<()>;
+    /// For the given rows, the sums `[Σg, Σh, count]` per feature and bin, as
+    /// `d × 256` entries (slot 255 = missing).
+    fn histogram(&mut self, rows: &[u32]) -> Result<Vec<[i64; 3]>>;
+}
+
+/// Reference [`HistBackend`] on the CPU (single thread), for testing other backends.
+#[derive(Default)]
+pub struct CpuHistBackend {
+    bins: Vec<u8>,
+    d: usize,
+    gh: Vec<u16>,
+}
+
+impl HistBackend for CpuHistBackend {
+    fn load_bins(&mut self, rowbins: &[u8], _n: usize, d: usize) -> Result<()> {
+        self.bins = rowbins.to_vec();
+        self.d = d;
+        Ok(())
+    }
+    fn load_gradients(&mut self, gh: &[u16]) -> Result<()> {
+        self.gh = gh.to_vec();
+        Ok(())
+    }
+    fn histogram(&mut self, rows: &[u32]) -> Result<Vec<[i64; 3]>> {
+        let d = self.d;
+        let mut out = vec![[0i64; 3]; d * SLOTS];
+        for &r in rows {
+            let r = r as usize;
+            let v = self.gh[r];
+            let (g, h) = (i64::from((v >> 8) as u8 as i8), i64::from(v & 0xff));
+            for (f, &b) in self.bins[r * d..(r + 1) * d].iter().enumerate() {
+                let e = &mut out[f * SLOTS + b as usize];
+                e[0] += g;
+                e[1] += h;
+                e[2] += 1;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The fit's histogram backend, if any, and the reason it was dropped, if it failed.
+struct Backend<'b> {
+    dev: Option<&'b mut dyn HistBackend>,
+    error: Option<String>,
+}
+
+impl Backend<'_> {
+    fn none() -> Self {
+        Backend {
+            dev: None,
+            error: None,
+        }
+    }
+    /// Run `f` on the device; on failure fall back to the CPU for the rest of the fit.
+    fn call<T>(&mut self, f: impl FnOnce(&mut dyn HistBackend) -> Result<T>) -> Option<T> {
+        let dev = self.dev.as_deref_mut()?;
+        match f(dev) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                self.dev = None;
+                None
+            }
+        }
+    }
+}
+
 /// Binned training (and validation) data, ready for boosting.
 struct Prepared {
     binner: Binner,
@@ -1425,9 +1503,39 @@ fn build_hist(
     lo: usize,
     hi: usize,
     red: &mut Reducer<'_>,
+    be: &mut Backend<'_>,
 ) -> Hist {
     let d = ctx.binned.len();
     let n = hi - lo;
+    if be.dev.is_some() {
+        let rows: Vec<u32> = ctx.shared.rows[buf][lo..hi]
+            .iter()
+            .map(|a| a.load(Relaxed))
+            .collect();
+        if let Some(sums) = be.call(|b| b.histogram(&rows)) {
+            if sums.len() == d * SLOTS {
+                let (sg, sh) = (ld(&ctx.shared.qscale[0]), ld(&ctx.shared.qscale[1]));
+                let mut hist = Hist {
+                    data: sums
+                        .iter()
+                        .map(|e| [e[0] as f64 * sg, e[1] as f64 * sh, e[2] as f64])
+                        .collect(),
+                };
+                if ctx.const_hess {
+                    for e in &mut hist.data {
+                        e[1] = e[2];
+                    }
+                }
+                return hist;
+            }
+            be.error = Some(format!(
+                "backend returned {} histogram entries, expected {}",
+                sums.len(),
+                d * SLOTS
+            ));
+            be.dev = None;
+        }
+    }
     // Tasks = row blocks × feature groups. Every row block yields a full histogram
     // that is merged serially, so wide data is split by features first (groups of at
     // least FEATURES_PER_TASK) and only then by rows; narrow data mostly by rows.
@@ -1558,6 +1666,7 @@ fn grow_tree(
     n_rows: usize,
     p: &GrowParams,
     red: &mut Reducer<'_>,
+    be: &mut Backend<'_>,
 ) -> (HTree, Vec<(usize, usize, usize, usize, f64)>) {
     struct Leaf {
         node: usize,
@@ -1634,7 +1743,7 @@ fn grow_tree(
         leaf: true,
         cat_left: vec![],
     };
-    let hist = build_hist(pool, ctx, 0, 0, n_rows, red);
+    let hist = build_hist(pool, ctx, 0, 0, n_rows, red, be);
     // root sums from the first feature's histogram (every row lands in one slot)
     let (gt, ht, nt) = hist
         .feature(0)
@@ -1702,7 +1811,7 @@ fn grow_tree(
         // decided on global counts so every worker builds the same child's histogram
         let left_small = ln_count <= rn_count;
         let small = if left_small { lr } else { rr };
-        let small_hist = build_hist(pool, ctx, cbuf, small.0, small.1, red);
+        let small_hist = build_hist(pool, ctx, cbuf, small.0, small.1, red, be);
         let parent = Arc::try_unwrap(leaf.hist).unwrap_or_else(|a| (*a).clone());
         let large_hist = parent.minus(&small_hist);
         let (lhist, rhist) = if left_small {
@@ -1836,6 +1945,10 @@ macro_rules! hgb {
             /// rescaled sums, which are unbiased.
             #[state(default)]
             pub quantized_grad: bool,
+            /// Why the last [`fit_with_backend`](Self::fit_with_backend) fell back to
+            /// the CPU part-way, if it did.
+            #[state(default)]
+            pub backend_error: Option<String>,
             pub binner: Option<Binner>,
             /// iterations × trees-per-iteration
             pub trees: Vec<Vec<HTree>>,
@@ -1845,7 +1958,7 @@ macro_rules! hgb {
         }
         impl Default for $ty {
             fn default() -> Self {
-                $ty { learning_rate: 0.1, max_iter: 100, max_leaf_nodes: 31, max_depth: None, min_samples_leaf: 20, l2_regularization: 0.0, max_bins: 255, early_stopping: false, n_iter_no_change: 10, validation_fraction: 0.1, random_state: Some(0), subsample: 1.0, goss: false, loss: String::new(), quantile: 0.5, tweedie_power: 1.5, monotonic_cst: vec![], interaction_cst: vec![], categorical_features: vec![], quantized_grad: false, binner: None, trees: vec![], baseline: vec![], classes: vec![], n_features: None }
+                $ty { learning_rate: 0.1, max_iter: 100, max_leaf_nodes: 31, max_depth: None, min_samples_leaf: 20, l2_regularization: 0.0, max_bins: 255, early_stopping: false, n_iter_no_change: 10, validation_fraction: 0.1, random_state: Some(0), subsample: 1.0, goss: false, loss: String::new(), quantile: 0.5, tweedie_power: 1.5, monotonic_cst: vec![], interaction_cst: vec![], categorical_features: vec![], quantized_grad: false, backend_error: None, binner: None, trees: vec![], baseline: vec![], classes: vec![], n_features: None }
             }
         }
         hyper_params!($ty, $name; learning_rate: f64, max_iter: usize, max_leaf_nodes: usize, max_depth: opt_usize, min_samples_leaf: usize, l2_regularization: f64, max_bins: usize, early_stopping: bool, n_iter_no_change: usize, validation_fraction: f64, random_state: opt_u64, subsample: f64, goss: bool, loss: string, quantile: f64, tweedie_power: f64, quantized_grad: bool);
@@ -1950,7 +2063,7 @@ macro_rules! hgb {
                     groups,
                     bundling: None,
                 };
-                self.train(prep, None)
+                self.train(prep, None, Backend::none())
             }
 
             /// Sorted (train, validation) row indices: a random `validation_fraction`
@@ -2053,7 +2166,7 @@ macro_rules! hgb {
                     groups: vec![],
                     bundling: None,
                 };
-                self.train(prep, None)
+                self.train(prep, None, Backend::none())
             }
 
             /// Data-parallel fit: call on every worker, each with its own shard of rows.
@@ -2109,12 +2222,12 @@ macro_rules! hgb {
                     groups: vec![],
                     bundling: None,
                 };
-                self.train(prep, Some(reducer))
+                self.train(prep, Some(reducer), Backend::none())
             }
 
             /// Boosting on prepared (binned) data. With a reducer, statistics are summed
             /// over all workers.
-            fn train(&mut self, prep: Prepared, mut red: Reducer<'_>) -> Result<()> {
+            fn train(&mut self, prep: Prepared, mut red: Reducer<'_>, mut be: Backend<'_>) -> Result<()> {
                 let subsample = self.check_params()?;
                 let Prepared { binner, binned, y, enc, binned_v, yv, cv, classes, n_features, groups, bundling } = prep;
                 let loss = self.loss_fn()?;
@@ -2170,6 +2283,8 @@ macro_rules! hgb {
                 let bundling = bundling.map(Arc::new);
                 let gp = GrowParams { max_leaf_nodes: self.max_leaf_nodes.max(2), max_depth: self.max_depth, min_samples_leaf: self.min_samples_leaf.max(1), l2: self.l2_regularization.max(0.0) + 1e-12, lr: self.learning_rate, monotonic, categorical, groups: igroups, bundling: bundling.clone() };
                 let const_hess = !$classifier && loss.const_hess() && !self.goss;
+                let quantized = self.quantized_grad || be.dev.is_some();
+                self.backend_error = None;
                 if n > u32::MAX as usize {
                     return Err(DsmlError::resource("HistGradientBoosting supports at most 2^32 - 1 training rows per worker"));
                 }
@@ -2179,7 +2294,7 @@ macro_rules! hgb {
                     h: atomics(std::iter::repeat(0.0).take(if const_hess { 0 } else { n })),
                     fs: atomics((0..n * k).map(|j| self.baseline[j % k])),
                     prob: atomics(std::iter::repeat(0.0).take(if $classifier && k > 1 { n * k } else { 0 })),
-                    q: (0..if self.quantized_grad { n } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
+                    q: (0..if quantized { n } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
                     qscale: [AtomicU64::new(0), AtomicU64::new(0)],
                 };
                 let d = binned.len();
@@ -2189,7 +2304,10 @@ macro_rules! hgb {
                         rowbins[i * d + f] = b;
                     }
                 }
-                let ctx = Ctx { binned: &binned, rowbins: &rowbins, nbins: &nbins, shared: &shared, classifier: $classifier, const_hess, k, enc: &enc, y: &y, loss, groups: &groups, quantized: self.quantized_grad, gp: &gp };
+                if be.dev.is_some() {
+                    be.call(|b| b.load_bins(&rowbins, n, d));
+                }
+                let ctx = Ctx { binned: &binned, rowbins: &rowbins, nbins: &nbins, shared: &shared, classifier: $classifier, const_hess, k, enc: &enc, y: &y, loss, groups: &groups, quantized, gp: &gp };
                 // ranking: gradient tasks over whole query groups, ~GBLOCK rows each
                 let mut rank_tasks = vec![];
                 if loss == Loss::LambdaRank {
@@ -2257,6 +2375,15 @@ macro_rules! hgb {
                                 st(&shared.qscale[1], if hmax > 0.0 { hmax / 255.0 } else { 1.0 });
                                 let seed = rng.next_u64();
                                 pool.run(blocks(n).map(|(r0, r1)| Task::Quantize { r0, r1, seed }).collect());
+                                if be.dev.is_some() {
+                                    let gh: Vec<u16> = shared.q.iter().map(|a| {
+                                        let v = a.load(Relaxed);
+                                        let g = ((v as i64) >> QG_SHIFT) as i8 as u8;
+                                        let h = ((v >> QH_SHIFT) & QH_MASK).min(255) as u16;
+                                        (u16::from(g) << 8) | h
+                                    }).collect();
+                                    be.call(|b| b.load_gradients(&gh));
+                                }
                             }
                             let n_rows = match &sample {
                                 Some(rows) => {
@@ -2271,7 +2398,7 @@ macro_rules! hgb {
                                     n
                                 }
                             };
-                            let (mut t, mut ranges) = grow_tree(pool, &ctx, n_rows, &gp, &mut red);
+                            let (mut t, mut ranges) = grow_tree(pool, &ctx, n_rows, &gp, &mut red, &mut be);
                             if let Some(a) = loss.renew_quantile() {
                                 // leaf renewal: each leaf's value becomes the quantile of its residuals
                                 let lr = gp.lr;
@@ -2335,6 +2462,7 @@ macro_rules! hgb {
                         }
                     }
                 });
+                self.backend_error = be.error.take();
                 if let Some(bd) = &bundling {
                     // trees were grown on bundles: rewrite them on the original features
                     for t in self.trees.iter_mut().flatten() {
@@ -2387,7 +2515,7 @@ macro_rules! hgb {
                     groups: vec![],
                     bundling: Some(bundling),
                 };
-                self.train(prep, None)
+                self.train(prep, None, Backend::none())
             }
 
             /// Raw scores of sparse rows: each thread keeps one dense scratch row, sets a
@@ -2454,6 +2582,41 @@ macro_rules! hgb {
                 f
             }
 
+            fn fit_impl(&mut self, x_all: &Matrix, y_all: &[f64], be: Backend<'_>) -> Result<()> {
+                let (classes, enc_all) = if $classifier { prepare_classification_allow_nan(x_all, y_all)? } else { check_xy_allow_nan(x_all, y_all)?; (vec![], vec![]) };
+                self.check_params()?;
+                let (tr, va) = self.validation_split(x_all.nrows());
+                let x_sel;
+                let x: &Matrix = if va.is_empty() { x_all } else { x_sel = x_all.select_rows(&tr); &x_sel };
+                if self.loss_fn()? == Loss::LambdaRank {
+                    return Err(DsmlError::param("loss", "lambdarank needs query groups: use fit_ranking"));
+                }
+                let binner = Binner::fit_categorical(x, self.max_bins, &self.cat_mask(x.ncols())?)?;
+                let prep = Prepared {
+                    binned: binner.transform(x),
+                    y: tr.iter().map(|&i| y_all[i]).collect(),
+                    enc: if $classifier { tr.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
+                    // validation rows are binned once and scored incrementally
+                    binned_v: if va.is_empty() { vec![] } else { binner.transform(&x_all.select_rows(&va)) },
+                    yv: va.iter().map(|&i| y_all[i]).collect(),
+                    cv: if $classifier { va.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
+                    classes,
+                    n_features: x_all.ncols(),
+                    binner,
+                    groups: vec![],
+                    bundling: None,
+                };
+                self.train(prep, None, be)
+            }
+
+            /// Fit with histograms built by `backend` (e.g. `dsml_gpu::GpuHistBackend`).
+            /// Gradients are quantized as with `quantized_grad`. If the backend fails
+            /// part-way, training continues on the CPU and
+            /// [`backend_error`](Self::backend_error) says why.
+            pub fn fit_with_backend(&mut self, x: &Matrix, y: &[f64], backend: &mut dyn HistBackend) -> Result<()> {
+                self.fit_impl(x, y, Backend { dev: Some(backend), error: None })
+            }
+
             pub fn new(max_iter: usize, learning_rate: f64) -> Self {
                 $ty { max_iter, learning_rate, ..Default::default() }
             }
@@ -2492,30 +2655,7 @@ macro_rules! hgb {
                 $name
             }
             fn fit(&mut self, x_all: &Matrix, y_all: &[f64]) -> Result<()> {
-                let (classes, enc_all) = if $classifier { prepare_classification_allow_nan(x_all, y_all)? } else { check_xy_allow_nan(x_all, y_all)?; (vec![], vec![]) };
-                self.check_params()?;
-                let (tr, va) = self.validation_split(x_all.nrows());
-                let x_sel;
-                let x: &Matrix = if va.is_empty() { x_all } else { x_sel = x_all.select_rows(&tr); &x_sel };
-                if self.loss_fn()? == Loss::LambdaRank {
-                    return Err(DsmlError::param("loss", "lambdarank needs query groups: use fit_ranking"));
-                }
-                let binner = Binner::fit_categorical(x, self.max_bins, &self.cat_mask(x.ncols())?)?;
-                let prep = Prepared {
-                    binned: binner.transform(x),
-                    y: tr.iter().map(|&i| y_all[i]).collect(),
-                    enc: if $classifier { tr.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
-                    // validation rows are binned once and scored incrementally
-                    binned_v: if va.is_empty() { vec![] } else { binner.transform(&x_all.select_rows(&va)) },
-                    yv: va.iter().map(|&i| y_all[i]).collect(),
-                    cv: if $classifier { va.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
-                    classes,
-                    n_features: x_all.ncols(),
-                    binner,
-                    groups: vec![],
-                    bundling: None,
-                };
-                self.train(prep, None)
+                self.fit_impl(x_all, y_all, Backend::none())
             }
             fn predict(&self, x: &Matrix) -> Result<Vec<f64>> {
                 check_fitted_predict_allow_nan(x, self.n_features, $name)?;
@@ -3164,5 +3304,80 @@ mod tests {
         r.early_stopping = true;
         r.fit_sparse(&csr, &yr).unwrap();
         assert!(r.n_iter() < 200 && r.n_iter() > 5);
+    }
+
+    /// Backend that fails after `ok` histogram calls.
+    struct Flaky {
+        inner: CpuHistBackend,
+        ok: usize,
+    }
+    impl HistBackend for Flaky {
+        fn load_bins(&mut self, b: &[u8], n: usize, d: usize) -> Result<()> {
+            self.inner.load_bins(b, n, d)
+        }
+        fn load_gradients(&mut self, gh: &[u16]) -> Result<()> {
+            self.inner.load_gradients(gh)
+        }
+        fn histogram(&mut self, rows: &[u32]) -> Result<Vec<[i64; 3]>> {
+            if self.ok == 0 {
+                return Err(DsmlError::numerical("device lost"));
+            }
+            self.ok -= 1;
+            self.inner.histogram(rows)
+        }
+    }
+
+    #[test]
+    fn histogram_backend_matches_quantized_cpu() {
+        let mut rng = Rng::new(12);
+        let mut x = Matrix::from_fn(4000, 7, |_, _| rng.normal());
+        for i in (0..4000).step_by(23) {
+            x.set(i, 3, f64::NAN);
+        }
+        let y: Vec<f64> = x
+            .rows_iter()
+            .map(|r| f64::from(u8::from(r[0] - r[1] * r[2].abs() > 0.1)))
+            .collect();
+        let mut cpu = HistGradientBoostingClassifier::new(40, 0.2);
+        cpu.quantized_grad = true;
+        cpu.fit(&x, &y).unwrap();
+        let mut dev = HistGradientBoostingClassifier::new(40, 0.2);
+        dev.fit_with_backend(&x, &y, &mut CpuHistBackend::default())
+            .unwrap();
+        assert!(dev.backend_error.is_none());
+        let (a, b) = (
+            cpu.predict_proba(&x).unwrap(),
+            dev.predict_proba(&x).unwrap(),
+        );
+        let diff = a
+            .as_slice()
+            .iter()
+            .zip(b.as_slice())
+            .map(|(p, q)| (p - q).abs())
+            .fold(0.0, f64::max);
+        assert!(diff < 1e-9, "backend vs CPU quantized: {diff}");
+        // a failing device falls back to the CPU and reports why
+        let mut fl = HistGradientBoostingClassifier::new(40, 0.2);
+        fl.fit_with_backend(
+            &x,
+            &y,
+            &mut Flaky {
+                inner: CpuHistBackend::default(),
+                ok: 50,
+            },
+        )
+        .unwrap();
+        assert!(fl
+            .backend_error
+            .as_deref()
+            .is_some_and(|e| e.contains("device lost")));
+        let c = fl.predict_proba(&x).unwrap();
+        let diff = a
+            .as_slice()
+            .iter()
+            .zip(c.as_slice())
+            .map(|(p, q)| (p - q).abs())
+            .fold(0.0, f64::max);
+        assert!(diff < 1e-9, "fallback vs CPU quantized: {diff}");
     }
 }
