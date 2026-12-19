@@ -995,7 +995,7 @@ struct GrowParams {
 /// Training objective.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Loss {
-    LogLoss,
+    Logistic,
     Squared,
     Absolute,
     Quantile(f64),
@@ -1008,7 +1008,7 @@ enum Loss {
 impl Loss {
     fn parse(name: &str, quantile: f64, power: f64, classifier: bool) -> Result<Loss> {
         let l = match (classifier, name) {
-            (true, "" | "log_loss") => Loss::LogLoss,
+            (true, "" | "log_loss") => Loss::Logistic,
             (false, "" | "squared_error") => Loss::Squared,
             (false, "absolute_error") => Loss::Absolute,
             (false, "quantile") => {
@@ -1078,7 +1078,7 @@ impl Loss {
                 let (a, b) = (((1.0 - p) * f).exp(), ((2.0 - p) * f).exp());
                 (-y * a + b, (-y * (1.0 - p) * a + (2.0 - p) * b).max(1e-16))
             }
-            Loss::LogLoss | Loss::LambdaRank => unreachable!("not a pointwise regression loss"),
+            Loss::Logistic | Loss::LambdaRank => unreachable!("not a pointwise regression loss"),
         }
     }
     /// Pointwise loss (up to constants) for early stopping.
@@ -1099,7 +1099,7 @@ impl Loss {
             Loss::Tweedie(p) => {
                 -y * ((1.0 - p) * f).exp() / (1.0 - p) + ((2.0 - p) * f).exp() / (2.0 - p)
             }
-            Loss::LogLoss | Loss::LambdaRank => 0.0,
+            Loss::Logistic | Loss::LambdaRank => 0.0,
         }
     }
     /// Check the targets are in the loss's domain.

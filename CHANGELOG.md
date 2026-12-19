@@ -5,6 +5,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (boosting features and AutoML)
+* **Native categorical splits** in `HistGradientBoosting*` (`categorical_features`): one bin per
+  category and splits on category subsets ordered by gradient statistics, as in LightGBM and
+  scikit-learn. Unseen categories follow the missing-value branch.
+* **Constraints:** `monotonic_cst` (per-feature +1 / -1 / 0, with midpoint value bounds) and
+  `interaction_cst` (feature groups).
+* **Objectives:** `loss = "absolute_error"` and `"quantile"` (with `quantile`), with leaf values
+  re-fitted to residual quantiles; `"poisson"`, `"gamma"` and `"tweedie"` (with `tweedie_power`)
+  on a log link; and LambdaMART ranking through `fit_ranking` with `loss = "lambdarank"`.
+* **Sparse input:** `fit_sparse`, `predict_sparse` and `predict_proba_sparse` take a
+  `CsrMatrix`. Exclusive feature bundling packs features that are never non-zero together
+  into shared columns; the fitted trees are ordinary per-feature trees.
+* **`quantized_grad`:** 8-bit stochastically rounded gradients and hessians, packed with the
+  count into one integer per row.
+* **Histogram backends:** the `HistBackend` trait and `fit_with_backend`, with a CPU reference
+  backend and `dsml_gpu::GpuHistBackend` (wgpu). GPU trees match the CPU reference exactly. On
+  a GTX 1650 against 12 CPU threads the GPU is not faster yet, because per-node transfers dominate.
+* **AutoML:** `dsml_automl::tpe::TpeOptimizer` (Tree-structured Parzen Estimator), the
+  BOHB-style `tpe_halving`, and `AutoML.optimizer = "tpe"`.
+
 ### Added (large datasets)
 * **Histogram trees.** `DecisionTree*`, `RandomForest*` and `GradientBoosting*` take
   `tree_method` (`"auto"`, `"exact"`, `"hist"`) and `max_bins`; `"auto"` bins features into at
@@ -46,6 +66,17 @@ All notable changes to this project are documented here. The format follows
   Results stay deterministic and independent of the thread count.
 * `scoped_pool` workers spin briefly before sleeping, and OS wake-ups go only to sleeping workers.
 * `dsml_core::simd::prefetch`, a safe software-prefetch hint.
+* `LogisticRegression` computes its loss and gradient over row blocks in parallel (5× faster
+  at 1M rows). `LinearRegression` solves the normal equations with Cholesky when the data is tall
+  and well conditioned, and falls back to QR otherwise (5× faster).
+* `read_csv` parses numbers during the parallel chunk pass and reads large files with parallel
+  positioned reads (2.5× faster). `DataFrame::to_matrix` fills row blocks in parallel.
+* `HistGradientBoosting*` prediction walks a flattened forest with raw-value thresholds, so
+  there is no binning step (1.3× faster, bit-identical). On wide data, histogram tasks span
+  several row blocks per feature group and split search runs on the pool (200k × 200: 1.45×
+  faster).
+* KNN brute-force search pre-filters candidates against the current k-th distance and uses
+  larger query chunks (1.8× faster, results unchanged).
 * KNN brute-force search streams 2,048-row reference tiles per query chunk instead of
   materialising the whole distance matrix (~8× less memory).
 

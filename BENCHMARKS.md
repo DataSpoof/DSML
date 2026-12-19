@@ -162,6 +162,69 @@ For data that does not fit in memory as `f64`, `HistGradientBoosting*::fit_strea
 chunk iterators and keeps 1 byte per cell. `fit_distributed` trains on row shards across processes or
 machines, with a histogram all-reduce per tree node.
 
+### Second optimisation round (2026-12-19)
+
+All runs below use the `release` build on the machine above while it was quiet. Library versions are the
+same as in the boosting table.
+
+**1,000,000 rows × 20 features: the models where DSML trailed before.** The "before" column is from the
+table above.
+
+| model | DSML before (s) | DSML now (s) | scikit-learn / pyarrow (s) | LightGBM (s) | XGBoost (s) |
+|---|---|---|---|---|---|
+| LogisticRegression fit | 1.12 | **0.24** | 0.40 | – | – |
+| LinearRegression fit | 0.61 | **0.12** | 0.54 | – | – |
+| KNeighborsClassifier predict (2,000 queries) | 2.49 | **1.25** | 2.07 | – | – |
+| read_csv + to_matrix | 2.49 | 0.90 | **0.72** (pyarrow) | – | – |
+| read_parquet + to_matrix | 0.68 | **0.49** | 0.60 (pyarrow) | – | – |
+| HistGradientBoostingClassifier fit | 5.13 | **4.23** | 7.73 | 5.47 | 5.12 |
+| HistGradientBoostingClassifier predict (100k rows) | 0.113 | 0.076 | 0.162 | 0.180 | **0.051** |
+| HistGradientBoostingRegressor fit | 4.25 | **3.57** | 5.05 | 4.51 | 4.84 |
+
+Scores are unchanged: LogisticRegression 0.7858, LinearRegression 0.7877, KNN 0.7265, boosting
+0.8127 / 0.9650. DSML still trails pyarrow's CSV reader by about 1.25× and XGBoost's boosting prediction by
+about 1.5×.
+
+**Wide data: 200,000 rows × 200 features**, HistGradientBoostingClassifier, 100 trees:
+
+| library | fit (s) | predict 100k rows (s) | score | peak MB |
+|---|---|---|---|---|
+| **DSML** | **7.85** | 0.104 | 0.8227 | **616** |
+| scikit-learn | 12.23 | 0.520 | 0.8240 | 669 |
+| LightGBM | 10.99 | 0.196 | 0.8233 | 1115 |
+| XGBoost | 15.35 | **0.083** | 0.8242 | 805 |
+
+Before this round DSML took 13.4 s here, slower than LightGBM. The fix had two parts: histogram tasks now cover
+several row blocks per feature group, so there is little serial merging, and split search runs on the worker pool.
+
+**Sparse one-hot data:** 250,000 rows (200,000 for training), 50 categorical columns × 100 levels, which makes
+5,000 sparse features. The commands are `cargo run --release -p dsml-learn --example bench_sparse -- 250000 50 100`
+and the matching LightGBM script on a `scipy.sparse` CSR matrix.
+
+| library | fit (s) | predict 50k rows (s) | accuracy |
+|---|---|---|---|
+| DSML `fit_sparse` (exclusive feature bundling) | 4.9–7.2 | **0.16** | **0.9260** |
+| LightGBM (CSR input) | 6.9–7.2 | 0.20 | 0.9252 |
+
+**GPU histograms** (`fit_with_backend` with `dsml_gpu::GpuHistBackend`, NVIDIA GTX 1650 over Vulkan). These
+trees are identical to the CPU quantized path, but they are not faster on this machine:
+
+| data | CPU, 12 threads (s) | GPU (s) |
+|---|---|---|
+| 1M × 20 | 5.3–6.5 | 6.5–7.3 |
+| 200k × 200 | 7.7–11.8 | 11.9–12.9 |
+
+The row lists and readbacks for each node cost more than the GPU saves in histogram work. Getting a real
+speed-up needs row partitioning on the device as well. `bindings/dsml-gpu/examples/hist_bench.rs` measures
+other hardware.
+
+**Accuracy features.** New this round: native categorical splits, monotonic and interaction constraints,
+quantile / absolute / Poisson / gamma / Tweedie losses, and LambdaMART ranking. They are tested for
+correctness: monotonicity holds on a grid, interaction paths stay within a group, category subsets are
+learned in a single split, quantile coverage is within 0.05, and NDCG@10 exceeds 0.95. They have not yet
+been benchmarked against LightGBM or CatBoost on public datasets such as Higgs, Airline or Criteo, which
+would need downloading those datasets.
+
 ## Reading these numbers honestly
 
 * **Noise.** Run-to-run noise is about ±30%, so treat ratios under 1.5× as a tie.
