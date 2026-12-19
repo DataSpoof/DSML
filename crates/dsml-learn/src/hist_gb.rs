@@ -648,7 +648,10 @@ struct Bundling {
 const MAX_OPEN_BUNDLES: usize = 128;
 
 impl Bundling {
-    fn build(x: &dsml_core::sparse::CscMatrix, binner: &Binner) -> Self {
+    /// `min_count`: features active in fewer rows than this are left out. With
+    /// `min_count = min_samples_leaf` this is exact: every split of such a feature has a
+    /// side without the default bin, holding fewer than `min_samples_leaf` rows.
+    fn build(x: &dsml_core::sparse::CscMatrix, binner: &Binner, min_count: usize) -> Self {
         let n = x.rows;
         let zero_bin: Vec<u8> = (0..x.cols).map(|f| binner.bin(f, 0.0)).collect();
         // rows where each feature is off its default bin
@@ -660,12 +663,13 @@ impl Bundling {
         };
         let nnz: Vec<usize> = (0..x.cols).map(|f| active_rows(f).count()).collect();
         let mut order: Vec<usize> = (0..x.cols)
-            .filter(|&f| binner.n_bins(f) > 1 && nnz[f] > 0)
+            .filter(|&f| binner.n_bins(f) > 1 && nnz[f] > 0 && nnz[f] >= min_count)
             .collect();
         order.sort_by(|&a, &b| nnz[b].cmp(&nnz[a]).then(a.cmp(&b)));
         struct Open {
             bundle: usize,
             used: Vec<u64>,
+            filled: usize,
         }
         let mut members: Vec<Vec<BundleMember>> = vec![];
         let mut n_bins: Vec<usize> = vec![];
@@ -690,7 +694,23 @@ impl Bundling {
                 None => {
                     members.push(vec![]);
                     n_bins.push(1);
-                    if open.len() == MAX_OPEN_BUNDLES || nnz[f] * 2 > n {
+                    if open.len() == MAX_OPEN_BUNDLES && nnz[f] * 2 <= n {
+                        // retire the open bundle with the least room left (most rows taken,
+                        // then most bins) and reuse its bitmap slot, so sparse features keep
+                        // packing instead of each getting a column of its own
+                        let (oi, _) = open
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(i, o)| {
+                                (o.filled, n_bins[o.bundle], std::cmp::Reverse(*i))
+                            })
+                            .expect("open bundles");
+                        let o = &mut open[oi];
+                        o.bundle = members.len() - 1;
+                        o.used.iter_mut().for_each(|w| *w = 0);
+                        o.filled = 0;
+                        oi
+                    } else if nnz[f] * 2 > n {
                         // no bitmap: this bundle stays single-feature
                         let b = members.len() - 1;
                         members[b].push(BundleMember {
@@ -701,18 +721,21 @@ impl Bundling {
                         });
                         n_bins[b] += need;
                         continue;
+                    } else {
+                        open.push(Open {
+                            bundle: members.len() - 1,
+                            used: vec![0; n.div_ceil(64)],
+                            filled: 0,
+                        });
+                        open.len() - 1
                     }
-                    open.push(Open {
-                        bundle: members.len() - 1,
-                        used: vec![0; n.div_ceil(64)],
-                    });
-                    open.len() - 1
                 }
             };
             let o = &mut open[oi];
             for r in active_rows(f) {
                 o.used[r >> 6] |= 1 << (r & 63);
             }
+            o.filled += nnz[f];
             let b = o.bundle;
             members[b].push(BundleMember {
                 feature: f,
@@ -2501,7 +2524,7 @@ macro_rules! hgb {
                 let (tr, va) = self.validation_split(x.rows);
                 let xt = if va.is_empty() { x.to_csc() } else { x.select_rows(&tr).to_csc() };
                 let binner = Binner::fit_sparse(&xt, self.max_bins);
-                let bundling = Bundling::build(&xt, &binner);
+                let bundling = Bundling::build(&xt, &binner, self.min_samples_leaf.max(1));
                 let prep = Prepared {
                     binned: bundling.encode(&xt, &binner),
                     y: tr.iter().map(|&i| y[i]).collect(),
@@ -3177,6 +3200,53 @@ mod tests {
     }
 
     #[test]
+    fn bundling_scales_past_open_bundle_limit_and_prefilters() {
+        // 40,000 binary features, each active in 1-30 random rows of 2,000: far more
+        // than MAX_OPEN_BUNDLES bundles can hold, so slots must be reused.
+        let (n, d) = (2000, 40_000);
+        let mut rng = Rng::new(5);
+        let mut coo = dsml_core::CooMatrix::new(n, d);
+        let mut nnz = vec![0usize; d];
+        for (f, c) in nnz.iter_mut().enumerate() {
+            let k = 1 + rng.gen_range(30);
+            let mut rows: Vec<usize> = (0..k).map(|_| rng.gen_range(n)).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            *c = rows.len();
+            for r in rows {
+                coo.push(r, f, 1.0).unwrap();
+            }
+        }
+        let csc = coo.to_csr().to_csc();
+        let binner = Binner::fit_sparse(&csc, 255);
+        let all = Bundling::build(&csc, &binner, 1);
+        let placed: usize = all.members.iter().map(Vec::len).sum();
+        assert_eq!(placed, d, "every feature is bundled");
+        // at least total-actives / rows bundles are needed (one active row per row and bundle)
+        let floor = nnz.iter().sum::<usize>().div_ceil(n);
+        assert!(all.members.len() >= floor);
+        assert!(all.members.len() < 1500, "{} bundles", all.members.len());
+        // no bundle holds two features active in the same row
+        for m in &all.members {
+            let mut seen = vec![false; n];
+            for bm in m {
+                for k in csc.indptr[bm.feature]..csc.indptr[bm.feature + 1] {
+                    let r = csc.indices[k];
+                    assert!(!seen[r], "conflict in a bundle");
+                    seen[r] = true;
+                }
+            }
+        }
+        let kept = Bundling::build(&csc, &binner, 20);
+        let kept_n: usize = kept.members.iter().map(Vec::len).sum();
+        assert_eq!(
+            kept_n,
+            nnz.iter().filter(|&&c| c >= 20).count(),
+            "rare features left out"
+        );
+    }
+
+    #[test]
     fn sparse_fit_bundles_and_matches_dense() {
         let mut rng = Rng::new(11);
         // 8 one-hot groups of 30 categories plus 3 sparse numeric columns
@@ -3207,7 +3277,7 @@ mod tests {
             Binner::fit(&x, 255),
             "sparse and dense bin edges agree"
         );
-        let bd = Bundling::build(&csr.to_csc(), &binner);
+        let bd = Bundling::build(&csr.to_csc(), &binner, 1);
         assert!(
             bd.members.len() < 20,
             "{} bundles for {d} features",

@@ -102,7 +102,28 @@ fn main() {
     }
     match kind.as_str() {
         "estimator" => {
-            let mut m = make_estimator(name, &p).expect("estimator");
+            // "categorical_features": "4,5,6" — native categorical splits (boosting)
+            let mut p = p.clone();
+            let cats: Option<Vec<usize>> = match p.remove("categorical_features") {
+                Some(ParamValue::Str(s)) => Some(
+                    s.split(',')
+                        .map(|v| v.trim().parse().expect("feature index"))
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let mut m: Box<dyn dsml_core::Estimator> = match (cats, name.as_str()) {
+                (Some(c), "HistGradientBoostingClassifier") => {
+                    let mut h = dsml_learn::hist_gb::HistGradientBoostingClassifier::default();
+                    h.categorical_features = c;
+                    dsml_core::Estimator::set_params(&mut h, &p).expect("params");
+                    Box::new(h)
+                }
+                (Some(_), _) => {
+                    panic!("categorical_features is only wired for HistGradientBoostingClassifier")
+                }
+                (None, _) => make_estimator(name, &p).expect("estimator"),
+            };
             let t = Instant::now();
             m.fit(&xtr, &ytr).expect("fit");
             let fit = t.elapsed().as_secs_f64();

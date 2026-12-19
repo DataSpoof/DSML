@@ -151,14 +151,24 @@ def python_worker(lib, name, kind, dirname, params, predict_rows, path):
     xtr, ytr, xte, yte = load(dirname)
     if predict_rows:
         xte, yte = xte[:predict_rows], yte[:predict_rows]
+    params = dict(params)
+    cats = params.pop("categorical_features", None)
+    cats = [int(c) for c in cats.split(",")] if cats else None
     model = {"sklearn": sklearn_model, "lightgbm": lightgbm_model, "xgboost": xgboost_model}[lib](name, params)
     if model is None:
         return None
+    fit_kw = {}
+    if cats and lib == "sklearn":
+        model.set_params(categorical_features=cats)
+    elif cats and lib == "lightgbm":
+        fit_kw["categorical_feature"] = cats
+    elif cats:
+        return None  # XGBoost needs pandas category dtypes for native categories
     t = time.perf_counter()
     if kind == "transformer":
         model.fit_transform(xtr)
         return {"fit_s": time.perf_counter() - t, "predict_s": 0.0, "score": None}
-    model.fit(xtr, ytr) if kind == "estimator" else model.fit(xtr)
+    model.fit(xtr, ytr, **fit_kw) if kind == "estimator" else model.fit(xtr)
     fit = time.perf_counter() - t
     t = time.perf_counter()
     pred = model.predict(xte)
@@ -207,6 +217,11 @@ def main():
     ap.add_argument("--profile", default="release", help="cargo profile for the DSML binary")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per job")
     ap.add_argument("--json", help="write results to this file")
+    ap.add_argument("--data", help="existing dataset directory (meta.json + Xtr/ytr/Xte/yte .f64); "
+                    "runs only the boosting classifier on it")
+    ap.add_argument("--max-iter", type=int, default=100, help="boosting rounds with --data")
+    ap.add_argument("--categorical", action="store_true",
+                    help="with --data: use meta.json's categorical feature list natively")
     ap.add_argument("--worker", nargs=7, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -224,11 +239,22 @@ def main():
             except ImportError:
                 print(f"note: {lib} is not installed; skipping it", file=sys.stderr)
                 libs.remove(lib)
-    base = os.path.join(ROOT, "target", "bench_large", f"{args.rows}x{args.features}")
-    dirs = {t: os.path.join(base, t) for t in ("clf", "reg")}
-    for i, (t, dname) in enumerate(dirs.items()):
-        generate(dname, args.rows, args.test_rows, args.features, t, seed=i)
-    csv_path, pq_path = write_tables(dirs["clf"], args.features)
+    suite = SUITE
+    if args.data:
+        dirs = {"clf": args.data, "reg": args.data}
+        meta = json.load(open(os.path.join(args.data, "meta.json")))
+        p = {"max_iter": args.max_iter}
+        if args.categorical:
+            p["categorical_features"] = ",".join(str(c) for c in meta["categorical"])
+        suite = [("HistGradientBoostingClassifier", "clf", "estimator", p, None)]
+        csv_path = pq_path = ""
+        args.rows, args.features, args.test_rows = meta["n_train"], meta["d"], meta["n_test"]
+    else:
+        base = os.path.join(ROOT, "target", "bench_large", f"{args.rows}x{args.features}")
+        dirs = {t: os.path.join(base, t) for t in ("clf", "reg")}
+        for i, (t, dname) in enumerate(dirs.items()):
+            generate(dname, args.rows, args.test_rows, args.features, t, seed=i)
+        csv_path, pq_path = write_tables(dirs["clf"], args.features)
 
     if "dsml" in libs:
         subprocess.run(["cargo", "build", "--profile", args.profile, "-p", "dsml-learn", "--example", "bench_large"],
@@ -238,7 +264,7 @@ def main():
 
     only = [s for s in (args.only or "").split(",") if s]
     results = []
-    for name, task, kind, params, predict_rows in SUITE:
+    for name, task, kind, params, predict_rows in suite:
         if only and not any(o in name for o in only):
             continue
         dname = dirs[task]

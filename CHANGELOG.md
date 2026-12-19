@@ -17,6 +17,9 @@ All notable changes to this project are documented here. The format follows
 * **Sparse input:** `fit_sparse`, `predict_sparse` and `predict_proba_sparse` take a
   `CsrMatrix`. Exclusive feature bundling packs features that are never non-zero together
   into shared columns; the fitted trees are ordinary per-feature trees.
+* **Public-dataset benchmarks:** `scripts/fetch_datasets.py` (Higgs, Airline, Epsilon, Criteo),
+  `bench_large.py --data <dir> [--categorical]`, `bench_sparse <dir>` and
+  `scripts/bench_sparse_libs.py`. Results are in BENCHMARKS.md.
 * **`quantized_grad`:** 8-bit stochastically rounded gradients and hessians, packed with the
   count into one integer per row.
 * **Histogram backends:** the `HistBackend` trait and `fit_with_backend`, with a CPU reference
@@ -55,6 +58,12 @@ All notable changes to this project are documented here. The format follows
 * `#[state(default)]` lets new estimator fields load from older model artifacts.
 * `scripts/bench_large.py`: 1M+ row benchmarks against scikit-learn, LightGBM and XGBoost
   (whichever are installed).
+
+### Fixed
+* `fit_sparse` no longer runs out of memory with very many sparse features (for example 1M hashed
+  Criteo columns). Feature bundling reuses the slot of a full bundle instead of giving every later
+  feature its own column, and it leaves out features active in fewer rows than `min_samples_leaf`.
+  Leaving them out is exact, because they cannot produce a valid split.
 
 ### Changed
 * `HistGradientBoosting*` fits 1.6× faster at 1M rows and now trains faster than LightGBM and

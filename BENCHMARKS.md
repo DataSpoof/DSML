@@ -218,12 +218,75 @@ The row lists and readbacks for each node cost more than the GPU saves in histog
 speed-up needs row partitioning on the device as well. `bindings/dsml-gpu/examples/hist_bench.rs` measures
 other hardware.
 
+### Public datasets (2026-12-19)
+
+`HistGradientBoostingClassifier` with 100 trees, 31 leaves, learning rate 0.1, histogram method and all cores. DSML
+was built in `release`. The other libraries use the versions above. One core was busy with a background dataset
+download during these runs. Fetch and convert the data with `scripts/fetch_datasets.py`, then run
+`python scripts/bench_large.py --data target/datasets/<name> [--categorical]`.
+
+**Higgs:** 10,500,000 training rows × 28 features; test set is the standard last 500,000 rows.
+
+| library | fit (s) | predict 500k rows (s) | accuracy | peak MB |
+|---|---|---|---|---|
+| **DSML** | **57.8** | 0.65 | **0.7318** | 4489 |
+| XGBoost | 69.6 | **0.36** | 0.7314 | 3691 |
+| LightGBM | 95.6 | 1.09 | 0.7316 | 3473 |
+| scikit-learn | 98.8 | 0.77 | 0.7311 | **3244** |
+
+**Epsilon:** the first 100,000 rows of the LIBSVM `epsilon_normalized` training set × 2,000 dense features. The test
+set is the first 25,000 rows of its test file.
+
+| library | fit (s) | predict 25k rows (s) | accuracy | peak MB |
+|---|---|---|---|---|
+| **DSML** | **59.0** | **0.11** | 0.8283 | 3055 |
+| LightGBM | 70.0 | 0.42 | 0.8303 | 5479 |
+| scikit-learn | 77.7 | 0.24 | **0.8322** | **2540** |
+| XGBoost | 116.3 | 0.13 | 0.8289 | 3412 |
+
+DSML trains fastest here but has the lowest accuracy. The gap to scikit-learn (0.0039) is about 1.6 standard
+errors on 25,000 test rows, so it may be noise, but it is not a win.
+
+**Airline:** the 10M-row `train-10m.csv` and `test.csv` (100,000 rows) from the szilard/benchm-ml benchmark, predicting
+departure delays over 15 minutes. The 8 features are month, day of month, day of week, departure time, carrier,
+origin, destination and distance. Carrier, origin and destination are ranked by training frequency; ranks of 253
+and above share one code.
+
+| encoding | library | fit (s) | predict 100k rows (s) | accuracy |
+|---|---|---|---|---|
+| codes as numbers | **DSML** | **23.1–31.2** | **0.055** | **0.7991** |
+| | scikit-learn | 44.6 | 0.104 | 0.7982 |
+| | LightGBM | 45.1 | 0.214 | 0.7983 |
+| | XGBoost | 49.9 | 0.071 | 0.7985 |
+| native categories | **DSML** | **27.5** | **0.089** | 0.8025 |
+| | LightGBM | 43.4 | 0.304 | 0.8018 |
+| | scikit-learn | 51.7 | 0.145 | **0.8026** |
+
+**Criteo (sparse):** the first 2,000,000 rows of the Kaggle 2014 Criteo training set, from the LIBSVM copy
+(`criteo.kaggle2014.svm`), for training; the next 500,000 rows for testing. About 1M hashed sparse features, 39
+non-zeros per row, all three libraries given CSR input. Run with `bench_sparse target/datasets/criteo 100` and
+`python scripts/bench_sparse_libs.py target/datasets/criteo`.
+
+| library | fit (s) | predict 500k rows (s) | accuracy | log-loss |
+|---|---|---|---|---|
+| **DSML** `fit_sparse` | **112.8** | **2.25** | **0.78058** | **0.47553** |
+| XGBoost | 217.7 | 109.2 | 0.78048 | 0.47555 |
+| LightGBM | 904.3 | 3.55 | 0.78050 | 0.47564 |
+
+LightGBM's time includes building its dataset over the 1M sparse columns. Before the fix in this round, DSML ran
+out of memory on this data. Its feature bundling gave each feature its own bin column once 128 bundles were open.
+Now a full bundle is retired and its slot reused. Features active in fewer rows than `min_samples_leaf` are left
+out, which is exact, because they cannot produce a valid split.
+
+XGBoost is missing from the categorical rows because its native categorical input needs pandas category dtypes,
+and pandas was not installed. On Higgs, Airline and Criteo DSML trains 1.2–8× faster than the others with the same or
+better accuracy. On Epsilon it is fastest but slightly less accurate. It uses the most peak memory on Higgs, because its input is a dense `f64` matrix.
+
 **Accuracy features.** New this round: native categorical splits, monotonic and interaction constraints,
 quantile / absolute / Poisson / gamma / Tweedie losses, and LambdaMART ranking. They are tested for
 correctness: monotonicity holds on a grid, interaction paths stay within a group, category subsets are
-learned in a single split, quantile coverage is within 0.05, and NDCG@10 exceeds 0.95. They have not yet
-been benchmarked against LightGBM or CatBoost on public datasets such as Higgs, Airline or Criteo, which
-would need downloading those datasets.
+learned in a single split, quantile coverage is within 0.05, and NDCG@10 exceeds 0.95. The public-dataset
+results are above.
 
 ## Reading these numbers honestly
 
