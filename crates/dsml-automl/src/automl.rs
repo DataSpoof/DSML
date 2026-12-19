@@ -201,6 +201,34 @@ pub fn default_families(task: Task, n_samples: usize) -> Vec<Family> {
     v
 }
 
+/// The per-family optimiser.
+enum Opt {
+    Bayes(Box<BayesianOptimizer>),
+    Tpe(Box<crate::tpe::TpeOptimizer>),
+}
+
+impl Opt {
+    fn new(tpe: bool, space: SearchSpace, seed: u64) -> Self {
+        if tpe {
+            Opt::Tpe(Box::new(crate::tpe::TpeOptimizer::new(space, seed)))
+        } else {
+            Opt::Bayes(Box::new(BayesianOptimizer::new(space, seed)))
+        }
+    }
+    fn ask(&mut self) -> (Vec<f64>, Params) {
+        match self {
+            Opt::Bayes(b) => b.ask(),
+            Opt::Tpe(t) => t.ask(),
+        }
+    }
+    fn tell(&mut self, u: Vec<f64>, y: f64) {
+        match self {
+            Opt::Bayes(b) => b.tell(u, y),
+            Opt::Tpe(t) => t.tell(u, y),
+        }
+    }
+}
+
 #[derive(Clone, dsml_derive::State)]
 pub struct AutoML {
     pub task: Task,
@@ -212,6 +240,11 @@ pub struct AutoML {
     pub include: Option<Vec<String>>,
     pub ensemble_size: usize,
     pub seed: u64,
+    /// Hyper-parameter optimiser per family: `"bayes"` (Gaussian process, the
+    /// default; strongest with few evaluations) or `"tpe"` (Tree-structured Parzen
+    /// Estimator; scales to many evaluations and dimensions).
+    #[state(default)]
+    pub optimizer: String,
     pub report_: Option<AutoMLReport>,
     best_: Option<Box<dyn Estimator>>,
     ensemble_: Vec<Box<dyn Estimator>>,
@@ -228,6 +261,7 @@ impl Default for AutoML {
             include: None,
             ensemble_size: 3,
             seed: 0,
+            optimizer: String::new(),
             report_: None,
             best_: None,
             ensemble_: vec![],
@@ -357,12 +391,22 @@ impl Estimator for AutoML {
                 return Err(DsmlError::invalid("`include` matched no model family"));
             }
         }
+        let use_tpe = match self.optimizer.as_str() {
+            "" | "bayes" => false,
+            "tpe" => true,
+            other => {
+                return Err(DsmlError::param(
+                    "optimizer",
+                    format!("`{other}`: use \"bayes\" or \"tpe\""),
+                ))
+            }
+        };
         let opts = CvOptions::default().folds(folds).scoring(&scoring);
         let per_family = self.time_budget_secs / fams.len() as f64;
         let mut rows: Vec<LeaderboardRow> = vec![];
         for (fi, f) in fams.iter().enumerate() {
             let tf = Instant::now();
-            let mut bo = BayesianOptimizer::new(f.space.clone(), self.seed.wrapping_add(fi as u64));
+            let mut bo = Opt::new(use_tpe, f.space.clone(), self.seed.wrapping_add(fi as u64));
             let mut best: Option<(Params, f64, f64)> = None;
             let mut evals = 0;
             let mut last_err: Option<String> = None;
@@ -550,5 +594,26 @@ mod tests {
         assert_eq!(rep.leaderboard[0].model, "Ridge");
         assert!(rep.warnings.iter().any(|w| w.contains("missing")));
         assert!(rep.render().contains("Ridge"));
+    }
+
+    #[test]
+    fn automl_with_tpe_optimizer() {
+        let (x, y) = datasets::make_classification(300, 6, 4, 3, 1.5, 0);
+        let mut a = AutoML {
+            max_evals_per_model: 12,
+            cv_folds: 3,
+            optimizer: "tpe".into(),
+            include: Some(vec![
+                "HistGradientBoostingClassifier".into(),
+                "LogisticRegression".into(),
+            ]),
+            ..Default::default()
+        };
+        a.fit(&x, &y).unwrap();
+        let rep = a.report_.clone().unwrap();
+        assert!(rep.leaderboard[0].cv_score > 0.8, "{}", rep.render());
+        assert!(rep.leaderboard.iter().any(|r| r.n_evals > 8));
+        a.optimizer = "grid".into();
+        assert!(a.fit(&x, &y).is_err());
     }
 }
