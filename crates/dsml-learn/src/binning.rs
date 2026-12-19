@@ -32,7 +32,54 @@ pub struct Binner {
     pub categorical: Vec<bool>,
 }
 
+/// Bin edges from a feature's sorted distinct values: midpoints when there are at
+/// most `max_bins` of them, quantiles otherwise.
+pub(crate) fn edges_from_distinct(v: &[f64], max_bins: usize) -> Vec<f64> {
+    if v.len() <= max_bins {
+        v.windows(2).map(|w| w[0] + (w[1] - w[0]) / 2.0).collect()
+    } else {
+        let mut e: Vec<f64> = (1..max_bins)
+            .map(|i| dsml_numerical::stats::quantile_sorted(v, i as f64 / max_bins as f64))
+            .collect();
+        e.dedup();
+        // an edge equal to the largest value would leave its upper bin empty
+        if e.last() == v.last() {
+            e.pop();
+        }
+        e
+    }
+}
+
 impl Binner {
+    /// Edges for sparse data (columns of `x`, implicit entries are 0): the same edges
+    /// as [`Binner::fit`] on the dense matrix, computed from the stored values.
+    pub fn fit_sparse(x: &dsml_core::sparse::CscMatrix, max_bins: usize) -> Self {
+        let max_bins = max_bins.clamp(2, MAX_BINS);
+        let threads = if x.data.len() > 100_000 {
+            default_threads()
+        } else {
+            1
+        };
+        let edges = par_range(x.cols, threads, |j| {
+            let (a, b) = (x.indptr[j], x.indptr[j + 1]);
+            let mut v: Vec<f64> = x.data[a..b]
+                .iter()
+                .copied()
+                .filter(|a| !a.is_nan())
+                .collect();
+            if b - a < x.rows {
+                v.push(0.0);
+            }
+            v.sort_unstable_by(f64::total_cmp);
+            v.dedup();
+            edges_from_distinct(&v, max_bins)
+        });
+        Binner {
+            edges,
+            categorical: vec![],
+        }
+    }
+
     /// Learn the edges of every column of `x` (at most `max_bins` bins per feature).
     pub fn fit(x: &Matrix, max_bins: usize) -> Self {
         let max_bins = max_bins.clamp(2, MAX_BINS);
@@ -61,19 +108,7 @@ impl Binner {
             };
             v.sort_unstable_by(f64::total_cmp);
             v.dedup();
-            if v.len() <= max_bins {
-                v.windows(2).map(|w| w[0] + (w[1] - w[0]) / 2.0).collect()
-            } else {
-                let mut e: Vec<f64> = (1..max_bins)
-                    .map(|i| dsml_numerical::stats::quantile_sorted(&v, i as f64 / max_bins as f64))
-                    .collect();
-                e.dedup();
-                // an edge equal to the largest value would leave its upper bin empty
-                if e.last() == v.last() {
-                    e.pop();
-                }
-                e
-            }
+            edges_from_distinct(&v, max_bins)
         });
         Binner {
             edges,

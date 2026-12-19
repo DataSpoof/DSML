@@ -15,7 +15,7 @@
 
 use crate::common::*;
 use dsml_core::parallel::{default_threads, par_range, scoped_pool, Pool};
-use dsml_core::{DsmlError, Estimator, Matrix, Result, Rng};
+use dsml_core::{CsrMatrix, DsmlError, Estimator, Matrix, Result, Rng};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -401,6 +401,7 @@ struct NodeCons<'a> {
 /// Smoothing added to the hessian sum when ordering categories (LightGBM `cat_smooth`).
 const CAT_SMOOTH: f64 = 10.0;
 
+#[allow(clippy::too_many_arguments)]
 fn best_split(
     hist: &Hist,
     nbins: &[usize],
@@ -411,6 +412,111 @@ fn best_split(
     cons: &NodeCons<'_>,
     feats: std::ops::Range<usize>,
 ) -> Option<SplitInfo> {
+    let mut best: Option<SplitInfo> = None;
+    let mut scratch = Scan::default();
+    for f in feats {
+        if cons.allowed.is_some_and(|a| !a[f]) {
+            continue;
+        }
+        let Some(bd) = &p.bundling else {
+            let mono = p.monotonic.get(f).copied().unwrap_or(0);
+            let is_cat = p.categorical.get(f).copied().unwrap_or(false);
+            scan_feature(
+                hist.feature(f),
+                nbins[f],
+                f,
+                mono,
+                is_cat,
+                (gt, ht, n),
+                p,
+                cons,
+                &mut scratch,
+                &mut best,
+            );
+            continue;
+        };
+        // bundle: rebuild each member's histogram (its default bin holds the rest)
+        let hb = hist.feature(f);
+        for m in &bd.members[f] {
+            let fh = &mut scratch.member;
+            fh.iter_mut().for_each(|e| *e = [0.0; 3]);
+            let mut rest = [gt, ht, n];
+            for c in m.offset..m.offset + m.n_bins - 1 {
+                let e = hb[c];
+                fh[m.decode(c).expect("member bin") as usize] = e;
+                for (r, v) in rest.iter_mut().zip(e) {
+                    *r -= v;
+                }
+            }
+            fh[m.zero_bin as usize] = rest;
+            let before = best.map(|s| s.gain);
+            let fh = std::mem::take(&mut scratch.member);
+            scan_feature(
+                &fh,
+                m.n_bins,
+                m.feature,
+                0,
+                false,
+                (gt, ht, n),
+                p,
+                cons,
+                &mut scratch,
+                &mut best,
+            );
+            scratch.member = fh;
+            // a new best on this member: express it as a bitset over the bundle's bins
+            if let Some(s) = best
+                .as_mut()
+                .filter(|s| Some(s.gain) != before && s.feature == m.feature && s.cat.is_none())
+            {
+                let t = s.bin;
+                let left0 = m.zero_bin <= t;
+                let mut w = [0u64; 4];
+                for c in 0..bd.n_bins[f] {
+                    let left = m.decode(c).map_or(left0, |b| b <= t);
+                    if left {
+                        w[c >> 6] |= 1 << (c & 63);
+                    }
+                }
+                s.feature = f;
+                s.cat = Some(w);
+                s.missing_left = false;
+            }
+        }
+    }
+    best
+}
+
+/// Reusable buffers of [`best_split`].
+struct Scan {
+    order: Vec<(f64, usize)>,
+    member: Vec<[f64; 3]>,
+}
+
+impl Default for Scan {
+    fn default() -> Self {
+        Scan {
+            order: vec![],
+            member: vec![[0.0; 3]; SLOTS],
+        }
+    }
+}
+
+/// Scan one feature's histogram `hf` (`nb` bins plus the missing slot) and update
+/// `best` with any better split.
+#[allow(clippy::too_many_arguments)]
+fn scan_feature(
+    hf: &[[f64; 3]],
+    nb: usize,
+    f: usize,
+    mono: i8,
+    is_cat: bool,
+    (gt, ht, n): (f64, f64, f64),
+    p: &GrowParams,
+    cons: &NodeCons<'_>,
+    scratch: &mut Scan,
+    best: &mut Option<SplitInfo>,
+) {
     let value = |g: f64, h: f64| (-g / (h + p.l2)).clamp(cons.lo, cons.hi);
     let bounded = cons.lo > f64::NEG_INFINITY || cons.hi < f64::INFINITY;
     // loss reduction of a leaf with sums (g, h) at its (constrained) optimal value;
@@ -425,87 +531,257 @@ fn best_split(
     };
     let parent = score(gt, ht);
     let msl = p.min_samples_leaf as f64;
-    let mut best: Option<SplitInfo> = None;
-    let mut order: Vec<(f64, usize)> = Vec::new();
-    for f in feats {
-        let nb = nbins[f];
-        if cons.allowed.is_some_and(|a| !a[f]) {
-            continue;
-        }
-        let hf = hist.feature(f);
-        let miss = hf[MISSING as usize];
-        let mono = p.monotonic.get(f).copied().unwrap_or(0);
-        let is_cat = p.categorical.get(f).copied().unwrap_or(false);
-        // bins in scan order: ascending for numeric features; for categorical ones the
-        // non-empty categories sorted by gradient / hessian, so a prefix is a subset
-        order.clear();
-        if is_cat {
-            order.extend(
-                hf.iter()
-                    .enumerate()
-                    .take(nb)
-                    .filter(|(_, e)| e[2] > 0.0)
-                    .map(|(b, e)| (e[0] / (e[1] + CAT_SMOOTH), b)),
-            );
-            order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        }
-        let steps = if is_cat {
-            order.len().saturating_sub(1)
+    let miss = hf[MISSING as usize];
+    // bins in scan order: ascending for numeric features; for categorical ones the
+    // non-empty categories sorted by gradient / hessian, so a prefix is a subset
+    let order = &mut scratch.order;
+    order.clear();
+    if is_cat {
+        order.extend(
+            hf.iter()
+                .enumerate()
+                .take(nb)
+                .filter(|(_, e)| e[2] > 0.0)
+                .map(|(b, e)| (e[0] / (e[1] + CAT_SMOOTH), b)),
+        );
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    }
+    let steps = if is_cat {
+        order.len().saturating_sub(1)
+    } else {
+        nb.saturating_sub(1)
+    };
+    for missing_left in [false, true] {
+        let (mut gl, mut hl, mut nl) = if missing_left {
+            (miss[0], miss[1], miss[2])
         } else {
-            nb.saturating_sub(1)
+            (0.0, 0.0, 0.0)
         };
-        for missing_left in [false, true] {
-            let (mut gl, mut hl, mut nl) = if missing_left {
-                (miss[0], miss[1], miss[2])
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            for j in 0..steps {
-                let b = if is_cat { order[j].1 } else { j };
-                let e = hf[b];
-                gl += e[0];
-                hl += e[1];
-                nl += e[2];
-                if !is_cat && e[2] == 0.0 && !(missing_left && j == 0) {
-                    continue; // same partition as the previous bin
-                }
-                let nr = n - nl;
-                if nl < msl || nr < msl {
+        for j in 0..steps {
+            let b = if is_cat { order[j].1 } else { j };
+            let e = hf[b];
+            gl += e[0];
+            hl += e[1];
+            nl += e[2];
+            if !is_cat && e[2] == 0.0 && !(missing_left && j == 0) {
+                continue; // same partition as the previous bin
+            }
+            let nr = n - nl;
+            if nl < msl || nr < msl {
+                continue;
+            }
+            if mono != 0 && !is_cat {
+                let (wl, wr) = (value(gl, hl), value(gt - gl, ht - hl));
+                if (mono > 0 && wl > wr) || (mono < 0 && wl < wr) {
                     continue;
                 }
-                if mono != 0 && !is_cat {
-                    let (wl, wr) = (value(gl, hl), value(gt - gl, ht - hl));
-                    if (mono > 0 && wl > wr) || (mono < 0 && wl < wr) {
-                        continue;
-                    }
-                }
-                let gain = score(gl, hl) + score(gt - gl, ht - hl) - parent;
-                if gain > best.as_ref().map(|s| s.gain).unwrap_or(1e-12) {
-                    let cat = is_cat.then(|| {
-                        let mut w = [0u64; 4];
-                        for &(_, c) in &order[..=j] {
-                            w[c >> 6] |= 1 << (c & 63);
-                        }
-                        w
-                    });
-                    best = Some(SplitInfo {
-                        gain,
-                        feature: f,
-                        bin: b as u8,
-                        missing_left,
-                        gl,
-                        hl,
-                        nl,
-                        cat,
-                    });
-                }
             }
-            if miss[2] == 0.0 {
-                break; // no missing values: direction irrelevant
+            let gain = score(gl, hl) + score(gt - gl, ht - hl) - parent;
+            if gain > best.as_ref().map(|s| s.gain).unwrap_or(1e-12) {
+                let cat = is_cat.then(|| {
+                    let mut w = [0u64; 4];
+                    for &(_, c) in &order[..=j] {
+                        w[c >> 6] |= 1 << (c & 63);
+                    }
+                    w
+                });
+                *best = Some(SplitInfo {
+                    gain,
+                    feature: f,
+                    bin: b as u8,
+                    missing_left,
+                    gl,
+                    hl,
+                    nl,
+                    cat,
+                });
             }
         }
+        if miss[2] == 0.0 {
+            break; // no missing values: direction irrelevant
+        }
     }
-    best
+}
+
+/// One feature inside an exclusive-feature bundle.
+#[derive(Clone, Copy, Debug)]
+struct BundleMember {
+    feature: usize,
+    /// First bundle bin of this feature's non-default bins.
+    offset: usize,
+    /// The feature's bin of the value 0 (its "default" bin, stored as bundle bin 0).
+    zero_bin: u8,
+    /// Bins of the feature (including the default one).
+    n_bins: usize,
+}
+
+impl BundleMember {
+    /// Bundle bin of feature bin `b` (`b != zero_bin`).
+    #[inline]
+    fn encode(&self, b: u8) -> u8 {
+        let i = if b < self.zero_bin { b } else { b - 1 } as usize;
+        (self.offset + i) as u8
+    }
+    /// Feature bin of bundle bin `c`, if `c` belongs to this feature.
+    #[inline]
+    fn decode(&self, c: usize) -> Option<u8> {
+        if c < self.offset || c >= self.offset + self.n_bins - 1 {
+            return None;
+        }
+        let i = (c - self.offset) as u8;
+        Some(if i < self.zero_bin { i } else { i + 1 })
+    }
+}
+
+/// Exclusive feature bundling (LightGBM's EFB) for sparse input: features that are
+/// never non-default in the same row share one byte column. Bundle bin 0 means "every
+/// member at its default bin"; each member's other bins follow at its offset. The
+/// bundling is exact (no conflicting rows), so trees grown on bundles are the trees
+/// grown on the original features.
+#[derive(Clone, Debug)]
+struct Bundling {
+    members: Vec<Vec<BundleMember>>,
+    n_bins: Vec<usize>,
+}
+
+/// Rows-occupied bitmaps are kept for at most this many open bundles.
+const MAX_OPEN_BUNDLES: usize = 128;
+
+impl Bundling {
+    fn build(x: &dsml_core::sparse::CscMatrix, binner: &Binner) -> Self {
+        let n = x.rows;
+        let zero_bin: Vec<u8> = (0..x.cols).map(|f| binner.bin(f, 0.0)).collect();
+        // rows where each feature is off its default bin
+        let zb = &zero_bin;
+        let active_rows = |f: usize| {
+            (x.indptr[f]..x.indptr[f + 1])
+                .filter(move |&k| binner.bin(f, x.data[k]) != zb[f])
+                .map(move |k| x.indices[k])
+        };
+        let nnz: Vec<usize> = (0..x.cols).map(|f| active_rows(f).count()).collect();
+        let mut order: Vec<usize> = (0..x.cols)
+            .filter(|&f| binner.n_bins(f) > 1 && nnz[f] > 0)
+            .collect();
+        order.sort_by(|&a, &b| nnz[b].cmp(&nnz[a]).then(a.cmp(&b)));
+        struct Open {
+            bundle: usize,
+            used: Vec<u64>,
+        }
+        let mut members: Vec<Vec<BundleMember>> = vec![];
+        let mut n_bins: Vec<usize> = vec![];
+        let mut open: Vec<Open> = vec![];
+        for f in order {
+            let need = binner.n_bins(f) - 1;
+            let mut placed = None;
+            // dense features would conflict with everything: give them their own bundle
+            if nnz[f] * 2 <= n {
+                for (oi, o) in open.iter().enumerate() {
+                    if n_bins[o.bundle] + need > MISSING as usize {
+                        continue;
+                    }
+                    if active_rows(f).all(|r| (o.used[r >> 6] >> (r & 63)) & 1 == 0) {
+                        placed = Some(oi);
+                        break;
+                    }
+                }
+            }
+            let oi = match placed {
+                Some(oi) => oi,
+                None => {
+                    members.push(vec![]);
+                    n_bins.push(1);
+                    if open.len() == MAX_OPEN_BUNDLES || nnz[f] * 2 > n {
+                        // no bitmap: this bundle stays single-feature
+                        let b = members.len() - 1;
+                        members[b].push(BundleMember {
+                            feature: f,
+                            offset: 1,
+                            zero_bin: zero_bin[f],
+                            n_bins: need + 1,
+                        });
+                        n_bins[b] += need;
+                        continue;
+                    }
+                    open.push(Open {
+                        bundle: members.len() - 1,
+                        used: vec![0; n.div_ceil(64)],
+                    });
+                    open.len() - 1
+                }
+            };
+            let o = &mut open[oi];
+            for r in active_rows(f) {
+                o.used[r >> 6] |= 1 << (r & 63);
+            }
+            let b = o.bundle;
+            members[b].push(BundleMember {
+                feature: f,
+                offset: n_bins[b],
+                zero_bin: zero_bin[f],
+                n_bins: need + 1,
+            });
+            n_bins[b] += need;
+        }
+        if members.is_empty() {
+            // every feature constant: one empty bundle keeps the trainer's shapes valid
+            members.push(vec![]);
+            n_bins.push(1);
+        }
+        Bundling { members, n_bins }
+    }
+
+    /// Column-major bundle bins of the rows of `x`.
+    fn encode(&self, x: &dsml_core::sparse::CscMatrix, binner: &Binner) -> Vec<Vec<u8>> {
+        let threads = if x.data.len() > 100_000 {
+            default_threads()
+        } else {
+            1
+        };
+        par_range(self.members.len(), threads, |b| {
+            let mut col = vec![0u8; x.rows];
+            for m in &self.members[b] {
+                let f = m.feature;
+                for k in x.indptr[f]..x.indptr[f + 1] {
+                    let fb = binner.bin(f, x.data[k]);
+                    if fb != m.zero_bin {
+                        col[x.indices[k]] = m.encode(fb);
+                    }
+                }
+            }
+            col
+        })
+    }
+
+    /// Rewrite a tree grown on bundles (splits are bundle-bin bitsets) as ordinary
+    /// threshold splits on the original features. Every bundle split separates one
+    /// member's bins by a threshold, so the member and threshold are recoverable.
+    fn unbundle(&self, tree: &mut HTree) {
+        for nd in tree.nodes.iter_mut().filter(|n| !n.leaf) {
+            let j = nd.feature;
+            let left0 = bit(&nd.cat_left, 0);
+            let mut found = None;
+            for m in &self.members[j] {
+                let left = |b: u8| {
+                    if b == m.zero_bin {
+                        left0
+                    } else {
+                        bit(&nd.cat_left, m.encode(b))
+                    }
+                };
+                if (0..m.n_bins as u8).any(|b| left(b) != left0) {
+                    let t = (0..m.n_bins as u8).filter(|&b| left(b)).max().unwrap_or(0);
+                    found = Some((m.feature, t));
+                    break;
+                }
+            }
+            let (f, t) = found.expect("a bundle split separates one member's bins");
+            nd.feature = f;
+            nd.bin_threshold = u16::from(t);
+            // NaN at prediction time is treated like 0
+            nd.missing_left = left0;
+            nd.cat_left = vec![];
+        }
+    }
 }
 
 /// Whether a row with bin `b` goes left under split `s` (branch-free).
@@ -618,6 +894,8 @@ struct Prepared {
     n_features: usize,
     /// Query-group row offsets (ranking only; empty otherwise).
     groups: Vec<usize>,
+    /// Set when `binned` holds exclusive-feature bundles (sparse input).
+    bundling: Option<Bundling>,
 }
 
 struct GrowParams {
@@ -632,6 +910,8 @@ struct GrowParams {
     categorical: Vec<bool>,
     /// Interaction-constraint groups, every feature in at least one (empty = none).
     groups: Vec<Vec<usize>>,
+    /// Exclusive feature bundles when training on sparse input.
+    bundling: Option<Arc<Bundling>>,
 }
 
 /// Training objective.
@@ -1668,6 +1948,7 @@ macro_rules! hgb {
                     n_features: x.ncols(),
                     binner,
                     groups,
+                    bundling: None,
                 };
                 self.train(prep, None)
             }
@@ -1770,6 +2051,7 @@ macro_rules! hgb {
                     n_features: d,
                     binner,
                     groups: vec![],
+                    bundling: None,
                 };
                 self.train(prep, None)
             }
@@ -1825,6 +2107,7 @@ macro_rules! hgb {
                     n_features: x.ncols(),
                     binner,
                     groups: vec![],
+                    bundling: None,
                 };
                 self.train(prep, Some(reducer))
             }
@@ -1833,14 +2116,17 @@ macro_rules! hgb {
             /// over all workers.
             fn train(&mut self, prep: Prepared, mut red: Reducer<'_>) -> Result<()> {
                 let subsample = self.check_params()?;
-                let Prepared { binner, binned, y, enc, binned_v, yv, cv, classes, n_features, groups } = prep;
+                let Prepared { binner, binned, y, enc, binned_v, yv, cv, classes, n_features, groups, bundling } = prep;
                 let loss = self.loss_fn()?;
                 if !$classifier {
                     loss.check_targets(&y)?;
                 }
                 let mut rng = Rng::from_option(self.random_state).fork(1);
                 let n = y.len();
-                let nbins: Vec<usize> = (0..binned.len()).map(|f| binner.n_bins(f)).collect();
+                let nbins: Vec<usize> = match &bundling {
+                    Some(bd) => bd.n_bins.clone(),
+                    None => (0..binned.len()).map(|f| binner.n_bins(f)).collect(),
+                };
                 let k = if $classifier { if classes.len() == 2 { 1 } else { classes.len() } } else { 1 };
                 // baseline from (global) class counts or target sum
                 let mut stats = if $classifier {
@@ -1878,7 +2164,11 @@ macro_rules! hgb {
                 self.n_features = Some(n_features);
                 let categorical: Vec<bool> = (0..n_features).map(|f| binner_ref_is_cat(&self.binner, f)).collect();
                 let (monotonic, igroups) = self.constraints(n_features, k, &categorical, loss)?;
-                let gp = GrowParams { max_leaf_nodes: self.max_leaf_nodes.max(2), max_depth: self.max_depth, min_samples_leaf: self.min_samples_leaf.max(1), l2: self.l2_regularization.max(0.0) + 1e-12, lr: self.learning_rate, monotonic, categorical, groups: igroups };
+                if bundling.is_some() && (!monotonic.is_empty() || !igroups.is_empty() || categorical.contains(&true)) {
+                    return Err(DsmlError::unsupported("sparse input does not support monotonic, interaction or categorical options"));
+                }
+                let bundling = bundling.map(Arc::new);
+                let gp = GrowParams { max_leaf_nodes: self.max_leaf_nodes.max(2), max_depth: self.max_depth, min_samples_leaf: self.min_samples_leaf.max(1), l2: self.l2_regularization.max(0.0) + 1e-12, lr: self.learning_rate, monotonic, categorical, groups: igroups, bundling: bundling.clone() };
                 let const_hess = !$classifier && loss.const_hess() && !self.goss;
                 if n > u32::MAX as usize {
                     return Err(DsmlError::resource("HistGradientBoosting supports at most 2^32 - 1 training rows per worker"));
@@ -2045,7 +2335,123 @@ macro_rules! hgb {
                         }
                     }
                 });
+                if let Some(bd) = &bundling {
+                    // trees were grown on bundles: rewrite them on the original features
+                    for t in self.trees.iter_mut().flatten() {
+                        bd.unbundle(t);
+                    }
+                }
                 Ok(())
+            }
+
+            /// Fit on sparse CSR input (implicit entries are 0; NaN is not allowed).
+            /// Mutually exclusive features (e.g. one-hot or bag-of-words columns that are
+            /// never non-zero together) are bundled into shared columns, so memory and
+            /// time scale with the bundles rather than the raw feature count. The fitted
+            /// model is the same kind as from [`Estimator::fit`] and predicts dense or
+            /// sparse input ([`predict_sparse`](Self::predict_sparse)).
+            pub fn fit_sparse(&mut self, x: &CsrMatrix, y: &[f64]) -> Result<()> {
+                x.validate()?;
+                if y.len() != x.rows {
+                    return Err(DsmlError::shape("fit_sparse y", x.rows, y.len()));
+                }
+                if x.data.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+                    return Err(DsmlError::invalid("fit_sparse: values must be finite"));
+                }
+                self.check_params()?;
+                let loss = self.loss_fn()?;
+                if loss == Loss::LambdaRank {
+                    return Err(DsmlError::param("loss", "lambdarank needs query groups: use fit_ranking"));
+                }
+                let (classes, enc_all) = if $classifier {
+                    let c = check_classification_targets(y)?;
+                    let e = encode_labels(y, &c)?;
+                    (c, e)
+                } else {
+                    (vec![], vec![])
+                };
+                let (tr, va) = self.validation_split(x.rows);
+                let xt = if va.is_empty() { x.to_csc() } else { x.select_rows(&tr).to_csc() };
+                let binner = Binner::fit_sparse(&xt, self.max_bins);
+                let bundling = Bundling::build(&xt, &binner);
+                let prep = Prepared {
+                    binned: bundling.encode(&xt, &binner),
+                    y: tr.iter().map(|&i| y[i]).collect(),
+                    enc: if $classifier { tr.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
+                    binned_v: if va.is_empty() { vec![] } else { bundling.encode(&x.select_rows(&va).to_csc(), &binner) },
+                    yv: va.iter().map(|&i| y[i]).collect(),
+                    cv: if $classifier { va.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
+                    classes,
+                    n_features: x.cols,
+                    binner,
+                    groups: vec![],
+                    bundling: Some(bundling),
+                };
+                self.train(prep, None)
+            }
+
+            /// Raw scores of sparse rows: each thread keeps one dense scratch row, sets a
+            /// row's stored entries, evaluates the forest and clears them again, so the
+            /// cost per row is its non-zeros plus the tree traversals.
+            fn raw_sparse(&self, x: &CsrMatrix) -> Result<Matrix> {
+                x.validate()?;
+                if Some(x.cols) != self.n_features {
+                    return Err(DsmlError::shape("predict_sparse features", self.n_features.unwrap_or(0), x.cols));
+                }
+                let b = self.binner.as_ref().ok_or_else(|| DsmlError::not_fitted($name))?;
+                let k = self.baseline.len();
+                let forest = FlatForest::new(&self.trees, b);
+                const BLOCK: usize = 256;
+                let threads = if x.rows * self.trees.len().max(1) > 20_000 { default_threads() } else { 1 };
+                let blocks = par_range(x.rows.div_ceil(BLOCK), threads, |bi| {
+                    let mut row = vec![0.0; x.cols];
+                    let mut out = Vec::with_capacity(BLOCK * k);
+                    for r in bi * BLOCK..((bi + 1) * BLOCK).min(x.rows) {
+                        let (a, z) = (x.indptr[r], x.indptr[r + 1]);
+                        for j in a..z {
+                            row[x.indices[j]] = x.data[j];
+                        }
+                        let mut acc = self.baseline.clone();
+                        for (t, &root) in forest.roots.iter().enumerate() {
+                            acc[t % k] += forest.eval(root, &row);
+                        }
+                        out.extend_from_slice(&acc);
+                        for j in a..z {
+                            row[x.indices[j]] = 0.0;
+                        }
+                    }
+                    out
+                });
+                Matrix::from_vec(x.rows, k, blocks.concat())
+            }
+
+            /// [`Estimator::predict`] for sparse CSR input.
+            pub fn predict_sparse(&self, x: &CsrMatrix) -> Result<Vec<f64>> {
+                let raw = self.raw_sparse(x)?;
+                if $classifier {
+                    return Ok(proba_to_labels(&self.proba_from_raw(raw), &self.classes));
+                }
+                let raw = raw.col(0);
+                if self.loss_fn()?.log_link() {
+                    return Ok(raw.into_iter().map(f64::exp).collect());
+                }
+                Ok(raw)
+            }
+
+            /// [`Estimator::predict_proba`] for sparse CSR input (classifiers).
+            pub fn predict_proba_sparse(&self, x: &CsrMatrix) -> Result<Matrix> {
+                if !$classifier {
+                    return Err(DsmlError::unsupported("regressors have no predict_proba"));
+                }
+                Ok(self.proba_from_raw(self.raw_sparse(x)?))
+            }
+
+            fn proba_from_raw(&self, mut f: Matrix) -> Matrix {
+                if f.ncols() == 1 {
+                    return Matrix::from_fn(f.nrows(), 2, |r, c| { let p = dsml_numerical::special::sigmoid(f.get(r, 0)); if c == 1 { p } else { 1.0 - p } });
+                }
+                softmax_rows(&mut f);
+                f
             }
 
             pub fn new(max_iter: usize, learning_rate: f64) -> Self {
@@ -2107,6 +2513,7 @@ macro_rules! hgb {
                     n_features: x_all.ncols(),
                     binner,
                     groups: vec![],
+                    bundling: None,
                 };
                 self.train(prep, None)
             }
@@ -2126,12 +2533,7 @@ macro_rules! hgb {
                     return Err(DsmlError::unsupported("regressors have no predict_proba"));
                 }
                 check_fitted_predict_allow_nan(x, self.n_features, $name)?;
-                let mut f = self.raw(x);
-                if f.ncols() == 1 {
-                    return Ok(Matrix::from_fn(x.nrows(), 2, |r, c| { let p = dsml_numerical::special::sigmoid(f.get(r, 0)); if c == 1 { p } else { 1.0 - p } }));
-                }
-                softmax_rows(&mut f);
-                Ok(f)
+                Ok(self.proba_from_raw(self.raw(x)))
             }
             fn classes(&self) -> &[f64] {
                 &self.classes
@@ -2632,5 +3034,135 @@ mod tests {
             r2[0],
             r2[1]
         );
+    }
+
+    #[test]
+    fn sparse_fit_bundles_and_matches_dense() {
+        let mut rng = Rng::new(11);
+        // 8 one-hot groups of 30 categories plus 3 sparse numeric columns
+        let (n, groups, cats) = (3000, 8, 30);
+        let d = groups * cats + 3;
+        let mut x = Matrix::zeros(n, d);
+        let mut y = vec![0.0; n];
+        for i in 0..n {
+            let mut score = 0.0;
+            for g in 0..groups {
+                let c = rng.gen_range(cats);
+                x.set(i, g * cats + c, 1.0);
+                score += if c % 3 == 0 { 1.0 } else { -0.4 } * (g as f64 + 1.0).recip();
+            }
+            for j in 0..3 {
+                if rng.uniform(0.0, 1.0) < 0.2 {
+                    let v = rng.normal();
+                    x.set(i, groups * cats + j, v);
+                    score += 0.5 * v;
+                }
+            }
+            y[i] = f64::from(u8::from(score + 0.2 * rng.normal() > 0.0));
+        }
+        let csr = CsrMatrix::from_dense(&x);
+        let binner = Binner::fit_sparse(&csr.to_csc(), 255);
+        assert_eq!(
+            binner,
+            Binner::fit(&x, 255),
+            "sparse and dense bin edges agree"
+        );
+        let bd = Bundling::build(&csr.to_csc(), &binner);
+        assert!(
+            bd.members.len() < 20,
+            "{} bundles for {d} features",
+            bd.members.len()
+        );
+        let mut sp = HistGradientBoostingClassifier::new(30, 0.2);
+        sp.fit_sparse(&csr, &y).unwrap();
+        let mut de = sp.clone();
+        de.fit(&x, &y).unwrap();
+        // every bundle-space threshold split and its unbundled form decide every row alike
+        let cols = bd.encode(&csr.to_csc(), &binner);
+        for (j, ms) in bd.members.iter().enumerate() {
+            for m in ms {
+                for t in 0..m.n_bins as u8 - 1 {
+                    let left0 = m.zero_bin <= t;
+                    let mut w = [0u64; 4];
+                    for c in 0..bd.n_bins[j] {
+                        if m.decode(c).map_or(left0, |b| b <= t) {
+                            w[c >> 6] |= 1 << (c & 63);
+                        }
+                    }
+                    let leaf = |v| HNode {
+                        feature: 0,
+                        bin_threshold: 0,
+                        missing_left: false,
+                        left: 0,
+                        right: 0,
+                        value: v,
+                        leaf: true,
+                        cat_left: vec![],
+                    };
+                    let mut tree = HTree {
+                        nodes: vec![
+                            HNode {
+                                feature: j,
+                                leaf: false,
+                                left: 1,
+                                right: 2,
+                                cat_left: w.to_vec(),
+                                ..leaf(0.0)
+                            },
+                            leaf(1.0),
+                            leaf(2.0),
+                        ],
+                    };
+                    let bundled: Vec<f64> = (0..n).map(|i| tree.predict_cols(&cols, i)).collect();
+                    bd.unbundle(&mut tree);
+                    assert_eq!(tree.nodes[0].feature, m.feature);
+                    for (i, &want) in bundled.iter().enumerate() {
+                        let bins: Vec<u8> = x
+                            .row(i)
+                            .iter()
+                            .enumerate()
+                            .map(|(f, &v)| binner.bin(f, v))
+                            .collect();
+                        assert_eq!(
+                            tree.predict_binned(&bins),
+                            want,
+                            "feature {} threshold {t} row {i}",
+                            m.feature
+                        );
+                    }
+                }
+            }
+        }
+        let mut sp = HistGradientBoostingClassifier::new(30, 0.2);
+        sp.fit_sparse(&csr, &y).unwrap();
+        let mut de = sp.clone();
+        de.fit(&x, &y).unwrap();
+        // same trees up to f32 rounding of the rebuilt default bins (near-ties may flip
+        // later splits), so compare model quality
+        let logloss = |p: &Matrix| {
+            -(0..n)
+                .map(|i| p.get(i, y[i] as usize).max(1e-15).ln())
+                .sum::<f64>()
+                / n as f64
+        };
+        let (ls, ld_) = (
+            logloss(&sp.predict_proba_sparse(&csr).unwrap()),
+            logloss(&de.predict_proba(&x).unwrap()),
+        );
+        assert!((ls - ld_).abs() < 0.01, "log loss sparse {ls} dense {ld_}");
+        assert_eq!(
+            sp.trees[0][0].nodes[0].feature,
+            de.trees[0][0].nodes[0].feature
+        );
+        assert_eq!(sp.predict(&x).unwrap(), sp.predict_sparse(&csr).unwrap());
+        // regression with early stopping on the sparse path
+        let yr: Vec<f64> = y
+            .iter()
+            .map(|v| v * 2.0 - 1.0 + 0.1 * rng.normal())
+            .collect();
+        let mut r = HistGradientBoostingRegressor::new(200, 0.1);
+        r.early_stopping = true;
+        r.fit_sparse(&csr, &yr).unwrap();
+        assert!(r.n_iter() < 200 && r.n_iter() > 5);
     }
 }
