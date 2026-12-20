@@ -207,6 +207,46 @@ def run_job(cmd, timeout):
     return json.loads(lines[-1]), peak / 2**20, None
 
 
+def other_cpu_load(seconds=1.0):
+    """CPU use (percent of all cores) by processes other than this one and its children, sampled
+    for `seconds`. Background jobs inflate timings, so the harness reports this with each result."""
+    import psutil
+    me = psutil.Process()
+    mine = {me.pid} | {c.pid for c in me.children(recursive=True)}
+    procs = [p for p in psutil.process_iter() if p.pid not in mine and p.pid != 0]
+    for p in procs:
+        try:
+            p.cpu_percent(None)
+        except psutil.Error:
+            pass
+    time.sleep(seconds)
+    total = 0.0
+    for p in procs:
+        try:
+            total += p.cpu_percent(None)
+        except psutil.Error:
+            pass
+    return total / (os.cpu_count() or 1)
+
+
+def check_dataset(d):
+    """Fail early, with a clear message, when a --data directory is incomplete or truncated."""
+    meta = json.load(open(os.path.join(d, "meta.json")))
+    for s, n in (("tr", meta["n_train"]), ("te", meta["n_test"])):
+        for name, want in ((f"X{s}.f64", 8 * n * meta["d"]), (f"y{s}.f64", 8 * n)):
+            path = os.path.join(d, name)
+            got = os.path.getsize(path) if os.path.exists(path) else None
+            if got != want:
+                raise SystemExit(f"{path}: {got} bytes, expected {want} from meta.json "
+                                 "(incomplete download? rerun scripts/fetch_datasets.py)")
+    return meta
+
+
+def accuracy_se(score, n):
+    """Standard error of an accuracy measured on n test rows."""
+    return (score * (1 - score) / n) ** 0.5 if n else 0.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=1_000_000)
@@ -222,6 +262,8 @@ def main():
     ap.add_argument("--max-iter", type=int, default=100, help="boosting rounds with --data")
     ap.add_argument("--categorical", action="store_true",
                     help="with --data: use meta.json's categorical feature list natively")
+    ap.add_argument("--max-load", type=float, default=10.0,
+                    help="warn when other processes use more than this percent of all cores")
     ap.add_argument("--worker", nargs=7, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -242,7 +284,7 @@ def main():
     suite = SUITE
     if args.data:
         dirs = {"clf": args.data, "reg": args.data}
-        meta = json.load(open(os.path.join(args.data, "meta.json")))
+        meta = check_dataset(args.data)
         p = {"max_iter": args.max_iter}
         if args.categorical:
             p["categorical_features"] = ",".join(str(c) for c in meta["categorical"])
@@ -278,11 +320,17 @@ def main():
             else:
                 cmd = [sys.executable, os.path.abspath(__file__), "--worker", lib, name, kind, dname,
                        json.dumps(params), str(predict_rows or 0), path]
+            load = other_cpu_load()
+            if load > args.max_load:
+                print(f"warning: other processes are using {load:.0f}% of the CPU; timings will be inflated",
+                      file=sys.stderr, flush=True)
             r, peak, err = run_job(cmd, args.timeout)
             if err == "not supported":
                 continue
             label = "pyarrow" if kind in ("csv", "parquet") and lib == "sklearn" else lib
-            row = {"model": name, "lib": label, "peak_mb": round(peak), "error": err}
+            row = {"model": name, "lib": label, "peak_mb": round(peak), "error": err,
+                   "accuracy": task == "clf" and kind == "estimator",
+                   "other_cpu_load_pct": round(load, 1)}
             if r:
                 row.update({k: r[k] for k in ("fit_s", "predict_s", "score")})
             results.append(row)
@@ -291,6 +339,10 @@ def main():
 
     print(f"\n{args.rows:,} training rows x {args.features} features, {args.test_rows:,} test rows; "
           f"{platform.processor() or platform.machine()}, {os.cpu_count()} logical CPUs\n")
+    busy = [r for r in results if r["other_cpu_load_pct"] > args.max_load]
+    if busy:
+        print(f"warning: {len(busy)} of {len(results)} jobs ran while other processes used over "
+              f"{args.max_load:.0f}% of the CPU; rerun them on a quiet machine before comparing timings\n")
     print("| model | library | fit (s) | predict (s) | score | peak memory (MB) |")
     print("|---|---|---|---|---|---|")
     for r in results:
@@ -298,6 +350,9 @@ def main():
             print(f"| {r['model']} | {r['lib']} | {r['error']} | | | {r['peak_mb']} |")
         else:
             sc = "" if r["score"] is None else f"{r['score']:.4f}"
+            if sc and r["accuracy"] and 0 < r["score"] < 1:
+                # accuracy: show the standard error, so gaps smaller than ~2 SE read as noise
+                sc += f" +/- {accuracy_se(r['score'], args.test_rows):.4f}"
             print(f"| {r['model']} | {r['lib']} | {r['fit_s']:.2f} | {r['predict_s']:.3f} | {sc} | {r['peak_mb']} |")
     if args.json:
         os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)

@@ -754,14 +754,20 @@ impl Bundling {
     }
 
     /// Column-major bundle bins of the rows of `x`.
-    fn encode(&self, x: &dsml_core::sparse::CscMatrix, binner: &Binner) -> Vec<Vec<u8>> {
+    /// Fails with a resource-limit error, instead of aborting the process, when the
+    /// `bundles x rows` bytes cannot be allocated.
+    fn encode(&self, x: &dsml_core::sparse::CscMatrix, binner: &Binner) -> Result<Vec<Vec<u8>>> {
         let threads = if x.data.len() > 100_000 {
             default_threads()
         } else {
             1
         };
-        par_range(self.members.len(), threads, |b| {
-            let mut col = vec![0u8; x.rows];
+        let cols = par_range(self.members.len(), threads, |b| {
+            let mut col: Vec<u8> = Vec::new();
+            if col.try_reserve_exact(x.rows).is_err() {
+                return None;
+            }
+            col.resize(x.rows, 0);
             for m in &self.members[b] {
                 let f = m.feature;
                 for k in x.indptr[f]..x.indptr[f + 1] {
@@ -771,7 +777,16 @@ impl Bundling {
                     }
                 }
             }
-            col
+            Some(col)
+        });
+        let n = cols.len();
+        cols.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| {
+            DsmlError::resource(format!(
+                "fit_sparse: not enough memory for {n} feature bundles x {} rows ({:.1} GB of bins); \
+                 use fewer rows, raise min_samples_leaf or use fit_stream",
+                x.rows,
+                n as f64 * x.rows as f64 / 1e9
+            ))
         })
     }
 
@@ -2526,10 +2541,10 @@ macro_rules! hgb {
                 let binner = Binner::fit_sparse(&xt, self.max_bins);
                 let bundling = Bundling::build(&xt, &binner, self.min_samples_leaf.max(1));
                 let prep = Prepared {
-                    binned: bundling.encode(&xt, &binner),
+                    binned: bundling.encode(&xt, &binner)?,
                     y: tr.iter().map(|&i| y[i]).collect(),
                     enc: if $classifier { tr.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
-                    binned_v: if va.is_empty() { vec![] } else { bundling.encode(&x.select_rows(&va).to_csc(), &binner) },
+                    binned_v: if va.is_empty() { vec![] } else { bundling.encode(&x.select_rows(&va).to_csc(), &binner)? },
                     yv: va.iter().map(|&i| y[i]).collect(),
                     cv: if $classifier { va.iter().map(|&i| enc_all[i]).collect() } else { vec![] },
                     classes,
@@ -3288,7 +3303,7 @@ mod tests {
         let mut de = sp.clone();
         de.fit(&x, &y).unwrap();
         // every bundle-space threshold split and its unbundled form decide every row alike
-        let cols = bd.encode(&csr.to_csc(), &binner);
+        let cols = bd.encode(&csr.to_csc(), &binner).unwrap();
         for (j, ms) in bd.members.iter().enumerate() {
             for m in ms {
                 for t in 0..m.n_bins as u8 - 1 {

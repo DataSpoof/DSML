@@ -60,6 +60,15 @@ All notable changes to this project are documented here. The format follows
   (whichever are installed).
 
 ### Fixed
+* `fit_sparse` returns a resource-limit error, instead of aborting the process, when the bundled bin
+  columns cannot be allocated.
+* `scripts/fetch_datasets.py` builds each dataset in a staging folder and checks its file sizes before
+  using it. It checks free disk space, retries with exponential backoff, writes downloads to `.part`
+  files, rejects truncated or short sources, and skips datasets that are already complete.
+* `scripts/bench_large.py` warns, and records in its JSON output, when other processes are using the
+  CPU during a timing. It checks `--data` files against `meta.json`, and shows the standard error of
+  each accuracy.
+* CI compiles the Python scripts.
 * `fit_sparse` no longer runs out of memory with very many sparse features (for example 1M hashed
   Criteo columns). Feature bundling reuses the slot of a full bundle instead of giving every later
   feature its own column, and it leaves out features active in fewer rows than `min_samples_leaf`.
