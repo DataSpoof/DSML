@@ -109,16 +109,41 @@ pub fn flash_attention(
     let rs = heads * dim;
     assert!(q.len() >= nq * rs && k.len() >= nk * rs && v.len() >= nk * rs);
     let mut out = vec![0.0; nq * rs];
+    if rs == 0 {
+        return out;
+    }
     // queries are the last nq positions of the key sequence
     let q_start = nk.saturating_sub(nq);
-    for h in 0..heads {
-        let lay = HeadLayout {
-            row_stride: rs,
-            offset: h * dim,
-            dim,
-        };
-        tiled_attention_head(q, k, v, lay, nq, nk, q_start, causal, block, &mut out);
-    }
+    // every output row is independent: blocks of query rows run in parallel when the
+    // problem is large enough to pay for the threads
+    let rows = if nq * nk * heads >= 1 << 16 {
+        16
+    } else {
+        nq.max(1)
+    };
+    dsml_core::parallel::par_chunks_mut(&mut out, rows * rs, |ci, chunk| {
+        let r0 = ci * rows;
+        let nr = chunk.len() / rs;
+        for h in 0..heads {
+            let lay = HeadLayout {
+                row_stride: rs,
+                offset: h * dim,
+                dim,
+            };
+            tiled_attention_head(
+                &q[r0 * rs..],
+                k,
+                v,
+                lay,
+                nr,
+                nk,
+                q_start + r0,
+                causal,
+                block,
+                chunk,
+            );
+        }
+    });
     out
 }
 

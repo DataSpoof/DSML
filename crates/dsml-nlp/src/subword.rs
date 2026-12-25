@@ -20,7 +20,13 @@ pub struct Bpe {
     ranks: HashMap<(String, String), usize>,
     pub vocab: BTreeMap<String, usize>,
     pub id_to_token: Vec<String>,
+    /// Merge table over token ids, built on first use (not saved).
+    #[state(skip)]
+    pair_table: std::sync::OnceLock<PairTable>,
 }
+
+/// `(left id, right id) → (merge rank, merged id)` for [`Bpe::encode`].
+type PairTable = HashMap<(usize, usize), (usize, usize)>;
 
 impl Bpe {
     /// Learn up to `vocab_size` tokens from a corpus.
@@ -31,51 +37,119 @@ impl Bpe {
                 *freq.entry(w).or_default() += 1;
             }
         }
-        let mut seqs: Vec<(Vec<String>, usize)> = freq
+        let mut words_f: Vec<(String, usize)> = freq.into_iter().collect();
+        words_f.sort();
+        // symbols as integer ids; equal strings always share one id
+        let mut sym: Vec<String> = Vec::new();
+        let mut sym_id: HashMap<String, u32> = HashMap::new();
+        let mut intern = |t: String, sym: &mut Vec<String>| -> u32 {
+            *sym_id.entry(t).or_insert_with_key(|k| {
+                sym.push(k.clone());
+                (sym.len() - 1) as u32
+            })
+        };
+        let mut seqs: Vec<(Vec<u32>, usize)> = words_f
             .into_iter()
             .map(|(w, f)| {
-                let mut s: Vec<String> = w.chars().map(|c| c.to_string()).collect();
-                s.push(EOW.into());
-                (s, f)
+                let mut v: Vec<u32> = w.chars().map(|c| intern(c.to_string(), &mut sym)).collect();
+                v.push(intern(EOW.into(), &mut sym));
+                (v, f)
             })
             .collect();
-        seqs.sort();
-        let mut symbols: std::collections::BTreeSet<String> =
-            seqs.iter().flat_map(|(s, _)| s.iter().cloned()).collect();
+        let mut symbols: std::collections::BTreeSet<String> = sym.iter().cloned().collect();
         let base = 4 + symbols.len();
-        let mut merges = vec![];
-        while base + merges.len() < vocab_size {
-            let mut pairs: HashMap<(String, String), usize> = HashMap::new();
-            for (s, f) in &seqs {
-                for w in s.windows(2) {
-                    *pairs.entry((w[0].clone(), w[1].clone())).or_default() += f;
+        // pair counts, the words holding each pair (may contain stale entries) and a lazy
+        // max-heap ordered like the reference rule: highest count, then smallest pair
+        type Pair = (u32, u32);
+        let mut counts: HashMap<Pair, usize> = HashMap::new();
+        let mut where_: HashMap<Pair, Vec<usize>> = HashMap::new();
+        for (wi, (s, f)) in seqs.iter().enumerate() {
+            for w in s.windows(2) {
+                let p = (w[0], w[1]);
+                *counts.entry(p).or_default() += f;
+                let list = where_.entry(p).or_default();
+                if list.last() != Some(&wi) {
+                    list.push(wi);
                 }
             }
-            // deterministic: highest count, then lexicographic
-            let best = pairs
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
-            let ((a, b), c) = match best {
-                Some(p) if p.1 >= 2 => p,
-                _ => break,
+        }
+        use std::cmp::Reverse;
+        let key = |p: Pair, sym: &[String]| {
+            Reverse((sym[p.0 as usize].clone(), sym[p.1 as usize].clone()))
+        };
+        let mut heap: std::collections::BinaryHeap<(usize, Reverse<(String, String)>, Pair)> =
+            counts.iter().map(|(&p, &c)| (c, key(p, &sym), p)).collect();
+        let mut merges = vec![];
+        let mut seen = vec![false; seqs.len()];
+        while base + merges.len() < vocab_size {
+            let (c, p) = loop {
+                match heap.pop() {
+                    Some((c, _, p)) if counts.get(&p) == Some(&c) => break (c, p),
+                    Some(_) => continue, // stale entry
+                    None => break (0, (0, 0)),
+                }
             };
-            let _ = c;
-            let joined = format!("{a}{b}");
-            for (s, _) in seqs.iter_mut() {
-                let mut i = 0;
+            if c < 2 {
+                break;
+            }
+            let (a, b) = (sym[p.0 as usize].clone(), sym[p.1 as usize].clone());
+            let joined = intern(format!("{a}{b}"), &mut sym);
+            let mut changed: Vec<Pair> = Vec::new();
+            let affected = where_.remove(&p).unwrap_or_default();
+            for &wi in &affected {
+                if std::mem::replace(&mut seen[wi], true) {
+                    continue;
+                }
+                let (s, f) = &mut seqs[wi];
+                if !s.windows(2).any(|w| (w[0], w[1]) == p) {
+                    continue;
+                }
+                for w in s.windows(2) {
+                    let q = (w[0], w[1]);
+                    if let Some(n) = counts.get_mut(&q) {
+                        *n -= *f;
+                    }
+                    changed.push(q);
+                }
                 let mut out = Vec::with_capacity(s.len());
+                let mut i = 0;
                 while i < s.len() {
-                    if i + 1 < s.len() && s[i] == a && s[i + 1] == b {
-                        out.push(joined.clone());
+                    if i + 1 < s.len() && (s[i], s[i + 1]) == p {
+                        out.push(joined);
                         i += 2;
                     } else {
-                        out.push(s[i].clone());
+                        out.push(s[i]);
                         i += 1;
                     }
                 }
                 *s = out;
+                for w in s.windows(2) {
+                    let q = (w[0], w[1]);
+                    *counts.entry(q).or_default() += *f;
+                    changed.push(q);
+                    if q.0 == joined || q.1 == joined {
+                        let list = where_.entry(q).or_default();
+                        if list.last() != Some(&wi) {
+                            list.push(wi);
+                        }
+                    }
+                }
             }
-            symbols.insert(joined);
+            for &wi in &affected {
+                seen[wi] = false;
+            }
+            changed.sort_unstable();
+            changed.dedup();
+            for q in changed {
+                match counts.get(&q) {
+                    Some(0) => {
+                        counts.remove(&q);
+                    }
+                    Some(&n) => heap.push((n, key(q, &sym), q)),
+                    None => {}
+                }
+            }
+            symbols.insert(sym[joined as usize].clone());
             merges.push((a, b));
         }
         let mut bpe = Bpe {
@@ -89,6 +163,7 @@ impl Bpe {
         bpe
     }
     fn rebuild(&mut self) {
+        self.pair_table = Default::default();
         self.ranks = self
             .merges
             .iter()
@@ -133,10 +208,58 @@ impl Bpe {
     }
     pub fn encode(&self, text: &str) -> Vec<usize> {
         let unk = self.vocab[UNK];
-        self.tokenize(text)
-            .iter()
-            .map(|t| *self.vocab.get(t).unwrap_or(&unk))
-            .collect()
+        let table = self.pair_table.get_or_init(|| {
+            self.merges
+                .iter()
+                .enumerate()
+                .filter_map(|(r, (a, b))| {
+                    let id = |t: &str| self.vocab.get(t).copied();
+                    Some(((id(a)?, id(b)?), (r, id(&format!("{a}{b}"))?)))
+                })
+                .collect()
+        });
+        let eow = self.vocab.get(EOW).copied().unwrap_or(unk);
+        let mut out = Vec::new();
+        let mut s: Vec<usize> = Vec::new();
+        let mut buf = [0u8; 4];
+        for w in words(text) {
+            // the same procedure as `tokenize_word`, on ids: repeatedly merge the leftmost
+            // occurrence of the best-ranked pair (characters outside the vocabulary map to
+            // <unk>, which no merge involves)
+            s.clear();
+            s.extend(w.chars().map(|c| {
+                self.vocab
+                    .get(&*c.encode_utf8(&mut buf))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            }));
+            s.push(eow);
+            loop {
+                let best = s
+                    .windows(2)
+                    .enumerate()
+                    .filter_map(|(i, p)| table.get(&(p[0], p[1])).map(|&(r, m)| (r, i, m)))
+                    .min();
+                match best {
+                    Some((_, i, m)) => {
+                        s[i] = m;
+                        s.remove(i + 1);
+                    }
+                    None => break,
+                }
+            }
+            out.extend(s.iter().map(|&t| if t == usize::MAX { unk } else { t }));
+        }
+        out
+    }
+    /// [`encode`](Self::encode) for many documents, in parallel (output in input order).
+    pub fn encode_batch(&self, docs: &[String]) -> Vec<Vec<usize>> {
+        let threads = if docs.len() >= 64 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        dsml_core::parallel::par_map(docs, threads, |d| self.encode(d))
     }
     pub fn decode(&self, ids: &[usize]) -> String {
         let s: String = ids
@@ -215,9 +338,12 @@ impl WordPiece {
             "[MASK]".into(),
         ];
         let mut set = std::collections::BTreeSet::new();
-        for d in corpus {
-            for w in words(d) {
-                let pieces = bpe.tokenize_word(&w);
+        // each distinct word once: the pieces only depend on the word
+        let distinct: std::collections::HashSet<String> =
+            corpus.iter().flat_map(|d| words(d)).collect();
+        for w in &distinct {
+            {
+                let pieces = bpe.tokenize_word(w);
                 for (i, p) in pieces.iter().enumerate() {
                     let p = p.trim_end_matches(EOW);
                     if p.is_empty() {
@@ -231,11 +357,7 @@ impl WordPiece {
                 }
             }
         }
-        for c in corpus
-            .iter()
-            .flat_map(|d| words(d))
-            .flat_map(|w| w.chars().collect::<Vec<_>>())
-        {
+        for c in distinct.iter().flat_map(|w| w.chars().collect::<Vec<_>>()) {
             set.insert(c.to_string());
             set.insert(format!("##{c}"));
         }
@@ -289,6 +411,85 @@ impl WordPiece {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The incremental trainer must learn exactly the merges of a full recount per merge.
+    #[test]
+    fn bpe_matches_naive_recount() {
+        let mut rng = dsml_core::Rng::new(3);
+        let corpus: Vec<String> = (0..300)
+            .map(|_| {
+                (0..12)
+                    .map(|_| {
+                        let len = 1 + rng.gen_range(7);
+                        (0..len)
+                            .map(|_| (b'a' + rng.gen_range(5) as u8) as char)
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let mut freq: HashMap<String, usize> = HashMap::new();
+        for d in &corpus {
+            for w in words(d) {
+                *freq.entry(w).or_default() += 1;
+            }
+        }
+        let mut seqs: Vec<(Vec<String>, usize)> = freq
+            .into_iter()
+            .map(|(w, f)| {
+                let mut s: Vec<String> = w.chars().map(|c| c.to_string()).collect();
+                s.push(EOW.into());
+                (s, f)
+            })
+            .collect();
+        let mut naive = vec![];
+        for _ in 0..120 {
+            let mut pairs: HashMap<(String, String), usize> = HashMap::new();
+            for (s, f) in &seqs {
+                for w in s.windows(2) {
+                    *pairs.entry((w[0].clone(), w[1].clone())).or_default() += f;
+                }
+            }
+            let Some(((a, b), c)) = pairs
+                .into_iter()
+                .max_by(|x, y| x.1.cmp(&y.1).then_with(|| y.0.cmp(&x.0)))
+            else {
+                break;
+            };
+            if c < 2 {
+                break;
+            }
+            for (s, _) in seqs.iter_mut() {
+                let mut out = vec![];
+                let mut i = 0;
+                while i < s.len() {
+                    if i + 1 < s.len() && s[i] == a && s[i + 1] == b {
+                        out.push(format!("{a}{b}"));
+                        i += 2;
+                    } else {
+                        out.push(s[i].clone());
+                        i += 1;
+                    }
+                }
+                *s = out;
+            }
+            naive.push((a, b));
+        }
+        let bpe = Bpe::train(&corpus, 4 + 6 + naive.len());
+        assert_eq!(bpe.merges, naive);
+        // the id-based encoder agrees with the string tokeniser, unknown characters included
+        let unk = bpe.vocab[UNK];
+        for d in corpus.iter().take(50).chain([&"abcxe zza".to_string()]) {
+            let want: Vec<usize> = bpe
+                .tokenize(d)
+                .iter()
+                .map(|t| *bpe.vocab.get(t).unwrap_or(&unk))
+                .collect();
+            assert_eq!(bpe.encode(d), want);
+        }
+        let batch = bpe.encode_batch(&corpus);
+        assert!(batch.iter().zip(&corpus).all(|(b, d)| *b == bpe.encode(d)));
+    }
     #[test]
     fn bpe_and_wordpiece() {
         let corpus: Vec<String> = [

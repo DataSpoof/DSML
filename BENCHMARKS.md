@@ -288,6 +288,401 @@ correctness: monotonicity holds on a grid, interaction paths stay within a group
 learned in a single split, quantile coverage is within 0.05, and NDCG@10 exceeds 0.95. The public-dataset
 results are above.
 
+### Every other classical algorithm (2026-12-22)
+
+`python scripts/bench_algos.py` covers the 68 `dsml-learn` algorithms that the sections above do not. Each runs at a size that suits its complexity: 1,000,000 rows for linear-time methods, down to a few thousand for O(n²) ones (t-SNE, affinity propagation, OPTICS). Both libraries read the same files and use matching hyper-parameters (listed in the script). Every fit runs once, in its own process; the table shows wall time of `fit` (`fit_transform` for t-SNE and clustering). Data: the 20-feature synthetic sets of `bench_large.py`, and for clustering and anomaly detection five Gaussian blobs in 10 dimensions plus 3% uniform outliers. Held-out rows are a tenth of the training size (2,000 to 100,000).
+
+**Result: DSML is faster on 45, about equal on 7, slower on 16.** Scores match scikit-learn to three or four decimals except where noted below. Another project's test suite was running during the measurements, using a median 20% (at most 52%) of the CPU; both libraries ran under the same load, but treat ratios under 1.5× as a tie. DSML was built in `release`; versions are those in [Machine](#machine).
+
+**Linear models** (score: R² on held-out rows)
+
+| algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
+|---|---|---|---|---|---|
+| Lasso | 1,000,000 | 0.305 | 0.307 | about equal | 0.7876 / 0.7876 |
+| ElasticNet | 1,000,000 | 0.299 | 0.336 | about equal | 0.7876 / 0.7876 |
+| BayesianRidge | 1,000,000 | 0.157 | 0.787 | **5.0× faster** | 0.7877 / 0.7877 |
+| SGDRegressor | 1,000,000 | 1.15 | 1.71 | **1.5× faster** | 0.7873 / 0.7873 |
+| SGDClassifier | 1,000,000 | 0.969 | 2.16 | **2.2× faster** | 0.7861 / 0.7852 |
+| PoissonRegressor | 1,000,000 | 0.091 | 0.199 | **2.2× faster** | 0.5718 / 0.5718 |
+| GammaRegressor | 1,000,000 | 0.115 | 0.202 | **1.8× faster** | 0.5046 / 0.5046 |
+| HuberRegressor | 200,000 | 0.610 | 0.340 | 1.8× slower | 0.7891 / 0.7891 |
+| RANSACRegressor | 200,000 | 0.706 | 0.852 | **1.2× faster** | 0.6751 / 0.7033 |
+| QuantileRegressor | 20,000 | 0.699 | 29.6 | **42.4× faster** | 0.7906 / 0.7906 |
+| TheilSenRegressor | 10,000 | 0.090 | 3.07 | **34.2× faster** | 0.7743 / 0.7863 |
+| IsotonicRegression | 1,000,000 | 0.140 | 0.158 | about equal | 0.0177 / 0.0177 |
+
+**Trees and ensembles** (score: R² or accuracy)
+
+| algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
+|---|---|---|---|---|---|
+| DecisionTreeRegressor | 1,000,000 | 9.12 | 33.4 | **3.7× faster** | 0.8152 / 0.8127 |
+| ExtraTreesClassifier | 200,000 | 6.29 | 2.89 | 2.2× slower | 0.7833 / 0.7837 |
+| ExtraTreesRegressor | 200,000 | 5.94 | 3.26 | 1.8× slower | 0.8619 / 0.8645 |
+| AdaBoostClassifier | 200,000 | 0.632 | 28.3 | **44.7× faster** | 0.7665 / 0.7679 |
+| AdaBoostRegressor | 200,000 | 1.65 | 40.5 | **24.5× faster** | 0.7476 / 0.7492 |
+| GradientBoostingRegressor | 200,000 | 1.85 | 68.7 | **37.2× faster** | 0.7695 / 0.7779 |
+
+**Neighbors, naive Bayes, discriminant analysis, SVM, semi-supervised** (score: accuracy or R²)
+
+| algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
+|---|---|---|---|---|---|
+| KNeighborsRegressor | 200,000 | 0.012 | 0.039 | **3.2× faster** | 0.7076 / 0.7076 |
+| NearestCentroid | 1,000,000 | 0.055 | 0.384 | **7.0× faster** | 0.7842 / 0.7842 |
+| MultinomialNB | 1,000,000 | 0.117 | 0.172 | **1.5× faster** | 0.5394 / 0.5394 |
+| ComplementNB | 1,000,000 | 0.096 | 0.185 | **1.9× faster** | 0.5186 / 0.5187 |
+| BernoulliNB | 1,000,000 | 0.093 | 0.484 | **5.2× faster** | 0.7198 / 0.7198 |
+| CategoricalNB | 1,000,000 | 0.182 | 0.687 | **3.8× faster** | 0.7839 / 0.7839 |
+| LinearDiscriminantAnalysis | 1,000,000 | 0.342 | 1.24 | **3.6× faster** | 0.7857 / 0.7857 |
+| QuadraticDiscriminantAnalysis | 1,000,000 | 0.204 | 1.16 | **5.7× faster** | 0.7909 / 0.7909 |
+| SVC | 20,000 | 23.1 | 10.2 | 2.3× slower | 0.7855 / 0.7855 |
+| SVR | 20,000 | 74.4 | 24.1 | 3.1× slower | 0.8227 / 0.8227 |
+| LabelPropagation | 5,000 | 1.21 | 0.870 | 1.4× slower | 0.6500 / 0.6500 |
+| LabelSpreading | 5,000 | 1.38 | 1.26 | about equal | 0.6500 / 0.6510 |
+
+**Preprocessing and feature selection** (score: output columns (same output shape))
+
+| algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
+|---|---|---|---|---|---|
+| MinMaxScaler | 1,000,000 | 0.124 | 0.201 | **1.6× faster** | 20 / 20 columns |
+| MaxAbsScaler | 1,000,000 | 0.271 | 0.192 | 1.4× slower | 20 / 20 columns |
+| RobustScaler | 1,000,000 | 0.318 | 0.988 | **3.1× faster** | 20 / 20 columns |
+| Normalizer | 1,000,000 | 0.081 | 0.152 | **1.9× faster** | 20 / 20 columns |
+| Binarizer | 1,000,000 | 0.031 | 0.405 | **13.2× faster** | 20 / 20 columns |
+| OneHotEncoder | 1,000,000 | 0.966 | 1.53 | **1.6× faster** | 240 / 240 columns |
+| TargetEncoder | 1,000,000 | 1.11 | 1.89 | **1.7× faster** | 20 / 20 columns |
+| PowerTransformer | 1,000,000 | 6.58 | 19.0 | **2.9× faster** | 20 / 20 columns |
+| QuantileTransformer | 1,000,000 | 1.68 | 2.65 | **1.6× faster** | 20 / 20 columns |
+| PolynomialFeatures | 200,000 | 0.123 | 0.371 | **3.0× faster** | 231 / 231 columns |
+| KBinsDiscretizer | 1,000,000 | 0.793 | 1.36 | **1.7× faster** | 20 / 20 columns |
+| SimpleImputer | 1,000,000 | 0.229 | 0.456 | **2.0× faster** | 20 / 20 columns |
+| MissingIndicator | 1,000,000 | 0.200 | 0.121 | 1.7× slower | 20 / 20 columns |
+| KNNImputer | 20,000 | 23.5 | 21.3 | about equal | 20 / 20 columns |
+| IterativeImputer | 200,000 | 10.4 | 6.36 | 1.6× slower | 20 / 20 columns |
+| VarianceThreshold | 1,000,000 | 0.247 | 0.481 | **1.9× faster** | 20 / 20 columns |
+| SelectKBest | 1,000,000 | 0.499 | 0.369 | 1.4× slower | 10 / 10 columns |
+| RFE | 50,000 | 0.222 | 0.287 | **1.3× faster** | 10 / 10 columns |
+
+**Decomposition and manifold learning** (score: output columns; t-SNE: final KL divergence (lower is better))
+
+| algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
+|---|---|---|---|---|---|
+| TruncatedSVD | 1,000,000 | 4.78 | 3.17 | 1.5× slower | 10 / 10 columns |
+| IncrementalPCA | 1,000,000 | 2.99 | 0.761 | 3.9× slower | 10 / 10 columns |
+| KernelPCA | 5,000 | 6.48 | 8.51 | **1.3× faster** | 10 / 10 columns |
+| FastICA | 200,000 | 5.28 | 8.22 | **1.6× faster** | 10 / 10 columns |
+| NMF | 200,000 | 3.70 | 4.08 | about equal | 10 / 10 columns |
+| FactorAnalysis | 200,000 | 0.043 | 22.4 | **521.7× faster** | 10 / 10 columns |
+| TSNE | 3,000 | 22.1 | 11.4 | 1.9× slower | 3.0523 / 3.2760 |
+
+**Clustering** (score: adjusted Rand index against the generating blobs)
+
+| algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
+|---|---|---|---|---|---|
+| DBSCAN | 20,000 | 0.401 | 0.520 | **1.3× faster** | 0.9976 / 0.9976 |
+| OPTICS | 2,000 | 0.036 | 32.9 | **912.7× faster** | 0.9652 / 0.9652 |
+| HDBSCAN | 20,000 | 4.72 | 4.83 | about equal | 0.9992 / 0.9992 |
+| MeanShift | 3,000 | 0.091 | 6.83 | **75.1× faster** | 0.9971 / 0.9971 |
+| AgglomerativeClustering | 20,000 | 11.8 | 14.6 | **1.2× faster** | 0.9618 / 0.9618 |
+| SpectralClustering | 5,000 | 2.09 | 3.30 | **1.6× faster** | 0.9608 / 0.9605 |
+| Birch | 200,000 | 90.7 | 269.4 | **3.0× faster** | 0.9619 / 0.9627 |
+| GaussianMixture | 1,000,000 | 13.2 | 9.63 | 1.4× slower | 0.9629 / 0.9629 |
+| AffinityPropagation | 3,000 | 2.40 | 9.87 | **4.1× faster** | 0.5519 / 0.5231 |
+
+**Anomaly detection** (score: ROC AUC of the outlier score on held-out rows)
+
+| algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
+|---|---|---|---|---|---|
+| IsolationForest | 200,000 | 0.015 | 0.305 | **19.8× faster** | 1.0000 / 1.0000 |
+| LocalOutlierFactor | 50,000 | 4.80 | 1.39 | 3.5× slower | 0.7874 / 0.7874 |
+| EllipticEnvelope | 200,000 | 26.2 | 40.2 | **1.5× faster** | 0.9018 / 0.8947 |
+| OneClassSVM | 20,000 | 1.92 | 1.14 | 1.7× slower | 0.9995 / 0.9995 |
+
+**Score differences.** Where the scores differ, the cause is randomness or a different but valid
+optimum rather than a defect:
+* RANSAC (0.675 vs 0.703) and Theil-Sen (0.774 vs 0.786) draw different random subsets.
+* ExtraTrees and AdaBoost draw different random thresholds and samples.
+* GradientBoostingRegressor (0.770 vs 0.778) bins features into 255 histogram bins from 10,000 rows
+  upwards (`tree_method="auto"`).
+* Affinity propagation (0.552 vs 0.523) breaks ties differently; scikit-learn adds random noise to
+  the similarity matrix.
+
+For DSML, PoissonRegressor and GammaRegressor are scored with R² on both sides, because scikit-learn's
+`.score()` returns D² for GLMs.
+
+**Fixed while benchmarking.** The first full run exposed algorithms that were far slower than they
+should be. In the table below, "before" and "now" each compare DSML with scikit-learn *in the same run*.
+The first run had 75–98% background load, so compare its ratios, not its seconds.
+
+| algorithm | before: DSML vs scikit-learn | now | cause and fix |
+|---|---|---|---|
+| AdaBoostClassifier | 446.7 s vs 142.7 s (3.1× slower) | **45× faster** | base trees sorted every node on one thread; they now share one binned matrix and use the histogram path |
+| AdaBoostRegressor | timed out (> 1800 s) vs 225.8 s | **24× faster** | also its weighted bootstrap was O(n²) per tree; new `Rng::weighted_indices` (binary search) |
+| KernelPCA | 1,000 rows: > 300 s vs 1.5 s | **1.3× faster** at 5,000 rows | `eigh` was cyclic Jacobi; now Householder + implicit QL, and the top-k pairs come from block subspace iteration (`eigh_largest_psd`) |
+| SpectralClustering | 293.6 s vs 5.8 s (51× slower) | **1.6× faster** | same; its spectrum is tightly clustered (λ₅ ≈ λ₆), so it uses an approximate dominant eigenspace (`eigh_largest_psd_approx`); the ARI is unchanged |
+| AgglomerativeClustering | 1,000 rows: 3.7 s vs 0.56 s | **1.2× faster** at 20,000 rows, half the memory | O(n³) closest-pair search; now the nearest-neighbour chain, O(n²), on condensed distances |
+| AffinityPropagation | 1,000 rows: 14.8 s vs 4.6 s | **4.1× faster** | always ran 200 iterations single-threaded; now row-parallel with scikit-learn's `convergence_iter` stop |
+| Birch | 529.5 s vs 587.1 s | **3.0× faster** | allocated a centroid per subcluster for every row; centroids are now one contiguous array |
+| TruncatedSVD | 68.0 s vs 4.1 s (17× slower) | 1.5× slower | Householder QR walked a row-major matrix column-wise; QR now runs on contiguous columns with SIMD and parallel reflectors |
+| NMF | 38.6 s vs 6.2 s (6.2× slower) | about equal | multiplicative updates replaced by HALS coordinate descent with scikit-learn's stopping rule |
+| GammaRegressor | 8.4 s vs 1.4 s (6.0× slower) | **1.8× faster** | serial objective; now evaluated over row blocks in parallel (deterministic order) |
+| t-SNE | 197.5 s vs 25.1 s (7.9× slower) | 1.9× slower | allocated a 72 MB matrix per iteration and ran serially; now row-parallel with one reused buffer (still exact O(n²), against scikit-learn's Barnes–Hut) |
+| FastICA | 32.3 s vs 14.0 s (2.3× slower) | **1.6× faster** | five serial passes per iteration fused into one parallel pass |
+| PowerTransformer | 59.8 s vs 37.3 s (1.6× slower) | **2.9× faster** | per-column λ searches now run in parallel |
+| RobustScaler / KBinsDiscretizer | 3.5× / 3.6× slower | **3.1× / 1.7× faster** | one sort per column instead of one per quantile |
+| SGDRegressor / SGDClassifier | 2.0× / 1.7× slower | **1.5× / 2.2× faster** | always ran 20 epochs; now stops early (`tol`, `n_iter_no_change`) as scikit-learn does |
+| GaussianMixture | ARI 0.787 vs 0.963 | ARI 0.963 vs 0.963 | single-draw k-means++ seeding put two seeds in one blob; seeding is now greedy k-means++ (best of 2 + ln k candidates), as in scikit-learn |
+
+**Still slower** than scikit-learn:
+* SVR (3.1×) and SVC (2.3×): the SMO solver has no shrinking heuristic. Kernel rows are now computed in
+  parallel, but LIBSVM's shrinking also drops variables stuck at a bound from the working set.
+* LocalOutlierFactor (3.5×) and IncrementalPCA (3.9×).
+* ExtraTrees (1.8–2.2×): random splits still scan each node's rows once per candidate feature.
+* t-SNE (1.9×): exact rather than Barnes–Hut.
+* HuberRegressor (1.8×), OneClassSVM (1.7×), IterativeImputer (1.6×), TruncatedSVD (1.5×) and
+  GaussianMixture (1.4×).
+* MissingIndicator, MaxAbsScaler and SelectKBest: under half a second on 1M rows, within noise.
+
+### Beyond scikit-learn: every other domain (2026-12-22)
+
+`python scripts/bench_domains.py` runs 99 workloads from the crates beyond classical machine learning,
+plus the meta-estimators, text vectorizers and metrics, against the specialist library for each:
+PyTorch 2.15 (CPU), statsmodels, scikit-image, Pillow, torchvision, Hugging Face tokenizers and
+transformers, gensim, rank_bm25, FAISS, librosa, soundfile, SciPy, NumPy, networkx,
+Stable-Baselines3 on gymnasium, hmmlearn, MAPIE, Optuna and scikit-learn. Both sides read the same
+files from `target/bench_domains/data`, with matching architectures, hyper-parameters, epochs and
+seeds (all listed in the script). Each workload runs once, in its own process, and the time covers
+the work only: training, transform or query, not loading data or starting the interpreter. DSML was
+built in `release`. Other processes used a median 19% of the CPU during the run; both sides ran
+under the same load, so treat ratios under 1.5× as a tie.
+
+**Result: DSML is faster on 54, about equal on 18 and slower on 27.** The networkx Louvain reference
+did not finish in 600 s and counts as faster. DSML is faster on time series, graphs, reinforcement
+learning, image filters, BM25, LDA, the vectorizers, metrics, meta-estimators, AutoML and generation
+with a KV cache. It is slower on neural-network training, dense linear algebra and image or audio
+codecs, where PyTorch, LAPACK, libjpeg, libpng and soxr are hand-tuned C, C++ or assembly.
+
+**Time series (statsmodels)**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| ARIMA: ARIMA(2,1,1), 19,900 points, forecast 100 | statsmodels | 0.0245 | 2.29 | **93.6× faster** | sMAPE % (lower is better) | 1.351 / 1.309 |
+| AutoARIMA: p ≤ 3, q ≤ 2, d = 1 by AIC, 19,900 points | statsmodels grid | 0.529 | 20.4 | **38.6× faster** | sMAPE % | 1.351 / 1.309 |
+| HoltWinters: additive, season 24, 19,952 points, forecast 48 | statsmodels | 0.0282 | 4.59 | **162.9× faster** | sMAPE % | 0.331 / 0.3171 |
+| SeasonalDecompose: 1,000,000 points, period 24 | statsmodels | 0.0211 | 0.0444 | **2.1× faster** | max |seasonal| | 10.01 / 10.01 |
+| ADF: 100,000 points, 10 lags | statsmodels | 0.0202 | 0.0693 | **3.4× faster** | ADF statistic | -156.3 / -156.3 |
+| ACF: 1,000,000 points, 50 lags | statsmodels | 0.0659 | 0.201 | **3.0× faster** | lag-1 autocorrelation | 0.9572 / 0.9572 |
+| PACF: 100,000 points, 20 lags | statsmodels | 0.00245 | 0.0197 | **8.0× faster** | lag-2 partial autocorrelation | -0.7392 / -0.7392 |
+
+**Deep learning (PyTorch 2.15, CPU)**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| MLPTrain: 20-256-256-2 MLP, 200k rows, 3 epochs, batch 256, Adam | PyTorch | 8.52 | 5.49 | 1.6× slower | test accuracy | 0.9244 / 0.9251 |
+| MLPClassifier: hidden 100, 100k rows, 10 epochs, batch 200 | scikit-learn | 2.27 | 3.2 | about equal | test accuracy | 0.9232 / 0.9224 |
+| CNNTrain: 2 conv layers, 10k 28×28 images, 2 epochs, batch 64 | PyTorch | 7.85 | 3.15 | 2.5× slower | test accuracy | 1 / 0.9995 |
+| LSTMTrain: LSTM(8→64), 5k sequences × 50 steps, 3 epochs | PyTorch | 11.1 | 2.65 | 4.2× slower | test accuracy | 0.76 / 0.631 |
+| GRUTrain: GRU(8→64), 5k sequences × 50 steps, 3 epochs | PyTorch | 10.4 | 6.18 | 1.7× slower | test accuracy | 0.606 / 0.639 |
+| TransformerTrain: 2 pre-norm blocks, d 64, 4 heads, 5k × 50, 3 epochs | PyTorch | 53.6 | 7.87 | 6.8× slower | test accuracy | 0.914 / 0.875 |
+| AutogradMatmul: 10 × (1024² matmul, tanh, sum, backward) | PyTorch | 0.571 | 0.323 | 1.8× slower | iterations | 10 / 10 |
+| VAETrain: 32-128-128-8 VAE, 20k rows, 10 epochs | PyTorch | 4.3 | 5.49 | about equal | final epoch loss | 21.62 / 21.57 |
+
+**LLM tooling**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| GPTTrain: 4 layers, d 128, ctx 64, 300 steps × 16, AdamW | PyTorch | 118 | 19.3 | 6.1× slower | final train loss | 0.2382 / 0.2351 |
+| GPTGenerate: 4 layers, d 128, greedy 256 tokens with KV cache | transformers | 0.214 | 0.965 | **4.5× faster** | tokens | 256 / 256 |
+| FlashAttention: 1,024 × 1,024 causal, 8 heads × 64 | PyTorch SDPA | 0.0844 | 0.012 | 7.0× slower | mean output | 0.003815 / 0.003815 |
+| VectorSearch: 1,000 queries over 100k × 128, top 10 | FAISS (flat) | 0.465 | 0.15 | 3.1× slower | k | 10 / 10 |
+
+**NLP**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| BPETrain: 20k documents, vocabulary 5,000 | HF tokenizers | 0.238 | 0.351 | about equal | vocabulary size | 5,000 / 5,000 |
+| WordPieceTrain: 20k documents, vocabulary 5,000 | HF tokenizers | 0.53 | 0.389 | about equal | vocabulary size | 5,552 / 5,000 |
+| BPEEncode: encode 100k documents (3M words) | HF tokenizers | 0.838 | 1.22 | about equal | tokens | 3,301,455 / 3,308,534 |
+| Word2Vec: skip-gram, 100k documents, dim 100, 1 epoch | gensim | 6.17 | 3.34 | 1.8× slower | vocabulary size | 19,936 / 19,936 |
+| BM25: index 100k documents + 200 queries | rank_bm25 | 1.26 | 14.9 | **11.8× faster** | queries | 200 / 200 |
+| LDA: 5k documents, 10 topics | scikit-learn | 2.07 | 10.2 | **4.9× faster** | topics | 10 / 10 |
+| CountVectorizer: 20k documents, 2,000 features | scikit-learn | 0.207 | 0.483 | **2.3× faster** | features | 2,000 / 2,000 |
+| TfidfVectorizer: 20k documents, 2,000 features | scikit-learn | 0.287 | 0.522 | **1.8× faster** | features | 2,000 / 2,000 |
+| HashingVectorizer: 20k documents, 1,024 features | scikit-learn | 0.162 | 0.445 | **2.8× faster** | features | 1,024 / 1,024 |
+| TextClassifier: TF-IDF (1–2-grams, 5,000) + logistic regression, 20k docs | scikit-learn | 2.14 | 2.18 | about equal | test accuracy | 0.9946 / 0.9944 |
+
+**Computer vision**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| GaussianBlur: 2048² gray, σ = 2 | scikit-image | 0.0309 | 0.526 | **17.0× faster** | mean | 0.6 / 0.6 |
+| Sobel: 2048² gray | scikit-image | 0.19 | 0.632 | **3.3× faster** | mean magnitude | 0.2268 / 0.0401 |
+| Otsu: 2048² gray | scikit-image | 0.0129 | 0.443 | **34.4× faster** | threshold | 0.598 / 0.5972 |
+| ConnectedComponents: 2048² binary, 4-connected | scikit-image | 0.187 | 0.544 | **2.9× faster** | components | 83,304 / 83,304 |
+| HOG: 2048², 8×8 cells, 9 bins | scikit-image | 0.436 | 1.21 | **2.8× faster** | feature length | 2,340,900 / 589,824 |
+| Harris: 2048², k 0.05, σ 1 | scikit-image | 0.29 | 1.56 | **5.4× faster** | corners | 54,845 / 380 |
+| EqualizeHist: 2048² gray | scikit-image | 0.0471 | 0.209 | **4.4× faster** | mean | 0.5032 / 0.5031 |
+| Resize: 2048² → 1024², bilinear | scikit-image | 0.0203 | 0.524 | **25.8× faster** | mean | 0.6 / 0.6 |
+| NMS: 10,000 boxes, IoU 0.5 | torchvision | 0.344 | 0.173 | 2.0× slower | boxes kept | 7,478 / 7,478 |
+| PNGDecode: 2048² RGB PNG → float | Pillow | 0.318 | 0.0993 | 3.2× slower | pixels | 4,194,304 / 4,194,304 |
+| JPEGDecode: 2048² RGB JPEG → float | Pillow | 0.201 | 0.0701 | 2.9× slower | pixels | 4,194,304 / 4,194,304 |
+| PNGEncode: 2048² RGB | Pillow | 0.664 | 0.539 | about equal | bytes | 1.302849e+07 / 9,869,800 |
+| JPEGEncode: 2048² RGB, quality 90 | Pillow | 0.309 | 0.0761 | 4.1× slower | bytes | 3,300,918 / 1,628,257 |
+
+**Audio**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| LogMel: 60 s at 16 kHz, n_fft 512, hop 160, 40 mels | librosa | 0.0721 | 0.0293 | 2.5× slower | frames | 5,997 / 5,997 |
+| MFCC: 60 s, 13 coefficients | librosa | 0.107 | 0.0276 | 3.9× slower | frames | 5,997 / 5,997 |
+| PowerSpectrogram: 60 s, n_fft 512, hop 160 | librosa | 0.0119 | 0.0229 | **1.9× faster** | frames | 5,997 / 5,997 |
+| Resample: 60 s, 16 → 8 kHz | librosa (soxr) | 0.0126 | 0.00552 | 2.3× slower | samples | 480,000 / 480,000 |
+| WAVRead: 60 s 16-bit WAV → float | SciPy | 0.00161 | 0.261 | **161.6× faster** | samples | 960,000 / 960,000 |
+| FLACRead: 60 s 16-bit FLAC → float | soundfile | 0.0387 | 0.0236 | 1.6× slower | samples | 960,000 / 960,000 |
+
+**Graphs (networkx)**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| PageRank: 100k nodes, 500k edges | NetworkX | 0.403 | 1.41 | **3.5× faster** | max rank | 2.35e-05 / 2.35e-05 |
+| Dijkstra: single source, 100k nodes, 500k edges | NetworkX | 0.0541 | 1.07 | **19.8× faster** | sum of distances | 1.838e+06 / 1.838e+06 |
+| MST: 100k nodes, 500k edges | NetworkX | 0.0514 | 2.64 | **51.4× faster** | total weight | 2.081e+05 / 2.081e+05 |
+| Betweenness: 2k nodes, 10k edges | NetworkX | 0.677 | 12.6 | **18.6× faster** | max centrality | 0.005648 / 0.005648 |
+| Closeness: 2k nodes, 10k edges | NetworkX | 0.138 | 3 | **21.7× faster** | max centrality | 0.313 / 0.313 |
+| Clustering: 100k nodes, 500k edges | NetworkX | 0.16 | 3.22 | **20.2× faster** | mean coefficient | 1.06e-04 / 1.06e-04 |
+| Louvain: 100k nodes, 500k edges | NetworkX | 3.12 | timeout after 600s | **reference timed out** | modularity | 0.3388 / – |
+| LabelPropagationGraph: 100k nodes, 500k edges | NetworkX | 0.585 | 3.48 | **6.0× faster** | modularity | 0.2392 / 0.1375 |
+| FloydWarshall: 400 nodes, 4k edges | NetworkX | 0.0472 | 0.0829 | **1.8× faster** | sum of distances | 1.14e+06 / 1.14e+06 |
+| GCN: 2k nodes, 2 layers, 200 epochs | PyTorch (dense) | 0.878 | 1.21 | about equal | test accuracy | 1 / 1 |
+
+**Reinforcement learning**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| DQN: CartPole (200 steps), 30k env steps | Stable-Baselines3 | 12.4 | 75.4 | **6.1× faster** | greedy return (max 200) | 200 / 194.9 |
+| PPO: CartPole, 25k env steps | Stable-Baselines3 | 0.928 | 33.2 | **35.8× faster** | greedy return | 200 / 200 |
+| A2C: CartPole, 50k env steps | Stable-Baselines3 | 1.27 | 72.7 | **57.2× faster** | greedy return | 158.5 / 9.6 |
+
+**Probabilistic**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| GaussianProcess: 2,000 rows × 5, fixed length scale | scikit-learn | 1.24 | 0.318 | 3.9× slower | test R² | 0.9729 / 0.9729 |
+| GaussianProcessOpt: 2,000 rows, length scale fitted | scikit-learn | 7.7 | 3.92 | 2.0× slower | test R² | 0.9875 / 0.9878 |
+| HMMFit: 3 states, 10 symbols, 100 × 1,000, 20 EM iterations | hmmlearn | 0.625 | 2.53 | **4.1× faster** | log-likelihood per symbol | -2.092 / -2.092 |
+| HMMViterbi: 1,000,000 symbols | hmmlearn | 0.0393 | 0.0904 | **2.3× faster** | sum of states | 817,589 / 817,589 |
+| ConformalRegressor: Ridge, 30k train / 10k calibration, α 0.1 | MAPIE | 0.00644 | 0.0439 | **6.8× faster** | coverage | 0.8971 / 0.8971 |
+| ConformalClassifier: logistic, 4 classes, α 0.1 | MAPIE | 0.169 | 0.241 | about equal | coverage | 0.8966 / 0.8966 |
+
+**Numerical (NumPy / SciPy)**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| SVD: 2,000 × 500 | NumPy | 1.96 | 0.79 | 2.5× slower | largest σ | 67.12 / 67.12 |
+| Eigh: 1,000 × 1,000 symmetric | NumPy | 1.84 | 0.456 | 4.0× slower | largest λ | 3.884 / 3.884 |
+| QR: 2,000 × 500 | NumPy | 0.737 | 0.684 | about equal | |R₀₀| | 44.81 / 44.81 |
+| Cholesky: 2,000 × 2,000 | NumPy | 0.537 | 0.115 | 4.7× slower | L₀₀ | 1.427 / 1.427 |
+| Solve: 2,000 × 2,000 | NumPy | 2.05 | 0.144 | 14.3× slower | x₀ | -0.809 / -0.809 |
+| Inverse: 1,000 × 1,000 | NumPy | 0.638 | 0.0862 | 7.4× slower | A⁻¹₀₀ | 0.5542 / 0.5542 |
+| Lstsq: 100,000 × 50 | NumPy | 0.164 | 0.195 | about equal | β₀ | 0.005353 / 0.005353 |
+| Det: 1,000 × 1,000 | SciPy | 0.557 | 0.13 | 4.3× slower | determinant | 1.548456e+275 / 1.548456e+275 |
+| LBFGS: Rosenbrock, 1,000 dimensions | SciPy | 0.413 | 1.96 | **4.7× faster** | final f | 4.00e-04 / 4.86e-16 |
+| NelderMead: Rosenbrock, 8 dimensions | SciPy | 0.00225 | 0.164 | **72.9× faster** | final f | 0 / 1.67e-20 |
+| FFT: 2²⁰ complex | NumPy | 0.0686 | 0.063 | about equal | |X₁| | 292.8 / 292.8 |
+| RFFT: 2²⁰ real | NumPy | 0.0574 | 0.0315 | 1.8× slower | |X₁| | 338.8 / 338.8 |
+| TTestInd: 2 × 1,000,000 | SciPy | 0.00686 | 0.0259 | **3.8× faster** | t | -5.803 / -5.803 |
+| KS2Samp: 2 × 1,000,000 | SciPy | 0.119 | 1.12 | **9.4× faster** | D | 0.003978 / 0.003978 |
+| Spearman: 1,000,000 pairs | SciPy | 0.359 | 0.471 | about equal | ρ | 0.6897 / 0.6897 |
+| NormPPF: 1,000,000 evaluations | SciPy | 0.0879 | 0.0798 | about equal | sum | 1.00e-09 / 2.33e-10 |
+
+**AutoML and model selection**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| TPE: Branin, 200 trials | Optuna | 0.24 | 0.439 | **1.8× faster** | best value (optimum 0.398) | 0.3979 / 0.3987 |
+| GPBayesOpt: Branin, 50 trials | Optuna GPSampler | 0.244 | 10.7 | **43.7× faster** | best value | 0.4007 / 0.398 |
+
+**Meta-estimators (scikit-learn)**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| Bagging: 10 trees, 37.5k rows, 4 classes | scikit-learn | 0.799 | 1.54 | **1.9× faster** | test accuracy | 0.8269 / 0.8251 |
+| VotingSoft: logistic + Gaussian NB + tree | scikit-learn | 0.274 | 1.02 | **3.7× faster** | test accuracy | 0.6614 / 0.662 |
+| Stacking: logistic + tree → logistic, 5-fold | scikit-learn | 1.9 | 5.86 | **3.1× faster** | test accuracy | 0.695 / 0.6958 |
+| OneVsRest: logistic, 4 classes | scikit-learn | 0.242 | 0.238 | about equal | test accuracy | 0.5733 / 0.5732 |
+| OneVsOne: logistic, 4 classes | scikit-learn | 0.316 | 0.254 | about equal | test accuracy | 0.609 / 0.6099 |
+| CalibratedCV: Gaussian NB, sigmoid, 3-fold | scikit-learn | 0.196 | 0.238 | about equal | test accuracy | 0.5645 / 0.5638 |
+| SelfTraining: logistic, 90% unlabelled, threshold 0.9 | scikit-learn | 1.14 | 0.832 | about equal | test accuracy | 0.5666 / 0.5666 |
+| GridSearchCV: logistic, 5 C values, 5-fold | scikit-learn | 2.36 | 5.25 | **2.2× faster** | test accuracy | 0.5718 / 0.5718 |
+| CrossValScore: logistic, 5-fold | scikit-learn | 0.36 | 1.03 | **2.9× faster** | mean CV accuracy | 0.5655 / 0.5661 |
+
+**Metrics (scikit-learn)**
+
+| workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
+|---|---|---|---|---|---|---|
+| ROCAUC: 1,000,000 scores | scikit-learn | 0.172 | 0.385 | **2.2× faster** | AUC | 0.8365 / 0.8365 |
+| LogLoss: 1,000,000 rows | scikit-learn | 0.0194 | 0.241 | **12.4× faster** | log loss | 0.4841 / 0.4841 |
+| F1: 1,000,000 rows | scikit-learn | 0.0559 | 0.147 | **2.6× faster** | F1 | 0.5995 / 0.5995 |
+| ARI: 1,000,000 labels, 20 clusters | scikit-learn | 0.0231 | 0.227 | **9.9× faster** | ARI | 4.20e-08 / 4.24e-08 |
+| Silhouette: 10,000 × 10, 5 clusters | scikit-learn | 1.17 | 1.86 | **1.6× faster** | silhouette | 0.6051 / 0.6051 |
+
+**Score differences.** Where scores differ, the cause is a different definition, not a bug:
+* *Sobel*: DSML returns the unscaled magnitude `hypot(gx, gy)`; scikit-image divides each kernel by
+  4 and takes the root mean square of the two directions, a factor of 4·√2 = 5.66 (0.2268 / 0.0401).
+* *HOG*: DSML always normalises overlapping 2×2-cell blocks (255² blocks × 36 = 2,340,900 values);
+  the reference was called with `cells_per_block=(1, 1)` (256² × 9 = 589,824), so DSML did more work.
+* *Harris*: both keep 3×3 local maxima above 1% of the strongest response, yet the counts differ by
+  two orders of magnitude (54,845 vs 380). The cause is not yet identified; compare the corner
+  sets before relying on DSML's Harris detector for anything count-sensitive.
+* *WordPiece*: DSML adds every character and its `##` continuation form to the 5,000 BPE entries,
+  giving 5,552.
+* *JPEG encode*: DSML writes 4:4:4 with the Annex K tables; Pillow subsamples chroma 4:2:0 by default,
+  hence half the size. *PNG encode*: both pick a filter per row; DSML's own deflate compresses less
+  (1.3× larger). Decoding gives identical pixels.
+* *L-BFGS*: DSML's line search is Armijo backtracking, so it stops at f = 4·10⁻⁴ on the 1,000-D
+  Rosenbrock where SciPy's Wolfe search reaches 5·10⁻¹⁶. Nelder–Mead reaches 0 on both.
+* *A2C*: Stable-Baselines3 A2C with default settings did not learn CartPole in 50k steps (return 9.6);
+  DSML reaches 158.5. DQN and PPO reach the 200 cap on both, or nearly (SB3 DQN 194.9).
+* *LSTM and GRU*: same architecture and data; with 3 epochs the accuracies differ by initialisation
+  (0.76 vs 0.63 and 0.61 vs 0.64).
+* *Label propagation (graph)*: networkx uses asynchronous label propagation, DSML the semi-synchronous
+  variant; DSML's partition has higher modularity (0.239 vs 0.138).
+* *Sum of `norm.ppf`*: both sums are rounding noise around zero.
+
+**Fixed while benchmarking.** The first (smoke) run found these. "Before" is from that run, built in
+the `dev-opt` profile; "now" is this `release` run. Release is only 5–15% faster than `dev-opt` on
+these jobs (CNN: 8.4 s against 7.85 s), so nearly all of each gain is the fix:
+
+| workload | before | now | cause and fix |
+|---|---|---|---|
+| BPETrain | 48.2 s (135× slower than HF) | 0.24 s | recounted every pair after each merge; now integer symbols, incremental pair counts and a lazy max-heap (identical merges) |
+| WordPieceTrain | 51.6 s | 0.53 s | trained BPE, then re-tokenised every occurrence of every word; now each distinct word once |
+| BPEEncode | 20.9 s | 0.84 s | string merges per word; now merge ranks on integer ids and `encode_batch` over documents in parallel |
+| VectorSearch | timed out (> 600 s) | 0.47 s | both sides timed out. The reference hung because scikit-learn and FAISS loaded two OpenMP runtimes (fixed in the script); DSML scored one query at a time and now has `search_batch`: blocked matrix products and a parallel top-k |
+| TransformerTrain / GPTTrain | 202 s / 443 s | 54 s / 118 s | broadcasts went through index maps, `permute` was element by element, and small batched products ran serially; now direct broadcast loops, tiled transposes and per-head products on a persistent worker pool |
+| CNNTrain | 45.2 s | 7.9 s | `conv2d` forward and backward ran one sample at a time; now per sample on the worker pool, with weight gradients summed in sample order |
+| Word2Vec | 46.9 s | 6.2 s | single-threaded; now Hogwild over 12 workers with frequent-word subsampling (`workers`, `sample`) |
+| BM25 | 54.1 s | 1.26 s | scored every document per query; now an inverted index (identical scores) |
+| Cholesky / Inverse / SVD | 1.73 s / 2.83 s / 10.2 s | 0.54 s / 0.64 s / 1.96 s | scalar loops; now SIMD rows, parallel trailing updates, and QR-first Jacobi on contiguous rows for tall SVD (still behind LAPACK, see below) |
+| GaussianProcessOpt | 43.9 s | 7.7 s | distances recomputed for every length-scale candidate; now once, with candidates scored in parallel |
+| GaussianBlur | 1.07 s | 0.031 s | full 2-D kernel; now separable and row-parallel |
+| PageRank | score mismatch | matches | the benchmark used edge weights on the DSML side only |
+| TPE / GPBayesOpt | wrong optimum | matches | the benchmark minimised a function the DSML optimisers maximise |
+| GridSearchCV reference | timed out | 5.25 s | the driver read worker output through pipes; scikit-learn's warning flood filled them and deadlocked |
+
+**Still slower**, and why:
+* *Neural-network training* (1.6–6.8×): PyTorch uses oneDNN kernels, fused operators and
+  per-thread memory pools. DSML runs each operator separately and allocates a tensor per step. The
+  gap is largest for attention (Transformer 6.8×, GPT 6.1×, FlashAttention 7×).
+* *Dense linear algebra* (Solve 14×, Inverse 7×, Cholesky 4.7×, Eigh 4×, Det 4.3×, SVD 2.5×): NumPy
+  calls OpenBLAS LAPACK with blocked, cache-tuned kernels. DSML's are unblocked; QR and least squares
+  are already level.
+* *Codecs* (PNG and JPEG decode 3×, JPEG encode 4×, FLAC 1.6×) and *audio features* (log-mel 2.5×,
+  MFCC 3.9×, resampling 2.3×): the references wrap libjpeg-turbo, libpng, libFLAC, soxr and
+  pocketfft.
+* *Vector search* (3.1×): FAISS uses BLAS `sgemm` with tuned top-k heaps.
+* *Gaussian processes* (2–4×): the Cholesky gap above. *Word2Vec* (1.8×): gensim's C loop. *NMS*
+  (2×): torchvision's kernel is C++.
+
 ## Reading these numbers honestly
 
 * **Noise.** Run-to-run noise is about ±30%, so treat ratios under 1.5× as a tie.

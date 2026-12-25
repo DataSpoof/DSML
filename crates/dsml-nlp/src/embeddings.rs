@@ -18,6 +18,16 @@ pub struct Word2Vec {
     /// Input (word) vectors `[V × dim]`.
     pub vectors: Vec<f32>,
     ctx: Vec<f32>,
+    /// Training threads. 0 or 1 trains sequentially and reproducibly. More threads update
+    /// shared vectors without locks (Hogwild, as word2vec.c and gensim do), which is faster
+    /// but makes the result depend on thread timing.
+    #[state(default)]
+    pub workers: usize,
+    /// Subsampling threshold for frequent words (word2vec's `sample`, typically 1e-3 to 1e-5):
+    /// an occurrence of a word with corpus frequency `f` is kept with probability
+    /// `(sqrt(f / t) + 1) · t / f`. 0 keeps every word.
+    #[state(default)]
+    pub sample: f64,
 }
 impl Default for Word2Vec {
     fn default() -> Self {
@@ -33,8 +43,27 @@ impl Default for Word2Vec {
             words: vec![],
             vectors: vec![],
             ctx: vec![],
+            workers: 0,
+            sample: 0.0,
         }
     }
+}
+/// f32 dot product with eight accumulators (vectorisable).
+fn dot8(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca
+        .remainder()
+        .iter()
+        .zip(cb.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
 }
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-15.0, 15.0)).exp())
@@ -86,48 +115,110 @@ impl Word2Vec {
                     .collect()
             })
             .collect();
+        // probability of keeping each word under subsampling
+        let n_tokens: usize = ws.iter().map(|w| w.1).sum();
+        let keep: Vec<f64> = ws
+            .iter()
+            .map(|w| {
+                if self.sample > 0.0 {
+                    let t = self.sample * n_tokens as f64;
+                    ((w.1 as f64 / t).sqrt() + 1.0) * t / w.1 as f64
+                } else {
+                    1.0
+                }
+            })
+            .collect();
         let total_steps = (self.epochs * ids.iter().map(|s| s.len()).sum::<usize>()).max(1) as f32;
-        let mut step = 0.0;
-        let mut grad = vec![0.0f32; d];
-        for _ in 0..self.epochs {
-            for s in &ids {
-                for (pos, &center) in s.iter().enumerate() {
-                    let lr = (self.lr * (1.0 - step / total_steps)).max(self.lr * 1e-4);
-                    step += 1.0;
-                    let win = 1 + rng.gen_range(self.window);
-                    for cpos in pos.saturating_sub(win)..(pos + win + 1).min(s.len()) {
-                        if cpos == pos {
-                            continue;
-                        }
-                        let target = s[cpos];
-                        grad.iter_mut().for_each(|g| *g = 0.0);
-                        for k in 0..=self.negative {
-                            let (t, label) = if k == 0 {
-                                (target, 1.0)
-                            } else {
-                                let t = table[rng.gen_range(table.len())];
-                                if t == target {
-                                    continue;
-                                }
-                                (t, 0.0)
-                            };
-                            let (vi, ci) = (center * d, t * d);
-                            let dot: f32 = (0..d)
-                                .map(|j| self.vectors[vi + j] * self.ctx[ci + j])
-                                .sum();
-                            let g = lr * (label - sigmoid(dot));
-                            for j in 0..d {
-                                grad[j] += g * self.ctx[ci + j];
-                                self.ctx[ci + j] += g * self.vectors[vi + j];
+        // vectors live in relaxed atomics while training: with one worker this is ordinary
+        // sequential SGD; with several it is lock-free Hogwild in safe code
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+        let to_atomic = |x: &[f32]| {
+            x.iter()
+                .map(|v| AtomicU32::new(v.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let (vecs, ctx) = (to_atomic(&self.vectors), to_atomic(&self.ctx));
+        let progress = AtomicUsize::new(0);
+        let workers = self.workers.max(1).min(ids.len().max(1));
+        let (lr0, window, negative) = (self.lr, self.window.max(1), self.negative);
+        let train = |part: &[Vec<usize>], mut rng: Rng| {
+            let (mut center_v, mut grad, mut cv) =
+                (vec![0.0f32; d], vec![0.0f32; d], vec![0.0f32; d]);
+            let mut sent: Vec<usize> = Vec::new();
+            for _ in 0..self.epochs {
+                for s in part {
+                    let mut step = progress.fetch_add(s.len(), Relaxed) as f32;
+                    sent.clear();
+                    if self.sample > 0.0 {
+                        sent.extend(
+                            s.iter()
+                                .copied()
+                                .filter(|&w| keep[w] >= 1.0 || rng.next_f64() < keep[w]),
+                        );
+                    } else {
+                        sent.extend_from_slice(s);
+                    }
+                    for (pos, &center) in sent.iter().enumerate() {
+                        let lr = (lr0 * (1.0 - step / total_steps)).max(lr0 * 1e-4);
+                        step += (s.len() as f32 / sent.len() as f32).max(1.0);
+                        let win = 1 + rng.gen_range(window);
+                        let crow = &vecs[center * d..(center + 1) * d];
+                        for cpos in pos.saturating_sub(win)..(pos + win + 1).min(sent.len()) {
+                            if cpos == pos {
+                                continue;
                             }
-                        }
-                        for j in 0..d {
-                            self.vectors[center * d + j] += grad[j];
+                            let target = sent[cpos];
+                            for (c, a) in center_v.iter_mut().zip(crow) {
+                                *c = f32::from_bits(a.load(Relaxed));
+                            }
+                            grad.iter_mut().for_each(|g| *g = 0.0);
+                            for k in 0..=negative {
+                                let (t, label) = if k == 0 {
+                                    (target, 1.0)
+                                } else {
+                                    let t = table[rng.gen_range(table.len())];
+                                    if t == target {
+                                        continue;
+                                    }
+                                    (t, 0.0)
+                                };
+                                let trow = &ctx[t * d..(t + 1) * d];
+                                for (c, a) in cv.iter_mut().zip(trow) {
+                                    *c = f32::from_bits(a.load(Relaxed));
+                                }
+                                let g = lr * (label - sigmoid(dot8(&center_v, &cv)));
+                                for j in 0..d {
+                                    grad[j] += g * cv[j];
+                                    trow[j].store((cv[j] + g * center_v[j]).to_bits(), Relaxed);
+                                }
+                            }
+                            for (a, g) in crow.iter().zip(&grad) {
+                                a.store((f32::from_bits(a.load(Relaxed)) + g).to_bits(), Relaxed);
+                            }
                         }
                     }
                 }
             }
+        };
+        if workers <= 1 {
+            train(&ids, rng);
+        } else {
+            let chunk = ids.len().div_ceil(workers);
+            std::thread::scope(|sc| {
+                for (w, part) in ids.chunks(chunk).enumerate() {
+                    let train = &train;
+                    let r = Rng::new(self.seed.wrapping_add(1 + w as u64));
+                    sc.spawn(move || train(part, r));
+                }
+            });
         }
+        let from_atomic = |x: Vec<AtomicU32>| {
+            x.into_iter()
+                .map(|a| f32::from_bits(a.into_inner()))
+                .collect()
+        };
+        self.vectors = from_atomic(vecs);
+        self.ctx = from_atomic(ctx);
         Ok(())
     }
     pub fn vector(&self, w: &str) -> Option<&[f32]> {
@@ -187,6 +278,11 @@ mod tests {
     use super::*;
     #[test]
     fn related_words_cluster() {
+        for (workers, sample) in [(0, 0.0), (4, 1e-2)] {
+            related_words_cluster_with(workers, sample);
+        }
+    }
+    fn related_words_cluster_with(workers: usize, sample: f64) {
         let mut rng = Rng::new(0);
         let animals = ["cat", "dog", "mouse", "horse"];
         let fruits = ["apple", "banana", "mango", "pear"];
@@ -202,6 +298,8 @@ mod tests {
         let mut w2v = Word2Vec {
             dim: 20,
             epochs: 5,
+            workers,
+            sample,
             ..Default::default()
         };
         w2v.fit(&corpus).unwrap();

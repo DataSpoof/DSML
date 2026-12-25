@@ -203,6 +203,31 @@ impl Rng {
         }
         weights.len() - 1
     }
+
+    /// `count` independent draws from the distribution of [`Rng::weighted_index`], in
+    /// O((n + count) log n) rather than O(n · count): the cumulative weights are built
+    /// once and each draw is a binary search.
+    pub fn weighted_indices(&mut self, weights: &[f64], count: usize) -> Vec<usize> {
+        let total: f64 = weights.iter().sum();
+        if total <= 0.0 || total.is_nan() {
+            return (0..count).map(|_| self.gen_range(weights.len())).collect();
+        }
+        let mut acc = 0.0;
+        let cum: Vec<f64> = weights
+            .iter()
+            .map(|w| {
+                acc += w;
+                acc
+            })
+            .collect();
+        let last = weights.len() - 1;
+        (0..count)
+            .map(|_| {
+                let t = self.next_f64() * total;
+                cum.partition_point(|&c| c < t).min(last)
+            })
+            .collect()
+    }
 }
 
 impl Default for Rng {
@@ -214,6 +239,32 @@ impl Default for Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_indices_match_weighted_index_distribution() {
+        let w = [0.0, 3.0, 0.0, 1.0, 6.0];
+        let mut rng = Rng::new(3);
+        let draws = rng.weighted_indices(&w, 100_000);
+        let mut counts = [0usize; 5];
+        draws.iter().for_each(|&i| counts[i] += 1);
+        assert_eq!(
+            (counts[0], counts[2]),
+            (0, 0),
+            "zero weights are never drawn"
+        );
+        for (i, want) in [(1, 0.3), (3, 0.1), (4, 0.6)] {
+            let got = counts[i] as f64 / 1e5;
+            assert!((got - want).abs() < 0.01, "index {i}: {got} vs {want}");
+        }
+        // same uniform stream, same answers as the one-at-a-time sampler
+        let (mut a, mut b) = (Rng::new(9), Rng::new(9));
+        let one: Vec<usize> = (0..500).map(|_| a.weighted_index(&w)).collect();
+        assert_eq!(one, b.weighted_indices(&w, 500));
+        assert!(Rng::new(1)
+            .weighted_indices(&[0.0, 0.0], 10)
+            .iter()
+            .all(|&i| i < 2));
+    }
     #[test]
     fn deterministic_and_well_distributed() {
         let mut a = Rng::new(7);

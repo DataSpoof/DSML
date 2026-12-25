@@ -109,9 +109,20 @@ pub fn window(kind: Window, n: usize) -> Vec<f32> {
 pub fn power_spectrogram(x: &[f32], n_fft: usize, hop: usize, win: Window) -> Vec<Vec<f32>> {
     let w = window(win, n_fft);
     let hop = hop.max(1);
-    let mut frames = vec![];
-    let mut start = 0;
-    while start + n_fft <= x.len().max(n_fft) {
+    // frames start at 0, hop, 2·hop, … while they fit; a signal shorter than one frame gives
+    // one zero-padded frame. Frames are independent, so they are transformed in parallel.
+    let n_frames = if x.len() <= n_fft {
+        1
+    } else {
+        (x.len() - n_fft) / hop + 1
+    };
+    let threads = if n_frames * n_fft >= 1 << 16 {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    dsml_core::parallel::par_range(n_frames, threads, |f| {
+        let start = f * hop;
         let mut buf: Vec<C> = (0..n_fft)
             .map(|i| {
                 C::new(
@@ -121,18 +132,11 @@ pub fn power_spectrogram(x: &[f32], n_fft: usize, hop: usize, win: Window) -> Ve
             })
             .collect();
         fft_in_place(&mut buf, false);
-        frames.push(
-            buf[..n_fft / 2 + 1]
-                .iter()
-                .map(|c| c.norm_sqr() as f32)
-                .collect(),
-        );
-        start += hop;
-        if start + n_fft > x.len() {
-            break;
-        }
-    }
-    frames
+        buf[..n_fft / 2 + 1]
+            .iter()
+            .map(|c| c.norm_sqr() as f32)
+            .collect()
+    })
 }
 
 /// Frequency (Hz) of each STFT bin.

@@ -291,9 +291,14 @@ pub fn randomized_svd(
     let l = (k + n_oversamples).min(n).min(a.nrows());
     let omega = Matrix::from_fn(n, l, |_, _| rng.normal());
     let mut y = a.matmul(&omega)?;
+    let at = if n_iter > 0 {
+        a.transpose()
+    } else {
+        Matrix::zeros(0, 0)
+    };
     for _ in 0..n_iter {
         let (q, _) = linalg::qr(&y)?;
-        let z = a.transpose().matmul(&q)?;
+        let z = at.matmul(&q)?;
         let (qz, _) = linalg::qr(&z)?;
         y = a.matmul(&qz)?;
     }
@@ -393,9 +398,15 @@ impl Transformer for KernelPCA {
         if n > 10_000 {
             return Err(DsmlError::resource("KernelPCA builds an n×n kernel; n > 10000 — subsample or use Nystroem-style approximation"));
         }
-        let mut k = Matrix::from_fn(n, n, |i, j| self.k(x.row(i), x.row(j)));
+        let mut k = Matrix::zeros(n, n);
+        dsml_core::parallel::par_chunks_mut(k.as_mut_slice(), n, |i, row| {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = self.k(x.row(i), x.row(j));
+            }
+        });
+        // the kernel is symmetric, so column means equal row means
         let cm: Vec<f64> = (0..n)
-            .map(|j| k.col(j).iter().sum::<f64>() / n as f64)
+            .map(|i| k.row(i).iter().sum::<f64>() / n as f64)
             .collect();
         let tm = cm.iter().sum::<f64>() / n as f64;
         for i in 0..n {
@@ -403,8 +414,15 @@ impl Transformer for KernelPCA {
                 k.set(i, j, k.get(i, j) - cm[i] - cm[j] + tm);
             }
         }
-        let (vals, vecs) = linalg::eigh(&k)?;
         let m = self.n_components.min(n);
+        // rbf, linear and cosine kernels are positive semi-definite (and stay so once
+        // centred), so only the top m eigenpairs need computing; poly and sigmoid
+        // kernels can be indefinite and take the full decomposition
+        let (vals, vecs) = if !matches!(self.kernel.as_str(), "poly" | "sigmoid") {
+            linalg::eigh_largest_psd(&k, m)?
+        } else {
+            linalg::eigh(&k)?
+        };
         self.lambdas = vals[..m].to_vec();
         self.alphas = Matrix::from_fn(n, m, |i, j| vecs.get(i, j) / vals[j].max(1e-12).sqrt());
         self.x_fit = x.clone();
@@ -478,18 +496,36 @@ impl Transformer for FastICA {
         let (n, k) = z.shape();
         let mut rng = Rng::from_option(self.random_state);
         let mut w = sym_decorrelate(&Matrix::from_fn(k, k, |_, _| rng.normal()))?;
+        // one fused pass over fixed row blocks (parallel, deterministic): for each
+        // row g = tanh(W z), accumulating Σ g zᵀ and Σ (1 − g²)
+        const BLOCK: usize = 8192;
+        let threads = dsml_core::parallel::default_threads();
+        let zs = z.as_slice();
         for _ in 0..self.max_iter {
-            let wx = z.matmul(&w.transpose())?; // n × k
-            let g = wx.map(|v| v.tanh());
-            let gp: Vec<f64> = (0..k)
-                .map(|c| (0..n).map(|i| 1.0 - g.get(i, c).powi(2)).sum::<f64>() / n as f64)
-                .collect();
-            let mut nw = g.transpose().matmul(&z)?.scale(1.0 / n as f64);
-            for c in 0..k {
-                for j in 0..k {
-                    nw.set(c, j, nw.get(c, j) - gp[c] * w.get(c, j));
+            let parts = dsml_core::parallel::par_range(n.div_ceil(BLOCK), threads, |b| {
+                let mut gz = vec![0.0; k * k];
+                let mut gp = vec![0.0; k];
+                for i in b * BLOCK..((b + 1) * BLOCK).min(n) {
+                    let zi = &zs[i * k..(i + 1) * k];
+                    for c in 0..k {
+                        let g = dsml_core::simd::dot(w.row(c), zi).tanh();
+                        gp[c] += 1.0 - g * g;
+                        for (acc, zj) in gz[c * k..(c + 1) * k].iter_mut().zip(zi) {
+                            *acc += g * zj;
+                        }
+                    }
                 }
+                (gz, gp)
+            });
+            let (mut gz, mut gp) = (vec![0.0; k * k], vec![0.0; k]);
+            for (pz, pp) in &parts {
+                gz.iter_mut().zip(pz).for_each(|(a, b)| *a += b);
+                gp.iter_mut().zip(pp).for_each(|(a, b)| *a += b);
             }
+            let inv_n = 1.0 / n as f64;
+            let nw = Matrix::from_fn(k, k, |c, j| {
+                gz[c * k + j] * inv_n - gp[c] * inv_n * w.get(c, j)
+            });
             let nw = sym_decorrelate(&nw)?;
             let lim = (0..k)
                 .map(|c| (dsml_core::simd::dot(nw.row(c), w.row(c)).abs() - 1.0).abs())
@@ -523,7 +559,7 @@ impl Transformer for FastICA {
     estimator_common!(Transformer);
 }
 
-/// Non-negative matrix factorisation X ≈ W H (multiplicative updates, Frobenius loss).
+/// Non-negative matrix factorisation X ≈ W H (HALS coordinate descent, Frobenius loss).
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct NMF {
     pub n_components: usize,
@@ -537,44 +573,85 @@ impl NMF {
     pub fn new(n_components: usize) -> Self {
         NMF {
             n_components,
-            max_iter: 500,
-            tol: 1e-5,
+            max_iter: 200,
+            tol: 1e-4,
             random_state: Some(0),
             components_: Matrix::zeros(0, 0),
             reconstruction_err_: 0.0,
         }
     }
-    fn solve_w(
-        &self,
-        x: &Matrix,
-        h: &Matrix,
-        w0: Option<Matrix>,
-        iters: usize,
-        rng: &mut Rng,
-    ) -> Result<Matrix> {
-        let scale = (x.as_slice().iter().sum::<f64>() / x.len() as f64 / self.n_components as f64)
+    /// `W` for fixed `H` (non-negative least squares by HALS sweeps on `Wᵀ`).
+    fn solve_w(&self, x: &Matrix, h: &Matrix, rng: &mut Rng) -> Result<Matrix> {
+        let k = h.nrows();
+        let scale = (x.as_slice().iter().sum::<f64>() / x.len().max(1) as f64 / k.max(1) as f64)
             .sqrt()
             .max(1e-6);
-        let mut w = w0.unwrap_or_else(|| {
-            Matrix::from_fn(x.nrows(), self.n_components, |_, _| {
-                scale * rng.next_f64() + 1e-3
-            })
-        });
-        for _ in 0..iters {
-            let num = x.matmul(&h.transpose())?;
-            let den = w.matmul(&h.matmul(&h.transpose())?)?;
-            w = Matrix::from_fn(w.nrows(), w.ncols(), |i, j| {
-                w.get(i, j) * num.get(i, j) / den.get(i, j).max(1e-12)
-            });
+        let w0 = Matrix::from_fn(x.nrows(), k, |_, _| scale * rng.next_f64() + 1e-3);
+        let mut wt = w0.transpose();
+        let hht = gram_rows(h);
+        let hxt = h.matmul(&x.transpose())?; // k × n
+        for _ in 0..200 {
+            if hals_rows(&mut wt, &hht, &hxt) < 1e-8 {
+                break;
+            }
         }
-        Ok(w)
+        Ok(wt.transpose())
     }
 }
 hyper_params!(NMF, "NMF"; n_components: usize, max_iter: usize, tol: f64, random_state: opt_u64);
+
+/// `F Fᵀ` for a short, wide `F` (k × m): k² contiguous dot products.
+fn gram_rows(f: &Matrix) -> Matrix {
+    let k = f.nrows();
+    let mut g = Matrix::zeros(k, k);
+    for r in 0..k {
+        for q in r..k {
+            let v = dsml_core::simd::dot(f.row(r), f.row(q));
+            g.set(r, q, v);
+            g.set(q, r, v);
+        }
+    }
+    g
+}
+
+/// One HALS sweep (Cichocki & Phan, 2009) over the rows of the factor `f` (k × m),
+/// minimising ½‖X − AᵀF‖² for fixed A, given `g = AAᵀ` (k × k) and `b = AX` (k × m):
+/// `f[r] = max(0, f[r] + (b[r] − Σ_q g[r,q] f[q]) / g[r,r])`, rows updated in place.
+/// Returns the largest change relative to the largest entry.
+fn hals_rows(f: &mut Matrix, g: &Matrix, b: &Matrix) -> f64 {
+    let (k, m) = f.shape();
+    let mut num = vec![0.0; m];
+    let (mut max_change, mut max_val) = (0.0f64, 0.0f64);
+    for r in 0..k {
+        let grr = g.get(r, r);
+        if grr <= 1e-12 {
+            continue;
+        }
+        num.copy_from_slice(b.row(r));
+        for q in 0..k {
+            let grq = g.get(r, q);
+            if grq != 0.0 {
+                for (nv, fv) in num.iter_mut().zip(f.row(q)) {
+                    *nv -= grq * fv;
+                }
+            }
+        }
+        for (fv, nv) in f.row_mut(r).iter_mut().zip(&num) {
+            let new = (*fv + nv / grr).max(0.0);
+            max_change = max_change.max((new - *fv).abs());
+            max_val = max_val.max(new);
+            *fv = new;
+        }
+    }
+    max_change / max_val.max(1e-300)
+}
+
 impl Transformer for NMF {
     fn name(&self) -> &'static str {
         "NMF"
     }
+    /// HALS coordinate descent — scikit-learn's default `cd` solver is the same
+    /// family; it converges in far fewer passes than multiplicative updates.
     fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
         dsml_core::validation::check_finite(x, "X")?;
         if x.as_slice().iter().any(|v| *v < 0.0) {
@@ -585,27 +662,43 @@ impl Transformer for NMF {
         let scale = (x.as_slice().iter().sum::<f64>() / x.len() as f64 / k as f64)
             .sqrt()
             .max(1e-6);
-        let mut w = Matrix::from_fn(x.nrows(), k, |_, _| scale * rng.next_f64() + 1e-3);
+        let w = Matrix::from_fn(x.nrows(), k, |_, _| scale * rng.next_f64() + 1e-3);
         let mut h = Matrix::from_fn(k, x.ncols(), |_, _| scale * rng.next_f64() + 1e-3);
-        let mut prev = f64::INFINITY;
+        let mut wt = w.transpose(); // k × n: W kept transposed so its rows are contiguous
+        let xt = x.transpose();
+        let x_norm2 = x.as_slice().iter().map(|v| v * v).sum::<f64>();
+        // stop as scikit-learn does: when ten iterations improve the error by less than
+        // `tol` relative to the error at the first check
+        let (mut prev, mut first) = (f64::INFINITY, None::<f64>);
         for it in 0..self.max_iter {
-            let num = w.transpose().matmul(x)?;
-            let den = w.transpose().matmul(&w)?.matmul(&h)?;
-            h = Matrix::from_fn(k, x.ncols(), |i, j| {
-                h.get(i, j) * num.get(i, j) / den.get(i, j).max(1e-12)
-            });
-            let num = x.matmul(&h.transpose())?;
-            let den = w.matmul(&h.matmul(&h.transpose())?)?;
-            w = Matrix::from_fn(x.nrows(), k, |i, j| {
-                w.get(i, j) * num.get(i, j) / den.get(i, j).max(1e-12)
-            });
-            if it % 10 == 0 {
-                let err = x.sub(&w.matmul(&h)?)?.frobenius_norm();
-                if (prev - err) / prev.max(1e-12) < self.tol {
-                    prev = err;
+            // H given W: g = WᵀW, b = WᵀX
+            let wtx = wt.matmul(x)?;
+            hals_rows(&mut h, &gram_rows(&wt), &wtx);
+            // W given H, on Wᵀ: g = HHᵀ, b = HXᵀ
+            let hht = gram_rows(&h);
+            hals_rows(&mut wt, &hht, &h.matmul(&xt)?);
+            if it % 10 == 0 || it + 1 == self.max_iter {
+                // ‖X − WH‖² = ‖X‖² − 2⟨WᵀX, H⟩ + ⟨WᵀW, HHᵀ⟩, without forming WH
+                let wtx = wt.matmul(x)?;
+                let cross: f64 = wtx
+                    .as_slice()
+                    .iter()
+                    .zip(h.as_slice())
+                    .map(|(a, b)| a * b)
+                    .sum();
+                let quad: f64 = gram_rows(&wt)
+                    .as_slice()
+                    .iter()
+                    .zip(hht.as_slice())
+                    .map(|(a, b)| a * b)
+                    .sum();
+                let err = (x_norm2 - 2.0 * cross + quad).max(0.0).sqrt();
+                let err0 = *first.get_or_insert(err);
+                let done = it > 0 && (prev - err) / err0.max(1e-12) < self.tol;
+                prev = err;
+                if done {
                     break;
                 }
-                prev = err;
             }
         }
         self.components_ = h;
@@ -615,7 +708,7 @@ impl Transformer for NMF {
     fn transform(&self, x: &Matrix) -> Result<Matrix> {
         check_fitted(&self.components_, x, "NMF")?;
         let mut rng = Rng::from_option(self.random_state);
-        self.solve_w(x, &self.components_, None, 200, &mut rng)
+        self.solve_w(x, &self.components_, &mut rng)
     }
     fn inverse_transform(&self, w: &Matrix) -> Result<Matrix> {
         w.matmul(&self.components_)
@@ -734,13 +827,17 @@ impl TSNE {
             ));
         }
         let perp = self.perplexity.min((n - 1) as f64 / 3.0).max(1.0);
-        let d2 = Matrix::from_fn(n, n, |i, j| {
-            dsml_core::matrix::sq_euclidean(x.row(i), x.row(j))
+        use dsml_core::parallel::par_chunks_mut;
+        let mut d2 = Matrix::zeros(n, n);
+        par_chunks_mut(d2.as_mut_slice(), n, |i, row| {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = dsml_core::matrix::sq_euclidean(x.row(i), x.row(j));
+            }
         });
-        // conditional P with binary search on beta for target entropy
+        // conditional P with binary search on beta for target entropy (rows in parallel)
         let target = perp.ln();
         let mut p = Matrix::zeros(n, n);
-        for i in 0..n {
+        par_chunks_mut(p.as_mut_slice(), n, |i, prow| {
             let (mut lo, mut hi, mut beta) = (0.0, f64::INFINITY, 1.0);
             for _ in 0..100 {
                 let mut sum = 0.0;
@@ -778,10 +875,10 @@ impl TSNE {
                 })
                 .collect();
             let s: f64 = row.iter().sum::<f64>().max(1e-300);
-            for j in 0..n {
-                p.set(i, j, row[j] / s);
+            for (pv, rv) in prow.iter_mut().zip(&row) {
+                *pv = rv / s;
             }
-        }
+        });
         let p = Matrix::from_fn(n, n, |i, j| {
             ((p.get(i, j) + p.get(j, i)) / (2.0 * n as f64)).max(1e-12)
         });
@@ -790,6 +887,9 @@ impl TSNE {
         let mut y = Matrix::from_fn(n, dim, |_, _| 1e-4 * rng.normal());
         let mut upd = Matrix::zeros(n, dim);
         let mut gains = Matrix::filled(n, dim, 1.0);
+        // Student-t kernel rows, reused every iteration; slot n of each row holds its sum
+        let w = n + 1;
+        let mut num = vec![0.0; n * w];
         for it in 0..self.max_iter {
             let exag = if it < 250 {
                 self.early_exaggeration
@@ -797,29 +897,38 @@ impl TSNE {
                 1.0
             };
             let mom = if it < 250 { 0.5 } else { 0.8 };
-            let mut num = Matrix::zeros(n, n);
-            let mut qsum = 0.0;
-            for i in 0..n {
-                for j in i + 1..n {
-                    let v = 1.0 / (1.0 + dsml_core::matrix::sq_euclidean(y.row(i), y.row(j)));
-                    num.set(i, j, v);
-                    num.set(j, i, v);
-                    qsum += 2.0 * v;
+            let ys = y.as_slice();
+            par_chunks_mut(&mut num, w, |i, row| {
+                let yi = &ys[i * dim..(i + 1) * dim];
+                let mut sum = 0.0;
+                for (j, v) in row[..n].iter_mut().enumerate() {
+                    *v = if j == i {
+                        0.0
+                    } else {
+                        1.0 / (1.0
+                            + dsml_core::matrix::sq_euclidean(yi, &ys[j * dim..(j + 1) * dim]))
+                    };
+                    sum += *v;
                 }
-            }
+                row[n] = sum;
+            });
+            let qsum: f64 = (0..n).map(|i| num[i * w + n]).sum();
             let mut grad = Matrix::zeros(n, dim);
-            for i in 0..n {
+            let (num_ref, p_ref) = (&num, &p);
+            par_chunks_mut(grad.as_mut_slice(), dim, |i, gi| {
+                let (nrow, prow) = (&num_ref[i * w..i * w + n], p_ref.row(i));
+                let yi = &ys[i * dim..(i + 1) * dim];
                 for j in 0..n {
-                    if i == j {
+                    if j == i {
                         continue;
                     }
-                    let q = (num.get(i, j) / qsum).max(1e-12);
-                    let m = 4.0 * (exag * p.get(i, j) - q) * num.get(i, j);
-                    for c in 0..dim {
-                        grad.set(i, c, grad.get(i, c) + m * (y.get(i, c) - y.get(j, c)));
+                    let q = (nrow[j] / qsum).max(1e-12);
+                    let m = 4.0 * (exag * prow[j] - q) * nrow[j];
+                    for (c, g) in gi.iter_mut().enumerate() {
+                        *g += m * (yi[c] - ys[j * dim + c]);
                     }
                 }
-            }
+            });
             for i in 0..n {
                 for c in 0..dim {
                     let g = grad.get(i, c);
@@ -842,7 +951,7 @@ impl TSNE {
                     .flat_map(|i| (0..n).map(move |j| (i, j)))
                     .filter(|(i, j)| i != j)
                     .map(|(i, j)| {
-                        p.get(i, j) * (p.get(i, j) / (num.get(i, j) / qsum).max(1e-12)).ln()
+                        p.get(i, j) * (p.get(i, j) / (num[i * w + j] / qsum).max(1e-12)).ln()
                     })
                     .sum();
             }

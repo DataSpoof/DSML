@@ -39,21 +39,32 @@ pub fn lowpass(x: &[f32], cutoff: f32, taps: usize) -> Vec<f32> {
         })
         .collect();
     let s: f32 = h.iter().sum();
-    (0..x.len())
-        .map(|i| {
-            (0..m)
-                .map(|j| {
-                    let k = i as isize + j as isize - (m / 2) as isize;
-                    if k >= 0 && (k as usize) < x.len() {
-                        x[k as usize] * h[j]
-                    } else {
-                        0.0
-                    }
-                })
-                .sum::<f32>()
-                / s
-        })
-        .collect()
+    let tap = |i: usize| -> f32 {
+        (0..m)
+            .map(|j| {
+                let k = i as isize + j as isize - (m / 2) as isize;
+                if k >= 0 && (k as usize) < x.len() {
+                    x[k as usize] * h[j]
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f32>()
+            / s
+    };
+    // output samples are independent: long signals are filtered in parallel blocks
+    let mut out = vec![0.0f32; x.len()];
+    let block = if x.len() * m >= 1 << 20 {
+        16_384
+    } else {
+        x.len().max(1)
+    };
+    dsml_core::parallel::par_chunks_mut(&mut out, block, |b, o| {
+        for (i, v) in o.iter_mut().enumerate() {
+            *v = tap(b * block + i);
+        }
+    });
+    out
 }
 
 pub fn pre_emphasis(x: &[f32], coef: f32) -> Vec<f32> {

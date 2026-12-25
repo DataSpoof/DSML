@@ -291,17 +291,6 @@ impl Tree {
         self.nodes.iter().filter(|n| n.is_leaf()).count()
     }
 
-    pub(crate) fn build(
-        x: &Matrix,
-        target: &Target,
-        w: &[f64],
-        idx: Vec<usize>,
-        p: &TreeParams,
-        rng: &mut Rng,
-    ) -> Result<Tree> {
-        Self::build_with(x, None, 1, target, w, idx, p, rng)
-    }
-
     /// Grow a tree. With `binned` (the same rows as `x`, binned once), nodes of at least
     /// [`HIST_MIN_NODE`] rows find splits from histograms instead of sorting; `threads`
     /// parallelises histogram construction inside large nodes (use 1 when trees are already
@@ -568,6 +557,72 @@ fn class_impurity(c: &[f64], s: f64, criterion: &str) -> f64 {
     }
 }
 
+/// Sufficient statistics of one side of a split: row count, total weight, and either
+/// weighted class counts or the weighted sums of `y` and `y²`.
+struct SideStats {
+    n: usize,
+    w: f64,
+    classes: Vec<f64>,
+    sy: f64,
+    sy2: f64,
+}
+
+/// `shift` is subtracted from `y` first (pass the node mean) so the variance
+/// `Σw(y−c)² − (Σw(y−c))²/Σw` does not lose precision to cancellation.
+fn side_stats(t: &Target, w: &[f64], rows: impl Iterator<Item = usize>, shift: f64) -> SideStats {
+    let mut s = SideStats {
+        n: 0,
+        w: 0.0,
+        classes: match t {
+            Target::Class { k, .. } => vec![0.0; *k],
+            Target::Reg { .. } => vec![],
+        },
+        sy: 0.0,
+        sy2: 0.0,
+    };
+    for i in rows {
+        s.n += 1;
+        s.w += w[i];
+        match t {
+            Target::Class { y, .. } => s.classes[y[i]] += w[i],
+            Target::Reg { y } => {
+                let v = y[i] - shift;
+                s.sy += w[i] * v;
+                s.sy2 += w[i] * v * v;
+            }
+        }
+    }
+    s
+}
+
+impl SideStats {
+    fn minus(&self, o: &SideStats) -> SideStats {
+        SideStats {
+            n: self.n - o.n,
+            w: self.w - o.w,
+            classes: self
+                .classes
+                .iter()
+                .zip(&o.classes)
+                .map(|(a, b)| (a - b).max(0.0))
+                .collect(),
+            sy: self.sy - o.sy,
+            sy2: self.sy2 - o.sy2,
+        }
+    }
+    /// Side weight × impurity (class impurity, or weighted variance for regression).
+    fn weighted_impurity(&self, criterion: &str) -> f64 {
+        if self.w <= 0.0 {
+            return 0.0;
+        }
+        if self.classes.is_empty() {
+            (self.sy2 - self.sy * self.sy / self.w).max(0.0)
+        } else {
+            self.w * class_impurity(&self.classes, self.w, criterion)
+        }
+    }
+}
+
 /// Returns (feature, threshold, impurity decrease) of the best split.
 fn find_split(
     x: &Matrix,
@@ -583,7 +638,17 @@ fn find_split(
     let mut best: Option<(usize, f64, f64)> = None;
     let min_leaf = p.min_samples_leaf.max(1);
     let random = p.splitter == "random";
-    let mut order: Vec<usize> = idx.to_vec();
+    // random splitter: node totals once, so each candidate needs a single pass that
+    // accumulates the left side (right = total − left), with no allocation
+    let fast_random = random && p.criterion != "absolute_error";
+    let shift = match t {
+        Target::Reg { y } if fast_random => {
+            idx.iter().map(|&i| w[i] * y[i]).sum::<f64>() / total_w.max(1e-300)
+        }
+        _ => 0.0,
+    };
+    let node_stats = fast_random.then(|| side_stats(t, w, idx.iter().copied(), shift));
+    let mut order: Vec<usize> = if random { Vec::new() } else { idx.to_vec() };
     for &f in feats {
         if random {
             let (lo, hi) = idx
@@ -597,6 +662,24 @@ fn find_split(
                 continue;
             }
             let thr = rng.uniform(lo, hi);
+            if let Some(tot) = &node_stats {
+                let goes_left = |i: &usize| {
+                    let v = x.get(*i, f);
+                    v.is_nan() || v <= thr
+                };
+                let left = side_stats(t, w, idx.iter().filter(|i| goes_left(i)).copied(), shift);
+                if left.n < min_leaf || tot.n - left.n < min_leaf {
+                    continue;
+                }
+                let gain = parent
+                    - (left.weighted_impurity(&p.criterion)
+                        + tot.minus(&left).weighted_impurity(&p.criterion))
+                        / total_w;
+                if best.map(|b| gain > b.2).unwrap_or(true) {
+                    best = Some((f, thr, gain));
+                }
+                continue;
+            }
             let (l, r): (Vec<usize>, Vec<usize>) = idx
                 .iter()
                 .partition(|&&i| x.get(i, f).is_nan() || x.get(i, f) <= thr);
@@ -911,6 +994,39 @@ tree_estimator!(DecisionTreeRegressor, "DecisionTreeRegressor", false);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_stats_gain_matches_impurity() {
+        let mut rng = Rng::new(4);
+        let n = 500;
+        let yr: Vec<f64> = (0..n).map(|_| 1000.0 + rng.normal()).collect();
+        let yc: Vec<usize> = (0..n).map(|i| (i * 7 + i / 3) % 3).collect();
+        let w: Vec<f64> = (0..n).map(|_| rng.uniform(0.5, 2.0)).collect();
+        let idx: Vec<usize> = (0..n).collect();
+        let (l, r): (Vec<usize>, Vec<usize>) = idx.iter().partition(|&&i| (i * 31) % 5 < 2);
+        let total_w: f64 = w.iter().sum();
+        for (t, crit) in [
+            (Target::Reg { y: &yr }, "squared_error"),
+            (Target::Class { y: &yc, k: 3 }, "gini"),
+            (Target::Class { y: &yc, k: 3 }, "entropy"),
+        ] {
+            let wsum = |v: &[usize]| v.iter().map(|&i| w[i]).sum::<f64>();
+            let want =
+                wsum(&l) * impurity(&t, &w, &l, crit) + wsum(&r) * impurity(&t, &w, &r, crit);
+            let shift = match t {
+                Target::Reg { y } => idx.iter().map(|&i| w[i] * y[i]).sum::<f64>() / total_w,
+                _ => 0.0,
+            };
+            let tot = side_stats(&t, &w, idx.iter().copied(), shift);
+            let left = side_stats(&t, &w, l.iter().copied(), shift);
+            let got = left.weighted_impurity(crit) + tot.minus(&left).weighted_impurity(crit);
+            assert!(
+                (got - want).abs() < 1e-9 * want.abs().max(1.0),
+                "{crit}: {got} vs {want}"
+            );
+            assert_eq!((left.n, tot.minus(&left).n), (l.len(), r.len()));
+        }
+    }
     #[test]
     fn xor_and_regression() {
         let x = Matrix::from_rows(vec![

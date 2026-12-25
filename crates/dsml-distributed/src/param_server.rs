@@ -75,15 +75,22 @@ mod tests {
     use std::thread;
     #[test]
     fn async_workers_minimise_quadratic() {
-        // minimise Σ_k (w − t_k)² split across 4 workers, target mean = 2.5
+        // minimise Σ_k (w − t_k)² split across 4 workers (worker k holds t_k = k + 1), so
+        // the optimum is the mean, 2.5. Each worker pulls w toward its own target, so
+        // the final value depends on which pushes come last: with bounded staleness
+        // the slowest worker may take its last few steps alone. With a constant step
+        // those steps move w up to ~0.4 from the optimum (a quarter of runs missed
+        // ±0.2); a decaying step size 1/(1 + i/20), as SGD convergence requires,
+        // makes them small (worst of 500 runs: 0.03).
         let ps = ParameterServer::new(vec![0.0], 4, 0.05, 2);
         let handles: Vec<_> = (0..4)
             .map(|k| {
                 let ps = ps.clone();
                 thread::spawn(move || {
-                    for _ in 0..200 {
+                    for i in 0..200 {
                         let (w, _) = ps.pull(k);
-                        ps.push(k, &[2.0 * (w[0] - k as f64 - 1.0)]);
+                        let step = 1.0 / (1.0 + i as f64 / 20.0);
+                        ps.push(k, &[step * 2.0 * (w[0] - k as f64 - 1.0)]);
                     }
                     ps.finish(k);
                 })
@@ -92,7 +99,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert!((ps.params()[0] - 2.5).abs() < 0.2, "{:?}", ps.params());
+        assert!((ps.params()[0] - 2.5).abs() < 0.1, "{:?}", ps.params());
         assert_eq!(ps.version(), 800);
     }
 }

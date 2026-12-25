@@ -71,6 +71,45 @@ pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
 }
 
 /// For each flat index of `out_shape`, the flat index into a tensor of `in_shape` broadcast to it.
+/// A broadcast that needs no index map: `small` (left-padded with 1s) equals `big` on one
+/// contiguous run of axes and is 1 elsewhere, so `big` is `outer × mid × inner` and element
+/// `(o, m, i)` pairs with `small[m]`. Covers biases (`[C]` against `[N, C]`), per-row values
+/// (`[N, 1]`) and per-channel values (`[1, C, 1, 1]` against `[N, C, H, W]`).
+#[derive(Clone, Copy)]
+struct Bcast {
+    outer: usize,
+    mid: usize,
+    inner: usize,
+}
+impl Bcast {
+    fn of(small: &[usize], big: &[usize]) -> Option<Bcast> {
+        if small == big || small.len() > big.len() || numel(big) == 0 {
+            return None;
+        }
+        let off = big.len() - small.len();
+        let s = |d: usize| if d < off { 1 } else { small[d - off] };
+        let run: Vec<usize> = (0..big.len()).filter(|&d| s(d) != 1).collect();
+        let (first, last) = match (run.first(), run.last()) {
+            (Some(&f), Some(&l)) => (f, l),
+            _ => (big.len(), big.len() - 1), // all ones: a scalar
+        };
+        if (first..=last).any(|d| s(d) != big[d]) {
+            return None;
+        }
+        let outer = big[..first].iter().product();
+        let mid = if first > last {
+            1
+        } else {
+            big[first..=last].iter().product()
+        };
+        Some(Bcast {
+            outer,
+            mid,
+            inner: big[last + 1..].iter().product(),
+        })
+    }
+}
+
 pub fn broadcast_map(in_shape: &[usize], out_shape: &[usize]) -> Vec<usize> {
     let n = out_shape.len();
     let off = n - in_shape.len();
@@ -199,6 +238,29 @@ impl Tensor {
                     .collect(),
             });
         }
+        // common broadcasts without index maps (see `Bcast`)
+        let fast = |big: &Tensor, small: &Tensor, big_first: bool| -> Option<Tensor> {
+            let b = Bcast::of(&small.shape, &big.shape)?;
+            let mut data = Vec::with_capacity(big.data.len());
+            for o in 0..b.outer {
+                for (m, &sv) in small.data.iter().enumerate().take(b.mid) {
+                    let at = (o * b.mid + m) * b.inner;
+                    let src = &big.data[at..at + b.inner];
+                    if big_first {
+                        data.extend(src.iter().map(|&x| f(x, sv)));
+                    } else {
+                        data.extend(src.iter().map(|&x| f(sv, x)));
+                    }
+                }
+            }
+            Some(Tensor {
+                shape: big.shape.clone(),
+                data,
+            })
+        };
+        if let Some(t) = fast(self, o, true).or_else(|| fast(o, self, false)) {
+            return Ok(t);
+        }
         let s = broadcast_shape(&self.shape, &o.shape)?;
         let (ma, mb) = (broadcast_map(&self.shape, &s), broadcast_map(&o.shape, &s));
         Ok(Tensor {
@@ -215,8 +277,20 @@ impl Tensor {
         if self.shape == shape {
             return self.clone();
         }
-        let map = broadcast_map(shape, &self.shape);
         let mut out = Tensor::zeros(shape);
+        if let Some(b) = Bcast::of(shape, &self.shape) {
+            // same summation order as the index-map loop below (flat order)
+            for o in 0..b.outer {
+                for (m, acc) in out.data.iter_mut().enumerate().take(b.mid) {
+                    let at = (o * b.mid + m) * b.inner;
+                    for g in &self.data[at..at + b.inner] {
+                        *acc += g;
+                    }
+                }
+            }
+            return out;
+        }
+        let map = broadcast_map(shape, &self.shape);
         for (g, i) in self.data.iter().zip(map) {
             out.data[i] += g;
         }
@@ -287,15 +361,62 @@ impl Tensor {
             return Err(DsmlError::invalid("permute: wrong number of axes"));
         }
         let new_shape: Vec<usize> = perm.iter().map(|&p| self.shape[p]).collect();
+        let nd = perm.len();
+        let total = self.numel();
+        let mut out = vec![0.0; total];
+        if total == 0 || nd == 0 {
+            out.copy_from_slice(&self.data);
+            return Ok(Tensor {
+                shape: new_shape,
+                data: out,
+            });
+        }
         let os = strides(&self.shape);
-        let ns = strides(&new_shape);
-        let mut out = vec![0.0; self.numel()];
-        for (flat, o) in out.iter_mut().enumerate() {
-            let mut src = 0;
-            for (d, &p) in perm.iter().enumerate() {
-                src += ((flat / ns[d]) % new_shape[d]) * os[p];
+        // source stride of each output axis
+        let ps: Vec<usize> = perm.iter().map(|&p| os[p]).collect();
+        let swap_last_two = nd >= 2
+            && perm[nd - 1] == nd - 2
+            && perm[nd - 2] == nd - 1
+            && perm[..nd - 2].iter().enumerate().all(|(i, &p)| p == i);
+        if swap_last_two {
+            // batched 2-D transpose in 32 × 32 tiles
+            let (r, c) = (self.shape[nd - 2], self.shape[nd - 1]);
+            const T: usize = 32;
+            for (src, dst) in self.data.chunks(r * c).zip(out.chunks_mut(r * c)) {
+                for i0 in (0..r).step_by(T) {
+                    for j0 in (0..c).step_by(T) {
+                        for i in i0..(i0 + T).min(r) {
+                            for j in j0..(j0 + T).min(c) {
+                                dst[j * r + i] = src[i * c + j];
+                            }
+                        }
+                    }
+                }
             }
-            *o = self.data[src];
+            return Ok(Tensor {
+                shape: new_shape,
+                data: out,
+            });
+        }
+        // walk the output in order, advancing the source offset like an odometer
+        let (inner, istride) = (new_shape[nd - 1], ps[nd - 1]);
+        let mut idx = vec![0usize; nd];
+        let mut base = 0usize;
+        for chunk in out.chunks_mut(inner) {
+            for (j, o) in chunk.iter_mut().enumerate() {
+                *o = self.data[base + j * istride];
+            }
+            let mut d = nd - 1;
+            while d > 0 {
+                d -= 1;
+                idx[d] += 1;
+                base += ps[d];
+                if idx[d] < new_shape[d] {
+                    break;
+                }
+                base -= ps[d] * new_shape[d];
+                idx[d] = 0;
+            }
         }
         Ok(Tensor {
             shape: new_shape,
@@ -329,18 +450,33 @@ impl Tensor {
         let nb = numel(&bs);
         let (ma, mb) = (broadcast_map(ba, &bs), broadcast_map(bb, &bs));
         let mut out = vec![0.0f32; nb * m * n];
-        for bi in 0..nb {
-            let ao = ma[bi] * m * k;
-            let bo = mb[bi] * k * n;
-            let oo = bi * m * n;
-            gemm_f32(
-                &a.data[ao..ao + m * k],
-                &b.data[bo..bo + k * n],
-                &mut out[oo..oo + m * n],
-                m,
-                k,
-                n,
+        // many small products (attention heads, per-sample convolutions): one per pool job,
+        // since each is too small for sgemm's own parallelism; every product is independent
+        if nb > 1 && m * k * n < 2_000_000 && nb * m * k * n >= 1 << 18 && m * n > 0 {
+            let (ad, bd) = (
+                std::sync::Arc::new(a.data.clone()),
+                std::sync::Arc::new(b.data.clone()),
             );
+            let (ma, mb) = (std::sync::Arc::new(ma), std::sync::Arc::new(mb));
+            let per = nb.div_ceil(dsml_core::parallel::default_threads().max(1));
+            let groups: Vec<usize> = (0..nb).step_by(per.max(1)).collect();
+            let parts = dsml_core::parallel::pool_map(groups, move |g0| {
+                let g1 = (g0 + per).min(nb);
+                let mut o = vec![0.0f32; (g1 - g0) * m * n];
+                for (bi, ob) in (g0..g1).zip(o.chunks_mut(m * n)) {
+                    let (ao, bo) = (ma[bi] * m * k, mb[bi] * k * n);
+                    gemm_f32(&ad[ao..ao + m * k], &bd[bo..bo + k * n], ob, m, k, n);
+                }
+                o
+            });
+            for (dst, src) in out.chunks_mut(per.max(1) * m * n).zip(parts) {
+                dst.copy_from_slice(&src);
+            }
+        } else if m * n > 0 {
+            for (bi, o) in out.chunks_mut(m * n).enumerate() {
+                let (ao, bo) = (ma[bi] * m * k, mb[bi] * k * n);
+                gemm_f32(&a.data[ao..ao + m * k], &b.data[bo..bo + k * n], o, m, k, n);
+            }
         }
         let mut shape = bs;
         shape.push(m);
@@ -420,6 +556,47 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The index-map-free broadcast paths agree exactly with the general path.
+    #[test]
+    fn fast_broadcasts_match_index_maps() {
+        let mut rng = Rng::new(4);
+        let cases: [(&[usize], &[usize]); 7] = [
+            (&[4, 3, 5, 6], &[1, 3, 1, 1]),
+            (&[4, 3, 5], &[5]),
+            (&[4, 3, 5], &[3, 5]),
+            (&[4, 3, 5], &[4, 3, 1]),
+            (&[4, 3, 5], &[1]),
+            (&[2, 3, 1, 5], &[3, 1, 5]),
+            (&[6, 7], &[6, 1]),
+        ];
+        for (big, small) in cases {
+            let a = Tensor::randn(big, 1.0, &mut rng);
+            let b = Tensor::randn(small, 1.0, &mut rng);
+            let s = broadcast_shape(&a.shape, &b.shape).unwrap();
+            let (ma, mb) = (broadcast_map(&a.shape, &s), broadcast_map(&b.shape, &s));
+            let want: Vec<f32> = ma
+                .iter()
+                .zip(&mb)
+                .map(|(&i, &j)| a.data[i] - 2.0 * b.data[j])
+                .collect();
+            assert_eq!(
+                a.zip(&b, |x, y| x - 2.0 * y).unwrap().data,
+                want,
+                "{big:?} vs {small:?}"
+            );
+            let want_rev: Vec<f32> = ma
+                .iter()
+                .zip(&mb)
+                .map(|(&i, &j)| b.data[j] - 2.0 * a.data[i])
+                .collect();
+            assert_eq!(b.zip(&a, |x, y| x - 2.0 * y).unwrap().data, want_rev);
+            let mut red = vec![0.0f32; b.numel()];
+            for (g, j) in a.data.iter().zip(broadcast_map(small, big)) {
+                red[j] += g;
+            }
+            assert_eq!(a.reduce_to(small).data, red, "reduce {big:?} -> {small:?}");
+        }
+    }
 
     #[test]
     fn blocked_gemm_matches_naive() {

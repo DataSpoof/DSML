@@ -7,6 +7,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static THREAD_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True on a thread started by one of this module's helpers. Kernels that parallelise
+/// internally (such as `sgemm`) check it and run serially there, so nested parallel calls
+/// do not start threads × threads OS threads.
+pub fn in_worker() -> bool {
+    IN_WORKER.with(|c| c.get())
+}
+
+/// Mark the current thread as a DSML worker (see [`in_worker`]). For code that spawns its
+/// own scoped threads instead of using the helpers here.
+pub fn mark_worker() {
+    IN_WORKER.with(|c| c.set(true));
+}
+
 /// Number of worker threads DSML uses by default.
 pub fn default_threads() -> usize {
     let o = THREAD_OVERRIDE.load(Ordering::Relaxed);
@@ -30,6 +47,106 @@ pub fn resolve_n_jobs(n_jobs: i64) -> usize {
     } else {
         (n_jobs as usize).max(1)
     }
+}
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Worker threads that live for the whole process, for short parallel steps that run many
+/// times (one matrix product per layer per training step, say). Starting a scoped set of
+/// threads costs from tens of microseconds to about a millisecond on a loaded machine; these
+/// workers are started once and wait for jobs.
+///
+/// Jobs own their data (`'static`), so callers share inputs through `Arc` and get results
+/// back by value: no `unsafe` is needed.
+struct StaticPool {
+    tx: std::sync::Mutex<std::sync::mpsc::Sender<Job>>,
+    threads: usize,
+}
+
+fn static_pool() -> &'static StaticPool {
+    static POOL: std::sync::OnceLock<StaticPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = default_threads().max(1);
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for i in 0..threads {
+            let rx = std::sync::Arc::clone(&rx);
+            let spawned = std::thread::Builder::new()
+                .name(format!("dsml-pool-{i}"))
+                .spawn(move || {
+                    mark_worker();
+                    loop {
+                        let job = match rx.lock() {
+                            Ok(r) => r.recv(),
+                            Err(_) => return,
+                        };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => return, // sender gone: process is exiting
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                break;
+            }
+        }
+        StaticPool {
+            tx: std::sync::Mutex::new(tx),
+            threads,
+        }
+    })
+}
+
+/// Run `f` on every item on the process-wide worker pool and return the results in input
+/// order (so the output never depends on scheduling). Runs sequentially when called from a
+/// DSML worker thread, when there is one item, or when only one thread is configured; a
+/// panic in `f` is re-raised in the caller.
+pub fn pool_map<T, R, F>(items: Vec<T>, f: F) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
+    if items.len() < 2 || in_worker() || default_threads() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let pool = static_pool();
+    if pool.threads <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let n = items.len();
+    let f = std::sync::Arc::new(f);
+    let (rtx, rrx) = std::sync::mpsc::channel();
+    {
+        let tx = match pool.tx.lock() {
+            Ok(t) => t,
+            Err(_) => {
+                return items.into_iter().map(|x| f(x)).collect();
+            }
+        };
+        for (i, item) in items.into_iter().enumerate() {
+            let (f, rtx) = (std::sync::Arc::clone(&f), rtx.clone());
+            let job: Job = Box::new(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)));
+                let _ = rtx.send((i, r));
+            });
+            if tx.send(job).is_err() {
+                panic!("DSML worker pool is gone");
+            }
+        }
+    }
+    drop(rtx);
+    let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    for _ in 0..n {
+        let (i, r) = rrx.recv().expect("DSML pool worker vanished");
+        match r {
+            Ok(v) => out[i] = Some(v),
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+    out.into_iter()
+        .map(|v| v.expect("every job reports"))
+        .collect()
 }
 
 /// Parallel map preserving order. Falls back to sequential for 1 thread or tiny inputs.
@@ -57,6 +174,7 @@ where
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(move || {
+                    mark_worker();
                     let mut mine = Vec::new();
                     loop {
                         let c = next.fetch_add(1, Ordering::Relaxed);
@@ -109,6 +227,7 @@ where
     std::thread::scope(|s| {
         for (t, block) in data.chunks_mut(per_thread * chunk_len).enumerate() {
             s.spawn(move || {
+                mark_worker();
                 for (j, c) in block.chunks_mut(chunk_len).enumerate() {
                     f(t * per_thread + j, c);
                 }
@@ -314,6 +433,7 @@ where
         let _close = CloseOnDrop(q);
         for _ in 1..threads {
             s.spawn(move || {
+                mark_worker();
                 use std::sync::atomic::Ordering::SeqCst;
                 let mut st = lock(&q.state);
                 loop {
@@ -354,6 +474,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pool_map_keeps_order_runs_nested_and_reraises_panics() {
+        let out = pool_map((0..100u64).collect(), |i| i * i);
+        assert_eq!(out, (0..100u64).map(|i| i * i).collect::<Vec<_>>());
+        // a nested call from a pool worker runs inline instead of waiting on the busy pool
+        let nested = pool_map(vec![3usize, 4, 5], |n| {
+            pool_map((0..n).collect(), |j| j + 1).iter().sum::<usize>()
+        });
+        assert_eq!(nested, vec![6, 10, 15]);
+        let r = std::panic::catch_unwind(|| {
+            pool_map(vec![1, 2, 3], |x| if x == 2 { panic!("boom") } else { x })
+        });
+        assert!(r.is_err());
+        // the pool still works after a job panicked
+        assert_eq!(pool_map(vec![1, 2], |x| x + 1), vec![2, 3]);
+    }
     #[test]
     fn order_is_preserved() {
         let v: Vec<u64> = (0..1000).collect();

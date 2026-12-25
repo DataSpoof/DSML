@@ -33,8 +33,63 @@ pub fn gaussian_kernel(sigma: f32) -> (Vec<f32>, usize) {
 }
 
 pub fn gaussian_blur(img: &Image, sigma: f32) -> Image {
-    let (k, n) = gaussian_kernel(sigma);
-    convolve(img, &k, n)
+    // the normalised 2-D Gaussian is the outer product of two normalised 1-D ones, and edge
+    // replication clamps each axis separately, so two 1-D passes give the same result
+    let r = (3.0 * sigma).ceil().max(1.0) as usize;
+    let mut k: Vec<f32> = (0..2 * r + 1)
+        .map(|i| {
+            let d = i as f32 - r as f32;
+            (-(d * d) / (2.0 * sigma * sigma)).exp()
+        })
+        .collect();
+    let sum: f32 = k.iter().sum();
+    k.iter_mut().for_each(|v| *v /= sum);
+    let (w, h, c) = (img.width, img.height, img.channels);
+    if w == 0 || h == 0 || c == 0 {
+        return img.clone();
+    }
+    let row = w * c;
+    let threads = if w * h * c >= 1 << 16 {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    let rows_per = h.div_ceil(threads).max(1);
+    // horizontal pass
+    let mut tmp = vec![0.0f32; w * h * c];
+    dsml_core::parallel::par_chunks_mut(&mut tmp, rows_per * row, |bi, out| {
+        for (ry, o) in out.chunks_mut(row).enumerate() {
+            let src = &img.data[(bi * rows_per + ry) * row..][..row];
+            for x in 0..w {
+                for ch in 0..c {
+                    let mut s = 0.0;
+                    for (i, kv) in k.iter().enumerate() {
+                        let xx = (x + i).saturating_sub(r).min(w - 1);
+                        s += kv * src[xx * c + ch];
+                    }
+                    o[x * c + ch] = s;
+                }
+            }
+        }
+    });
+    // vertical pass, a whole row at a time so the inner loop runs over contiguous memory
+    let mut out = Image {
+        width: w,
+        height: h,
+        channels: c,
+        data: vec![0.0f32; w * h * c],
+    };
+    dsml_core::parallel::par_chunks_mut(&mut out.data, rows_per * row, |bi, dst| {
+        for (ry, o) in dst.chunks_mut(row).enumerate() {
+            let y = bi * rows_per + ry;
+            for (i, kv) in k.iter().enumerate() {
+                let yy = (y + i).saturating_sub(r).min(h - 1);
+                let src = &tmp[yy * row..][..row];
+                o.iter_mut().zip(src).for_each(|(a, b)| *a += kv * b);
+            }
+        }
+    });
+    out
 }
 
 /// Sobel gradients of a grayscale image: (gx, gy, magnitude).
@@ -111,6 +166,24 @@ pub fn equalize_histogram(gray: &Image) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separable_blur_matches_2d_kernel() {
+        let img = Image::from_fn(37, 23, 3, |x, y, c| {
+            ((x * 7 + y * 13 + c * 5) % 17) as f32 / 17.0
+        });
+        for sigma in [0.5, 1.3, 2.0] {
+            let (k, n) = gaussian_kernel(sigma);
+            let want = convolve(&img, &k, n);
+            let got = gaussian_blur(&img, sigma);
+            let err = got
+                .data
+                .iter()
+                .zip(&want.data)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 1e-5, "sigma {sigma}: max error {err}");
+        }
+    }
     #[test]
     fn filters() {
         let step = Image::from_fn(10, 10, 1, |x, _, _| if x >= 5 { 1.0 } else { 0.0 });

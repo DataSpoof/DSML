@@ -397,6 +397,27 @@ impl Estimator for LogisticRegression {
         } else {
             1
         };
+        // mostly-zero inputs (TF-IDF, one-hot) are visited through a CSR copy of their
+        // non-zeros, which skips only exact zeros and so computes the same objective
+        let nnz = x.as_slice().iter().filter(|v| **v != 0.0).count();
+        let csr: Option<(Vec<usize>, Vec<u32>, Vec<f64>)> =
+            (d >= 64 && nnz * 4 < n * d).then(|| {
+                let (mut ptr, mut idx, mut val) = (
+                    vec![0usize],
+                    Vec::with_capacity(nnz),
+                    Vec::with_capacity(nnz),
+                );
+                for i in 0..n {
+                    for (j, &v) in x.row(i).iter().enumerate() {
+                        if v != 0.0 {
+                            idx.push(j as u32);
+                            val.push(v);
+                        }
+                    }
+                    ptr.push(idx.len());
+                }
+                (ptr, idx, val)
+            });
         let obj = |w: &[f64]| -> (f64, Vec<f64>) {
             // loss and gradient per row block in parallel, summed in block order
             let parts = dsml_core::parallel::par_range(blocks, threads, |b| {
@@ -404,17 +425,32 @@ impl Estimator for LogisticRegression {
                 let mut grad = vec![0.0; k * p];
                 let mut z = vec![0.0; k];
                 for i in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
+                    let nz = csr.as_ref().map(|(ptr, idx, val)| {
+                        (&idx[ptr[i]..ptr[i + 1]], &val[ptr[i]..ptr[i + 1]])
+                    });
                     let xi = x.row(i);
                     for c in 0..k {
                         let row = &w[c * p..(c + 1) * p];
-                        z[c] = dot(&row[..d], xi) + if fit_b { row[d] } else { 0.0 };
+                        let lin = match nz {
+                            Some((ix, vs)) => {
+                                ix.iter().zip(vs).map(|(&j, v)| row[j as usize] * v).sum()
+                            }
+                            None => dot(&row[..d], xi),
+                        };
+                        z[c] = lin + if fit_b { row[d] } else { 0.0 };
                     }
                     let lse = dsml_numerical::special::logsumexp(&z);
                     loss += sw[i] * (lse - z[enc[i]]);
                     for c in 0..k {
                         let g = sw[i] * ((z[c] - lse).exp() - if enc[i] == c { 1.0 } else { 0.0 });
                         let gr = &mut grad[c * p..(c + 1) * p];
-                        dsml_core::simd::axpy(g, xi, &mut gr[..d]);
+                        match nz {
+                            Some((ix, vs)) => ix
+                                .iter()
+                                .zip(vs)
+                                .for_each(|(&j, v)| gr[j as usize] += g * v),
+                            None => dsml_core::simd::axpy(g, xi, &mut gr[..d]),
+                        }
                         if fit_b {
                             gr[d] += g;
                         }
@@ -503,6 +539,14 @@ pub struct SgdModel {
     pub l1_ratio: f64,
     pub eta0: f64,
     pub max_iter: usize,
+    /// Early stopping as in scikit-learn: stop once the summed training loss of an
+    /// epoch has failed to beat the best so far by `tol · n_samples` for
+    /// `n_iter_no_change` epochs in a row. `n_iter_no_change = 0` always runs
+    /// `max_iter` epochs.
+    #[state(default)]
+    pub tol: f64,
+    #[state(default)]
+    pub n_iter_no_change: usize,
     pub epsilon: f64,
     pub random_state: Option<u64>,
     pub coef_: Matrix,
@@ -520,6 +564,8 @@ impl SgdModel {
             l1_ratio: 0.0,
             eta0: 0.01,
             max_iter: 20,
+            tol: 1e-3,
+            n_iter_no_change: 5,
             epsilon: 0.1,
             random_state: Some(0),
             coef_: Matrix::zeros(0, 0),
@@ -575,14 +621,53 @@ impl SgdModel {
             _ => p - y, // squared_error
         }
     }
-    fn epoch(&mut self, x: &Matrix, targets: &[Vec<f64>], order: &[usize]) {
+    fn loss_value(&self, p: f64, y: f64) -> f64 {
+        match self.loss.as_str() {
+            "hinge" => (1.0 - y * p).max(0.0),
+            "log_loss" | "log" => {
+                let z = y * p;
+                if z > 18.0 {
+                    (-z).exp()
+                } else if z < -18.0 {
+                    -z
+                } else {
+                    (1.0 + (-z).exp()).ln()
+                }
+            }
+            "modified_huber" => {
+                let z = y * p;
+                if z >= 1.0 {
+                    0.0
+                } else if z >= -1.0 {
+                    (1.0 - z).powi(2)
+                } else {
+                    -4.0 * z
+                }
+            }
+            "huber" => {
+                let r = (p - y).abs();
+                if r <= self.epsilon {
+                    0.5 * r * r
+                } else {
+                    self.epsilon * (r - 0.5 * self.epsilon)
+                }
+            }
+            "epsilon_insensitive" => ((p - y).abs() - self.epsilon).max(0.0),
+            _ => 0.5 * (p - y).powi(2),
+        }
+    }
+    /// One pass over `order`; returns the summed loss of each sample, measured just
+    /// before its update (as scikit-learn does).
+    fn epoch(&mut self, x: &Matrix, targets: &[Vec<f64>], order: &[usize]) -> f64 {
         let d = x.ncols();
+        let mut sum_loss = 0.0;
         for &i in order {
             let xi = x.row(i);
-            let eta = self.eta0 / self.t.powf(0.25);
+            let eta = self.eta0 / self.t.sqrt().sqrt();
             self.t += 1.0;
             for c in 0..self.coef_.nrows() {
                 let p = dot(self.coef_.row(c), xi) + self.intercept_[c];
+                sum_loss += self.loss_value(p, targets[c][i]);
                 let g = self.dloss(p, targets[c][i]);
                 let row = self.coef_.row_mut(c);
                 for j in 0..d {
@@ -596,6 +681,7 @@ impl SgdModel {
                 self.intercept_[c] -= eta * g;
             }
         }
+        sum_loss
     }
     fn init(&mut self, x: &Matrix, y: &[f64]) -> Result<Vec<Vec<f64>>> {
         let d = x.ncols();
@@ -644,7 +730,7 @@ impl SgdModel {
         z
     }
 }
-hyper_params!(SgdModel, "SGD"; loss: string, alpha: f64, l1_ratio: f64, eta0: f64, max_iter: usize, epsilon: f64, random_state: opt_u64);
+hyper_params!(SgdModel, "SGD"; loss: string, alpha: f64, l1_ratio: f64, eta0: f64, max_iter: usize, tol: f64, n_iter_no_change: usize, epsilon: f64, random_state: opt_u64);
 impl Estimator for SgdModel {
     fn name(&self) -> &'static str {
         if self.classifier {
@@ -660,9 +746,21 @@ impl Estimator for SgdModel {
         self.t = 1.0;
         let targets = self.init(x, y)?;
         let mut rng = Rng::from_option(self.random_state);
+        let (mut best, mut stale) = (f64::INFINITY, 0usize);
         for _ in 0..self.max_iter {
             let order = rng.permutation(x.nrows());
-            self.epoch(x, &targets, &order);
+            let loss = self.epoch(x, &targets, &order);
+            if self.n_iter_no_change > 0 {
+                stale = if loss > best - self.tol * x.nrows() as f64 {
+                    stale + 1
+                } else {
+                    0
+                };
+                best = best.min(loss);
+                if stale >= self.n_iter_no_change {
+                    break;
+                }
+            }
         }
         self.n_features = Some(x.ncols());
         Ok(())
@@ -1268,27 +1366,18 @@ impl Estimator for GlmRegressor {
         let p = self.power;
         let alpha = self.alpha;
         let ymean = (y.iter().sum::<f64>() / n as f64).max(1e-12);
+        // rows in fixed blocks, summed in block order: parallel but deterministic
+        const BLOCK: usize = 16_384;
+        let threads = dsml_core::parallel::default_threads();
         let obj = |w: &[f64]| -> (f64, Vec<f64>) {
+            let parts = dsml_core::parallel::par_range(n.div_ceil(BLOCK), threads, |b| {
+                tweedie_block(x, y, p, w, b * BLOCK..((b + 1) * BLOCK).min(n))
+            });
             let mut loss = 0.0;
             let mut g = vec![0.0; d + 1];
-            for i in 0..n {
-                let eta = dot(&w[..d], x.row(i)) + w[d];
-                let mu = eta.clamp(-50.0, 50.0).exp();
-                // Tweedie unit deviance gradient wrt eta (log link): (mu − y)·mu^(1−p)
-                let (l, dl) = if p == 1.0 {
-                    (mu - y[i] * eta, mu - y[i])
-                } else if p == 2.0 {
-                    (y[i] / mu + eta, 1.0 - y[i] / mu)
-                } else {
-                    let a = mu.powf(2.0 - p) / (2.0 - p);
-                    let b = y[i] * mu.powf(1.0 - p) / (1.0 - p);
-                    (a - b, mu.powf(2.0 - p) - y[i] * mu.powf(1.0 - p))
-                };
+            for (l, pg) in &parts {
                 loss += l;
-                for (gj, xj) in g[..d].iter_mut().zip(x.row(i)) {
-                    *gj += dl * xj;
-                }
-                g[d] += dl;
+                g.iter_mut().zip(pg).for_each(|(a, b)| *a += b);
             }
             loss /= n as f64;
             g.iter_mut().for_each(|v| *v /= n as f64);
@@ -1317,6 +1406,40 @@ impl Estimator for GlmRegressor {
         self.n_features
     }
     estimator_common!(Estimator);
+}
+
+/// Unnormalised Tweedie loss and gradient (log link) over a block of rows:
+/// `(Σ loss, [Σ dl·x, Σ dl])`.
+fn tweedie_block(
+    x: &Matrix,
+    y: &[f64],
+    p: f64,
+    w: &[f64],
+    rows: std::ops::Range<usize>,
+) -> (f64, Vec<f64>) {
+    let d = x.ncols();
+    let mut loss = 0.0;
+    let mut g = vec![0.0; d + 1];
+    for i in rows {
+        let eta = dot(&w[..d], x.row(i)) + w[d];
+        let mu = eta.clamp(-50.0, 50.0).exp();
+        // Tweedie unit deviance gradient wrt eta (log link): (mu − y)·mu^(1−p)
+        let (l, dl) = if p == 1.0 {
+            (mu - y[i] * eta, mu - y[i])
+        } else if p == 2.0 {
+            (y[i] / mu + eta, 1.0 - y[i] / mu)
+        } else {
+            let a = mu.powf(2.0 - p) / (2.0 - p);
+            let b = y[i] * mu.powf(1.0 - p) / (1.0 - p);
+            (a - b, mu.powf(2.0 - p) - y[i] * mu.powf(1.0 - p))
+        };
+        loss += l;
+        for (gj, xj) in g[..d].iter_mut().zip(x.row(i)) {
+            *gj += dl * xj;
+        }
+        g[d] += dl;
+    }
+    (loss, g)
 }
 
 #[cfg(test)]

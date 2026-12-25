@@ -388,6 +388,16 @@ impl Estimator for BaggingModel {
 }
 
 // ================================================================ AdaBoost
+/// Bins `X` once for AdaBoost's base trees when it is large enough for histogram
+/// splits to pay off (the `tree_method="auto"` rule of the decision trees).
+fn boosting_bins(x: &Matrix) -> Result<(Option<crate::binning::BinnedMatrix>, usize)> {
+    let hist = crate::binning::resolve_tree_method("auto", x.nrows(), true)?;
+    Ok((
+        hist.then(|| crate::binning::BinnedMatrix::new(x, crate::binning::MAX_BINS)),
+        dsml_core::parallel::default_threads(),
+    ))
+}
+
 /// AdaBoost classifier (SAMME) over weighted decision trees (stumps by default).
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct AdaBoostClassifier {
@@ -442,11 +452,15 @@ impl Estimator for AdaBoostClassifier {
             max_depth: Some(self.max_depth),
             ..crate::tree::DecisionTreeClassifier::new().params()
         };
+        // bin X once; large nodes then split from histograms (tree_method="auto")
+        let (binned, threads) = boosting_bins(x)?;
         self.estimators.clear();
         self.estimator_weights.clear();
         for _ in 0..self.n_estimators {
-            let t = Tree::build(
+            let t = Tree::build_with(
                 x,
+                binned.as_ref(),
+                threads,
                 &Target::Class {
                     y: &enc,
                     k: classes.len(),
@@ -564,16 +578,26 @@ impl Estimator for AdaBoostRegressor {
             max_depth: Some(self.max_depth),
             ..crate::tree::DecisionTreeRegressor::new().params()
         };
+        let (binned, threads) = boosting_bins(x)?;
         self.estimators.clear();
         self.weights.clear();
         for _ in 0..self.n_estimators {
             // weighted bootstrap sample (as in the original R2 algorithm)
             let mut cnt = vec![0.0; n];
-            for _ in 0..n {
-                cnt[rng.weighted_index(&w)] += 1.0;
+            for i in rng.weighted_indices(&w, n) {
+                cnt[i] += 1.0;
             }
             let idx: Vec<usize> = (0..n).filter(|&i| cnt[i] > 0.0).collect();
-            let t = Tree::build(x, &Target::Reg { y }, &cnt, idx, &params, &mut rng)?;
+            let t = Tree::build_with(
+                x,
+                binned.as_ref(),
+                threads,
+                &Target::Reg { y },
+                &cnt,
+                idx,
+                &params,
+                &mut rng,
+            )?;
             let err: Vec<f64> = x
                 .rows_iter()
                 .zip(y)

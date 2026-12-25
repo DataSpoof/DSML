@@ -117,27 +117,30 @@ impl Hmm {
         self.check(obs)?;
         let n = self.n();
         let ln = |v: f64| v.max(1e-300).ln();
+        // log tables once (column-major transitions: lt[j·n + i] = ln trans[i][j])
+        let lt: Vec<f64> = (0..n * n).map(|x| ln(self.trans[x % n][x / n])).collect();
+        let m = self.emit[0].len();
+        let le: Vec<f64> = (0..n * m).map(|x| ln(self.emit[x / m][x % m])).collect();
         let mut d: Vec<f64> = (0..n)
-            .map(|i| ln(self.start[i]) + ln(self.emit[i][obs[0]]))
+            .map(|i| ln(self.start[i]) + le[i * m + obs[0]])
             .collect();
-        let mut back = vec![];
+        let mut nd = vec![0.0; n];
+        let mut back: Vec<usize> = Vec::with_capacity(n * obs.len().saturating_sub(1));
         for &o in &obs[1..] {
-            let mut nd = vec![0.0; n];
-            let mut bp = vec![0; n];
             for j in 0..n {
+                let col = &lt[j * n..(j + 1) * n];
                 let (bi, bv) = (0..n)
-                    .map(|i| (i, d[i] + ln(self.trans[i][j])))
+                    .map(|i| (i, d[i] + col[i]))
                     .max_by(|a, b| a.1.total_cmp(&b.1))
                     .expect("n>0");
-                nd[j] = bv + ln(self.emit[j][o]);
-                bp[j] = bi;
+                nd[j] = bv + le[j * m + o];
+                back.push(bi);
             }
-            d = nd;
-            back.push(bp);
+            std::mem::swap(&mut d, &mut nd);
         }
         let mut s = (0..n).max_by(|&a, &b| d[a].total_cmp(&d[b])).expect("n>0");
         let mut path = vec![s];
-        for bp in back.iter().rev() {
+        for bp in back.chunks(n).rev() {
             s = bp[s];
             path.push(s);
         }

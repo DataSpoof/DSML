@@ -89,7 +89,8 @@ pub struct Gcn {
     pub ps: ParamStore,
     l1: Linear,
     l2: Linear,
-    a_hat: Tensor,
+    /// Normalised adjacency, sparse: only its non-zeros are multiplied.
+    a_hat: std::sync::Arc<dsml_tensor::CsrF32>,
     features: Tensor,
 }
 
@@ -122,7 +123,11 @@ impl Gcn {
             ps,
             l1,
             l2,
-            a_hat: normalized_adjacency(g),
+            a_hat: std::sync::Arc::new(dsml_tensor::CsrF32::from_dense(
+                n,
+                n,
+                &normalized_adjacency(g).data,
+            )),
             features: Tensor::new(&[n, n_features], features.to_vec())?,
         })
     }
@@ -134,11 +139,12 @@ impl Gcn {
         for _ in 0..epochs {
             let tape = Tape::new();
             let p = self.ps.bind(&tape);
-            let a = tape.constant(self.a_hat.clone());
-            let h = a
-                .matmul(self.l1.forward(&p, tape.constant(self.features.clone())))
+            let h = self
+                .l1
+                .forward(&p, tape.constant(self.features.clone()))
+                .spmm(&self.a_hat)
                 .relu();
-            let logits = a.matmul(self.l2.forward(&p, h));
+            let logits = self.l2.forward(&p, h).spmm(&self.a_hat);
             let loss = logits.cross_entropy(&targets, Some(usize::MAX));
             trace.push(loss.item());
             let grads = p.grads(&tape.backward(loss));
@@ -149,11 +155,16 @@ impl Gcn {
     pub fn predict(&self) -> Vec<usize> {
         let tape = Tape::new();
         let p = self.ps.bind(&tape);
-        let a = tape.constant(self.a_hat.clone());
-        let h = a
-            .matmul(self.l1.forward(&p, tape.constant(self.features.clone())))
+        let h = self
+            .l1
+            .forward(&p, tape.constant(self.features.clone()))
+            .spmm(&self.a_hat)
             .relu();
-        a.matmul(self.l2.forward(&p, h)).value().argmax_last()
+        self.l2
+            .forward(&p, h)
+            .spmm(&self.a_hat)
+            .value()
+            .argmax_last()
     }
 }
 

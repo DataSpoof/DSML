@@ -50,23 +50,38 @@ fn lower_d2(x: &Matrix, center: &[f64], d2: &mut [f64]) {
     }
 }
 
-/// k-means++ seeding; each distance pass runs in parallel blocks.
+/// Greedy k-means++ seeding (Arthur & Vassilvitskii, 2007, as in scikit-learn):
+/// each new centre is the best of `2 + ⌊ln k⌋` candidates drawn ∝ D², the one that
+/// lowers the total squared distance most. Far less likely than single-draw
+/// k-means++ to put two seeds in one cluster. Distance passes run in parallel blocks.
 fn kmeans_pp(x: &Matrix, k: usize, rng: &mut Rng) -> Matrix {
     let n = x.nrows();
     let mut c = Matrix::zeros(k, x.ncols());
     c.row_mut(0).copy_from_slice(x.row(rng.gen_range(n)));
     let mut d2 = vec![f64::INFINITY; n];
     lower_d2(x, c.row(0), &mut d2);
+    let trials = 2 + (k as f64).ln().floor() as usize;
+    let mut cand_d2 = vec![0.0; n];
+    let mut best_d2 = vec![0.0; n];
     for i in 1..k {
         let s: f64 = d2.iter().sum();
-        let pick = if s > 0.0 {
-            rng.weighted_index(&d2)
+        let picks = if s > 0.0 {
+            rng.weighted_indices(&d2, trials)
         } else {
-            rng.gen_range(n)
+            (0..trials).map(|_| rng.gen_range(n)).collect()
         };
-        c.row_mut(i).copy_from_slice(x.row(pick));
-        let ci = c.row(i).to_vec();
-        lower_d2(x, &ci, &mut d2);
+        let mut best = (f64::INFINITY, picks[0]);
+        for &p in &picks {
+            cand_d2.copy_from_slice(&d2);
+            lower_d2(x, x.row(p), &mut cand_d2);
+            let pot: f64 = cand_d2.iter().sum();
+            if pot < best.0 {
+                best = (pot, p);
+                std::mem::swap(&mut best_d2, &mut cand_d2);
+            }
+        }
+        c.row_mut(i).copy_from_slice(x.row(best.1));
+        std::mem::swap(&mut d2, &mut best_d2);
     }
     c
 }
@@ -958,103 +973,179 @@ impl Clusterer for AgglomerativeClustering {
     fn name(&self) -> &'static str {
         "AgglomerativeClustering"
     }
+    /// Nearest-neighbour-chain algorithm: O(n²) time and n(n−1)/2 distances of memory.
+    /// Every supported linkage (ward, complete, average, single) is reducible, so the
+    /// chain finds exactly the merges of the greedy closest-pair algorithm; they are
+    /// sorted by distance afterwards, as SciPy does.
     fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
         check(x)?;
         let n = x.nrows();
-        if n > 20_000 {
-            return Err(DsmlError::resource("AgglomerativeClustering uses O(n²) memory; n > 20000 — use Birch or MiniBatchKMeans"));
+        if n > 30_000 {
+            return Err(DsmlError::resource("AgglomerativeClustering stores n(n-1)/2 distances; n > 30000 — use Birch or MiniBatchKMeans"));
         }
-        let ward = self.linkage == "ward";
-        let mut d = vec![vec![0.0; n]; n];
-        for i in 0..n {
-            for j in i + 1..n {
-                let v = if ward {
-                    sq_euclidean(x.row(i), x.row(j))
-                } else {
-                    euclidean(x.row(i), x.row(j))
-                };
-                d[i][j] = v;
-                d[j][i] = v;
+        let linkage = match self.linkage.as_str() {
+            l @ ("ward" | "complete" | "average" | "single") => l,
+            other => {
+                return Err(DsmlError::invalid(format!(
+                    "unknown linkage '{other}' (use ward, complete, average or single)"
+                )))
             }
-        }
-        let mut active: Vec<bool> = vec![true; n];
+        };
+        let ward = linkage == "ward";
+        let d = condensed_distances(x, ward)?;
+        let at = |i: usize, j: usize| -> usize {
+            let (i, j) = if i < j { (i, j) } else { (j, i) };
+            i * n - i * (i + 1) / 2 + (j - i - 1)
+        };
+        let mut d = d;
+        let mut active = vec![true; n];
         let mut size = vec![1usize; n];
-        let mut id: Vec<usize> = (0..n).collect(); // current dendrogram id of slot
-        let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-        let target = self.n_clusters.unwrap_or(1).max(1);
-        let mut n_active = n;
-        self.children_.clear();
-        let mut labels_at_target: Option<Vec<Vec<usize>>> = None;
-        while n_active > 1 {
-            if self.distance_threshold.is_none() && n_active <= target {
-                break;
+        // (kept slot, removed slot, linkage distance); a slot's index is always the
+        // smallest point index of the cluster it holds
+        let mut merges: Vec<(usize, usize, f64)> = Vec::with_capacity(n.saturating_sub(1));
+        let mut chain: Vec<usize> = Vec::new();
+        let mut first_active = 0usize;
+        while merges.len() + 1 < n {
+            if chain.is_empty() {
+                while !active[first_active] {
+                    first_active += 1;
+                }
+                chain.push(first_active);
             }
-            let mut best = (f64::INFINITY, 0, 0);
-            for i in 0..n {
-                if !active[i] {
-                    continue;
-                }
-                for j in i + 1..n {
-                    if active[j] && d[i][j] < best.0 {
-                        best = (d[i][j], i, j);
-                    }
-                }
-            }
-            let (dist, a, b) = best;
-            let merge_dist = if ward { dist.sqrt() } else { dist };
-            if let Some(t) = self.distance_threshold {
-                if merge_dist > t {
-                    break;
-                }
-            }
-            for k in 0..n {
-                if !active[k] || k == a || k == b {
-                    continue;
-                }
-                let (na, nb, nk) = (size[a] as f64, size[b] as f64, size[k] as f64);
-                let nv = match self.linkage.as_str() {
-                    "single" => d[a][k].min(d[b][k]),
-                    "complete" => d[a][k].max(d[b][k]),
-                    "average" => (na * d[a][k] + nb * d[b][k]) / (na + nb),
-                    _ => {
-                        ((na + nk) * d[a][k] + (nb + nk) * d[b][k] - nk * d[a][b]) / (na + nb + nk)
-                    }
+            let (a, b) = loop {
+                let a = chain[chain.len() - 1];
+                let prev = (chain.len() >= 2).then(|| chain[chain.len() - 2]);
+                // ties go to the previous chain element, which guarantees termination
+                let (mut best, mut bd) = match prev {
+                    Some(p) => (p, d[at(a, p)]),
+                    None => (usize::MAX, f64::INFINITY),
                 };
-                d[a][k] = nv;
-                d[k][a] = nv;
+                for k in 0..n {
+                    if k != a && active[k] {
+                        let v = d[at(a, k)];
+                        if v < bd {
+                            bd = v;
+                            best = k;
+                        }
+                    }
+                }
+                if Some(best) == prev {
+                    chain.truncate(chain.len() - 2);
+                    break (a, best);
+                }
+                chain.push(best);
+            };
+            let dab = d[at(a, b)];
+            let (keep, gone) = (a.min(b), a.max(b));
+            let (na, nb) = (size[keep] as f64, size[gone] as f64);
+            for k in 0..n {
+                if !active[k] || k == keep || k == gone {
+                    continue;
+                }
+                let (dk, dg) = (d[at(keep, k)], d[at(gone, k)]);
+                let nk = size[k] as f64;
+                d[at(keep, k)] = match linkage {
+                    "single" => dk.min(dg),
+                    "complete" => dk.max(dg),
+                    "average" => (na * dk + nb * dg) / (na + nb),
+                    _ => ((na + nk) * dk + (nb + nk) * dg - nk * dab) / (na + nb + nk),
+                };
             }
-            active[b] = false;
-            size[a] += size[b];
-            let mb = std::mem::take(&mut members[b]);
-            members[a].extend(mb);
-            self.children_.push((id[a], id[b], merge_dist, size[a]));
-            id[a] = n + self.children_.len() - 1;
-            n_active -= 1;
-            if n_active == target && labels_at_target.is_none() {
-                labels_at_target = Some(
-                    (0..n)
-                        .filter(|&i| active[i])
-                        .map(|i| members[i].clone())
-                        .collect(),
-                );
-            }
+            active[gone] = false;
+            size[keep] += size[gone];
+            merges.push((keep, gone, dab));
         }
-        let groups = labels_at_target
-            .filter(|_| self.distance_threshold.is_none())
-            .unwrap_or_else(|| {
-                (0..n)
-                    .filter(|&i| active[i])
-                    .map(|i| members[i].clone())
-                    .collect()
-            });
-        let mut labels = vec![0i64; n];
-        for (c, g) in groups.iter().enumerate() {
-            for &p in g {
-                labels[p] = c as i64;
+        drop(d);
+        merges.sort_by(|p, q| p.2.total_cmp(&q.2));
+        let merge_dist = |raw: f64| if ward { raw.max(0.0).sqrt() } else { raw };
+        let target = self.n_clusters.unwrap_or(1).max(1);
+        let n_cut = match self.distance_threshold {
+            Some(t) => merges.iter().take_while(|m| merge_dist(m.2) <= t).count(),
+            None => n.saturating_sub(target),
+        };
+        // replay the first n_cut merges with union-find to get dendrogram ids and labels
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
             }
+            i
+        }
+        let mut node = (0..n).collect::<Vec<usize>>();
+        let mut csize = vec![1usize; n];
+        self.children_.clear();
+        for &(a, b, raw) in &merges[..n_cut] {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            let (lo, hi) = (ra.min(rb), ra.max(rb));
+            csize[lo] += csize[hi];
+            self.children_
+                .push((node[ra], node[rb], merge_dist(raw), csize[lo]));
+            parent[hi] = lo;
+            node[lo] = n + self.children_.len() - 1;
+        }
+        // label clusters in order of their smallest point index
+        let mut label_of = vec![-1i64; n];
+        let mut next = 0i64;
+        let mut labels = vec![0i64; n];
+        for (i, l) in labels.iter_mut().enumerate() {
+            let r = find(&mut parent, i);
+            if label_of[r] < 0 {
+                label_of[r] = next;
+                next += 1;
+            }
+            *l = label_of[r];
         }
         Ok(labels)
     }
+}
+
+/// Upper-triangle pairwise distances (squared for Ward) in condensed order, computed
+/// in parallel over balanced blocks of rows.
+fn condensed_distances(x: &Matrix, squared: bool) -> Result<Vec<f64>> {
+    let n = x.nrows();
+    let len = n * n.saturating_sub(1) / 2;
+    let mut d: Vec<f64> = Vec::new();
+    d.try_reserve_exact(len).map_err(|_| {
+        DsmlError::resource(format!(
+            "AgglomerativeClustering: cannot allocate {} MB of pairwise distances",
+            (len * 8) >> 20
+        ))
+    })?;
+    d.resize(len, 0.0);
+    let threads = default_threads().max(1);
+    let per = len.div_ceil(threads).max(1);
+    let mut blocks: Vec<(usize, &mut [f64])> = Vec::new();
+    let mut rest: &mut [f64] = &mut d;
+    let mut row = 0;
+    while row + 1 < n {
+        let (start, mut take) = (row, 0usize);
+        while row + 1 < n && take < per {
+            take += n - row - 1;
+            row += 1;
+        }
+        let (blk, tail) = std::mem::take(&mut rest).split_at_mut(take);
+        blocks.push((start, blk));
+        rest = tail;
+    }
+    std::thread::scope(|s| {
+        for (start, blk) in blocks {
+            s.spawn(move || {
+                let mut off = 0;
+                let mut i = start;
+                while off < blk.len() {
+                    let xi = x.row(i);
+                    for j in i + 1..n {
+                        let v = sq_euclidean(xi, x.row(j));
+                        blk[off] = if squared { v } else { v.sqrt() };
+                        off += 1;
+                    }
+                    i += 1;
+                }
+            });
+        }
+    });
+    Ok(d)
 }
 
 // ================================================================ Spectral
@@ -1097,22 +1188,27 @@ impl Clusterer for SpectralClustering {
                 }
             }
         } else {
-            for i in 0..n {
-                for j in i + 1..n {
-                    let v = (-self.gamma * sq_euclidean(x.row(i), x.row(j))).exp();
-                    w.set(i, j, v);
-                    w.set(j, i, v);
+            let g = self.gamma;
+            par_chunks_mut(w.as_mut_slice(), n, |i, row| {
+                for (j, v) in row.iter_mut().enumerate() {
+                    if j != i {
+                        *v = (-g * sq_euclidean(x.row(i), x.row(j))).exp();
+                    }
                 }
-            }
+            });
         }
         let deg: Vec<f64> = (0..n)
             .map(|i| w.row(i).iter().sum::<f64>().max(1e-12))
             .collect();
-        // M = D^-1/2 W D^-1/2; top-k eigenvectors
-        let m = Matrix::from_fn(n, n, |i, j| w.get(i, j) / (deg[i] * deg[j]).sqrt());
-        let (_, vecs) = dsml_numerical::linalg::eigh(&m)?;
+        // M = D^-1/2 W D^-1/2 has eigenvalues in [-1, 1]; M + I is PSD with the same
+        // eigenvectors, so its top-k eigenvectors are the ones wanted
+        let m = Matrix::from_fn(n, n, |i, j| {
+            w.get(i, j) / (deg[i] * deg[j]).sqrt() + if i == j { 1.0 } else { 0.0 }
+        });
         let k = self.n_clusters.min(n);
-        let mut emb = vecs.select_cols(&(0..k).collect::<Vec<_>>());
+        // only the dominant subspace matters (k-means on normalised rows is invariant
+        // to rotations within it), so an approximate eigenspace is enough
+        let (_, mut emb) = dsml_numerical::linalg::eigh_largest_psd_approx(&m, k, 100)?;
         for r in 0..n {
             let norm = emb
                 .row(r)
@@ -1156,37 +1252,48 @@ impl Clusterer for Birch {
     }
     fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
         check(x)?;
-        // CF = (n, linear sum, squared sum)
-        let mut cfs: Vec<(f64, Vec<f64>, f64)> = Vec::new();
+        let d = x.ncols();
+        // clustering features (count, linear sum, squared norm sum), with each
+        // subcluster's centroid kept in one contiguous array for the nearest search
+        let (mut cnt, mut sq): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
+        let (mut ls, mut cent): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
+        let mut ls2 = vec![0.0; d];
         for r in x.rows_iter() {
             let ss: f64 = r.iter().map(|v| v * v).sum();
             let mut best: Option<(usize, f64)> = None;
-            for (i, (n, ls, _)) in cfs.iter().enumerate() {
-                let c: Vec<f64> = ls.iter().map(|v| v / n).collect();
-                let d = euclidean(&c, r);
-                if best.map(|b| d < b.1).unwrap_or(true) {
-                    best = Some((i, d));
+            for (i, c) in cent.chunks_exact(d).enumerate() {
+                let d2 = sq_euclidean(c, r);
+                if best.map(|b| d2 < b.1).unwrap_or(true) {
+                    best = Some((i, d2));
                 }
             }
-            let absorbed = best.map(|(i, _)| {
-                let (n, ls, s) = &cfs[i];
-                let (n2, s2) = (n + 1.0, s + ss);
-                let ls2: Vec<f64> = ls.iter().zip(r).map(|(a, b)| a + b).collect();
+            let absorbed = best.is_some_and(|(i, _)| {
+                let (n2, s2) = (cnt[i] + 1.0, sq[i] + ss);
+                for ((o, a), b) in ls2.iter_mut().zip(&ls[i * d..(i + 1) * d]).zip(r) {
+                    *o = a + b;
+                }
                 let radius = (s2 / n2 - ls2.iter().map(|v| (v / n2).powi(2)).sum::<f64>())
                     .max(0.0)
                     .sqrt();
-                (i, radius <= self.threshold, n2, ls2, s2)
+                if radius > self.threshold {
+                    return false;
+                }
+                cnt[i] = n2;
+                sq[i] = s2;
+                ls[i * d..(i + 1) * d].copy_from_slice(&ls2);
+                for (c, l) in cent[i * d..(i + 1) * d].iter_mut().zip(&ls2) {
+                    *c = l / n2;
+                }
+                true
             });
-            match absorbed {
-                Some((i, true, n2, ls2, s2)) => cfs[i] = (n2, ls2, s2),
-                _ => cfs.push((1.0, r.to_vec(), ss)),
+            if !absorbed {
+                cnt.push(1.0);
+                sq.push(ss);
+                ls.extend_from_slice(r);
+                cent.extend_from_slice(r);
             }
         }
-        let centers = Matrix::from_rows(
-            cfs.iter()
-                .map(|(n, ls, _)| ls.iter().map(|v| v / n).collect())
-                .collect(),
-        )?;
+        let centers = Matrix::from_vec(cnt.len(), d, cent)?;
         self.subcluster_labels = match self.n_clusters {
             Some(k) if k < centers.nrows() => {
                 AgglomerativeClustering::new(k, "ward").fit_predict(&centers)?
@@ -1423,6 +1530,10 @@ impl Clusterer for GaussianMixture {
 pub struct AffinityPropagation {
     pub damping: f64,
     pub max_iter: usize,
+    /// Stop once the set of exemplars has not changed for this many iterations
+    /// (scikit-learn's `convergence_iter`); 0 always runs `max_iter` iterations.
+    #[state(default)]
+    pub convergence_iter: usize,
     pub preference: Option<f64>,
     pub cluster_centers_indices_: Vec<usize>,
 }
@@ -1431,6 +1542,7 @@ impl Default for AffinityPropagation {
         AffinityPropagation {
             damping: 0.5,
             max_iter: 200,
+            convergence_iter: 15,
             preference: None,
             cluster_centers_indices_: vec![],
         }
@@ -1444,7 +1556,17 @@ impl Clusterer for AffinityPropagation {
     fn fit_predict(&mut self, x: &Matrix) -> Result<Vec<i64>> {
         check(x)?;
         let n = x.nrows();
-        let mut s = Matrix::from_fn(n, n, |i, j| -sq_euclidean(x.row(i), x.row(j)));
+        if n > 12_000 {
+            return Err(DsmlError::resource(
+                "AffinityPropagation keeps three n×n matrices; n > 12000 — subsample, or use KMeans or Birch",
+            ));
+        }
+        let mut s = Matrix::zeros(n, n);
+        par_chunks_mut(s.as_mut_slice(), n, |i, row| {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = -sq_euclidean(x.row(i), x.row(j));
+            }
+        });
         let pref = self.preference.unwrap_or_else(|| {
             let v: Vec<f64> = (0..n)
                 .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
@@ -1462,37 +1584,71 @@ impl Clusterer for AffinityPropagation {
         let mut r = Matrix::zeros(n, n);
         let mut a = Matrix::zeros(n, n);
         let lam = self.damping;
+        let threads = default_threads().max(1);
+        let mut last: Vec<bool> = vec![];
+        let mut unchanged = 0usize;
         for _ in 0..self.max_iter {
-            for i in 0..n {
-                let (mut m1, mut m2, mut arg) = (f64::NEG_INFINITY, f64::NEG_INFINITY, 0);
-                for k in 0..n {
-                    let v = a.get(i, k) + s.get(i, k);
-                    if v > m1 {
-                        m2 = m1;
-                        m1 = v;
-                        arg = k;
-                    } else if v > m2 {
-                        m2 = v;
+            // responsibilities, one row per task
+            {
+                let (sv, av) = (s.as_slice(), a.as_slice());
+                par_chunks_mut(r.as_mut_slice(), n, |i, rrow| {
+                    let (srow, arow) = (&sv[i * n..(i + 1) * n], &av[i * n..(i + 1) * n]);
+                    let (mut m1, mut m2, mut arg) = (f64::NEG_INFINITY, f64::NEG_INFINITY, 0);
+                    for (k, (sa, aa)) in srow.iter().zip(arow).enumerate() {
+                        let v = aa + sa;
+                        if v > m1 {
+                            m2 = m1;
+                            m1 = v;
+                            arg = k;
+                        } else if v > m2 {
+                            m2 = v;
+                        }
+                    }
+                    for (k, (rv, sa)) in rrow.iter_mut().zip(srow).enumerate() {
+                        let nr = sa - if k == arg { m2 } else { m1 };
+                        *rv = lam * *rv + (1.0 - lam) * nr;
+                    }
+                });
+            }
+            // column sums of max(r, 0) off the diagonal, from per-block partial sums
+            let rv = r.as_slice();
+            let rows_per = n.div_ceil(threads);
+            let partial = par_range(threads, threads, |t| {
+                let mut acc = vec![0.0; n];
+                for i in t * rows_per..((t + 1) * rows_per).min(n) {
+                    for (k, (acc_k, v)) in acc.iter_mut().zip(&rv[i * n..(i + 1) * n]).enumerate() {
+                        if k != i {
+                            *acc_k += v.max(0.0);
+                        }
                     }
                 }
-                for k in 0..n {
-                    let nr = s.get(i, k) - if k == arg { m2 } else { m1 };
-                    r.set(i, k, lam * r.get(i, k) + (1.0 - lam) * nr);
+                acc
+            });
+            let mut sp = vec![0.0; n];
+            for p in &partial {
+                for (a, b) in sp.iter_mut().zip(p) {
+                    *a += b;
                 }
             }
-            for k in 0..n {
-                let sp: f64 = (0..n)
-                    .filter(|&i| i != k)
-                    .map(|i| r.get(i, k).max(0.0))
-                    .sum();
-                for i in 0..n {
+            let rdiag: Vec<f64> = (0..n).map(|k| rv[k * n + k]).collect();
+            // availabilities, one row per task
+            par_chunks_mut(a.as_mut_slice(), n, |i, arow| {
+                let rrow = &rv[i * n..(i + 1) * n];
+                for (k, av) in arow.iter_mut().enumerate() {
                     let na = if i == k {
-                        sp
+                        sp[k]
                     } else {
-                        (r.get(k, k) + sp - r.get(i, k).max(0.0)).min(0.0)
+                        (rdiag[k] + sp[k] - rrow[k].max(0.0)).min(0.0)
                     };
-                    a.set(i, k, lam * a.get(i, k) + (1.0 - lam) * na);
+                    *av = lam * *av + (1.0 - lam) * na;
                 }
+            });
+            let mask: Vec<bool> = (0..n).map(|k| r.get(k, k) + a.get(k, k) > 0.0).collect();
+            unchanged = if mask == last { unchanged + 1 } else { 1 };
+            let any = mask.iter().any(|&e| e);
+            last = mask;
+            if self.convergence_iter > 0 && unchanged >= self.convergence_iter && any {
+                break;
             }
         }
         let ex: Vec<usize> = (0..n)
@@ -1615,6 +1771,86 @@ mod tests {
         };
         let l = thr.fit_predict(&x).unwrap();
         assert_eq!(l.iter().max().copied().unwrap() + 1, 3);
+    }
+
+    /// The original O(n³) greedy closest-pair algorithm: (merge distances in order, labels).
+    fn greedy_reference(x: &Matrix, k: usize, linkage: &str) -> (Vec<f64>, Vec<usize>) {
+        let n = x.nrows();
+        let ward = linkage == "ward";
+        let mut d = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            for j in 0..n {
+                let v = sq_euclidean(x.row(i), x.row(j));
+                d[i][j] = if ward { v } else { v.sqrt() };
+            }
+        }
+        let mut active = vec![true; n];
+        let mut size = vec![1usize; n];
+        let mut owner: Vec<usize> = (0..n).collect();
+        let mut dists = vec![];
+        for _ in 0..n - k {
+            let mut best = (f64::INFINITY, 0, 0);
+            for i in 0..n {
+                for j in i + 1..n {
+                    if active[i] && active[j] && d[i][j] < best.0 {
+                        best = (d[i][j], i, j);
+                    }
+                }
+            }
+            let (dab, a, b) = best;
+            for c in 0..n {
+                if !active[c] || c == a || c == b {
+                    continue;
+                }
+                let (na, nb, nc) = (size[a] as f64, size[b] as f64, size[c] as f64);
+                let v = match linkage {
+                    "single" => d[a][c].min(d[b][c]),
+                    "complete" => d[a][c].max(d[b][c]),
+                    "average" => (na * d[a][c] + nb * d[b][c]) / (na + nb),
+                    _ => ((na + nc) * d[a][c] + (nb + nc) * d[b][c] - nc * dab) / (na + nb + nc),
+                };
+                d[a][c] = v;
+                d[c][a] = v;
+            }
+            active[b] = false;
+            size[a] += size[b];
+            owner.iter_mut().filter(|o| **o == b).for_each(|o| *o = a);
+            dists.push(if ward { dab.sqrt() } else { dab });
+        }
+        (dists, owner)
+    }
+
+    #[test]
+    fn nn_chain_matches_greedy_agglomerative() {
+        let mut rng = Rng::new(5);
+        let x = Matrix::from_fn(80, 3, |_, _| rng.uniform(0.0, 10.0));
+        for linkage in ["ward", "complete", "average", "single"] {
+            let (want_d, want_owner) = greedy_reference(&x, 4, linkage);
+            let mut m = AgglomerativeClustering::new(4, linkage);
+            let labels = m.fit_predict(&x).unwrap();
+            let got_d: Vec<f64> = m.children_.iter().map(|c| c.2).collect();
+            assert_eq!(got_d.len(), want_d.len(), "{linkage}");
+            for (g, w) in got_d.iter().zip(&want_d) {
+                assert!((g - w).abs() < 1e-9 * (1.0 + w), "{linkage}: {g} vs {w}");
+            }
+            let want: Vec<i64> = want_owner.iter().map(|&o| o as i64).collect();
+            assert!(
+                (adjusted_rand_score(&want, &labels).unwrap() - 1.0).abs() < 1e-12,
+                "{linkage}"
+            );
+            // the final merge's size is the size of the cluster it creates
+            assert!(m.children_.iter().all(|c| c.3 >= 2));
+        }
+        assert!(AgglomerativeClustering::new(2, "median")
+            .fit_predict(&x)
+            .is_err());
+        let one = Matrix::from_fn(1, 3, |_, _| 1.0);
+        assert_eq!(
+            AgglomerativeClustering::new(1, "ward")
+                .fit_predict(&one)
+                .unwrap(),
+            vec![0]
+        );
     }
 
     trait TapFit {

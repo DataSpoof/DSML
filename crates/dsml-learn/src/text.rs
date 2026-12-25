@@ -84,15 +84,27 @@ impl CountVectorizer {
         }
         out
     }
+    /// Terms of every document, analysed in parallel (input order is kept).
+    fn analyze_all(&self, docs: &[String]) -> Vec<Vec<String>> {
+        let threads = if docs.len() >= 256 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        dsml_core::parallel::par_map(docs, threads, |d| self.analyze(d))
+    }
     pub fn fit(&mut self, docs: &[String]) -> Result<()> {
-        let mut df: HashMap<String, usize> = HashMap::new();
-        let mut tf: HashMap<String, usize> = HashMap::new();
-        for d in docs {
-            let terms = self.analyze(d);
+        let terms = self.analyze_all(docs);
+        self.fit_analyzed(&terms)
+    }
+    fn fit_analyzed(&mut self, docs: &[Vec<String>]) -> Result<()> {
+        let mut df: HashMap<&str, usize> = HashMap::new();
+        let mut tf: HashMap<&str, usize> = HashMap::new();
+        for terms in docs {
             let mut seen = std::collections::HashSet::new();
             for t in terms {
-                *tf.entry(t.clone()).or_default() += 1;
-                if seen.insert(t.clone()) {
+                *tf.entry(t).or_default() += 1;
+                if seen.insert(t.as_str()) {
                     *df.entry(t).or_default() += 1;
                 }
             }
@@ -101,10 +113,7 @@ impl CountVectorizer {
         let mut terms: Vec<(String, usize)> = df
             .into_iter()
             .filter(|(_, c)| *c >= self.min_df && (*c as f64) / n <= self.max_df)
-            .map(|(t, _)| {
-                let f = tf[&t];
-                (t, f)
-            })
+            .map(|(t, _)| (t.to_string(), tf[t]))
             .collect();
         if terms.is_empty() {
             return Err(DsmlError::invalid(
@@ -124,20 +133,38 @@ impl CountVectorizer {
         if self.vocabulary_.is_empty() {
             return Err(DsmlError::not_fitted("CountVectorizer"));
         }
-        let mut m = Matrix::zeros(docs.len(), self.vocabulary_.len());
-        for (r, d) in docs.iter().enumerate() {
-            for t in self.analyze(d) {
-                if let Some(&c) = self.vocabulary_.get(&t) {
-                    let v = if self.binary { 1.0 } else { m.get(r, c) + 1.0 };
-                    m.set(r, c, v);
+        Ok(self.transform_analyzed(&self.analyze_all(docs)))
+    }
+    fn transform_analyzed(&self, docs: &[Vec<String>]) -> Matrix {
+        let cols = self.vocabulary_.len();
+        let index: HashMap<&str, usize> = self
+            .vocabulary_
+            .iter()
+            .map(|(t, &i)| (t.as_str(), i))
+            .collect();
+        let mut m = Matrix::zeros(docs.len(), cols);
+        if cols == 0 {
+            return m;
+        }
+        let rows_per = docs
+            .len()
+            .div_ceil(dsml_core::parallel::default_threads() * 4)
+            .max(64);
+        dsml_core::parallel::par_chunks_mut(m.as_mut_slice(), rows_per * cols, |b, block| {
+            for (r, row) in block.chunks_mut(cols).enumerate() {
+                for t in &docs[b * rows_per + r] {
+                    if let Some(&c) = index.get(t.as_str()) {
+                        row[c] = if self.binary { 1.0 } else { row[c] + 1.0 };
+                    }
                 }
             }
-        }
-        Ok(m)
+        });
+        m
     }
     pub fn fit_transform(&mut self, docs: &[String]) -> Result<Matrix> {
-        self.fit(docs)?;
-        self.transform(docs)
+        let terms = self.analyze_all(docs);
+        self.fit_analyzed(&terms)?;
+        Ok(self.transform_analyzed(&terms))
     }
     pub fn feature_names_out(&self) -> Vec<String> {
         self.vocabulary_.keys().cloned().collect()
@@ -169,40 +196,71 @@ impl TfidfVectorizer {
         Self::default()
     }
     pub fn fit(&mut self, docs: &[String]) -> Result<()> {
-        self.counter.fit(docs)?;
-        let c = self.counter.transform(docs)?;
-        let n = docs.len() as f64 + f64::from(u8::from(self.smooth_idf));
-        self.idf_ = (0..c.ncols())
-            .map(|j| {
-                let df = c.col(j).iter().filter(|v| **v > 0.0).count() as f64
-                    + f64::from(u8::from(self.smooth_idf));
-                (n / df).ln() + 1.0
-            })
+        let terms = self.counter.analyze_all(docs);
+        self.fit_analyzed(&terms)
+    }
+    fn fit_analyzed(&mut self, docs: &[Vec<String>]) -> Result<()> {
+        self.counter.fit_analyzed(docs)?;
+        // document frequency of each vocabulary term (a term counts once per document)
+        let voc = &self.counter.vocabulary_;
+        let mut df = vec![0usize; voc.len()];
+        let mut seen = vec![usize::MAX; voc.len()];
+        for (d, terms) in docs.iter().enumerate() {
+            for t in terms {
+                if let Some(&j) = voc.get(t) {
+                    if seen[j] != d {
+                        seen[j] = d;
+                        df[j] += 1;
+                    }
+                }
+            }
+        }
+        let smooth = f64::from(u8::from(self.smooth_idf));
+        let n = docs.len() as f64 + smooth;
+        self.idf_ = df
+            .iter()
+            .map(|&c| (n / (c as f64 + smooth)).ln() + 1.0)
             .collect();
         Ok(())
     }
     pub fn transform(&self, docs: &[String]) -> Result<Matrix> {
         let mut m = self.counter.transform(docs)?;
-        for r in 0..m.nrows() {
-            let row = m.row_mut(r);
-            for (j, v) in row.iter_mut().enumerate() {
-                if *v > 0.0 {
-                    let tf = if self.sublinear_tf { 1.0 + v.ln() } else { *v };
-                    *v = tf * self.idf_[j];
-                }
-            }
-            if self.norm_l2 {
-                let n = row.iter().map(|v| v * v).sum::<f64>().sqrt();
-                if n > 0.0 {
-                    row.iter_mut().for_each(|v| *v /= n);
-                }
-            }
-        }
+        self.weight(&mut m);
         Ok(m)
     }
+    /// Counts → tf-idf (optionally sublinear tf and L2-normalised rows), rows in parallel.
+    fn weight(&self, m: &mut Matrix) {
+        let cols = m.ncols();
+        if cols == 0 {
+            return;
+        }
+        let rows_per = m
+            .nrows()
+            .div_ceil(dsml_core::parallel::default_threads() * 4)
+            .max(64);
+        dsml_core::parallel::par_chunks_mut(m.as_mut_slice(), rows_per * cols, |_, block| {
+            for row in block.chunks_mut(cols) {
+                for (j, v) in row.iter_mut().enumerate() {
+                    if *v > 0.0 {
+                        let tf = if self.sublinear_tf { 1.0 + v.ln() } else { *v };
+                        *v = tf * self.idf_[j];
+                    }
+                }
+                if self.norm_l2 {
+                    let n = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if n > 0.0 {
+                        row.iter_mut().for_each(|v| *v /= n);
+                    }
+                }
+            }
+        });
+    }
     pub fn fit_transform(&mut self, docs: &[String]) -> Result<Matrix> {
-        self.fit(docs)?;
-        self.transform(docs)
+        let terms = self.counter.analyze_all(docs);
+        self.fit_analyzed(&terms)?;
+        let mut m = self.counter.transform_analyzed(&terms);
+        self.weight(&mut m);
+        Ok(m)
     }
     pub fn feature_names_out(&self) -> Vec<String> {
         self.counter.feature_names_out()

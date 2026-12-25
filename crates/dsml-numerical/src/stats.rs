@@ -30,9 +30,11 @@ pub fn max(x: &[f64]) -> f64 {
     x.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
 }
 
-fn sorted(x: &[f64]) -> Vec<f64> {
+/// The non-NaN values of `x`, sorted ascending — sort once, then call
+/// [`quantile_sorted`] for as many quantiles as needed.
+pub fn sorted(x: &[f64]) -> Vec<f64> {
     let mut v: Vec<f64> = x.iter().cloned().filter(|v| !v.is_nan()).collect();
-    v.sort_by(|a, b| a.partial_cmp(b).expect("no NaN after filter"));
+    v.sort_unstable_by(|a, b| a.partial_cmp(b).expect("no NaN after filter"));
     v
 }
 

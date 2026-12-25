@@ -134,7 +134,99 @@ fn unary<'t>(x: Var<'t>, value: Tensor, d: impl Fn(f32, f32) -> f32 + 'static) -
     )
 }
 
+/// A constant sparse matrix in CSR form, for [`Var::spmm`] (graph adjacency, say).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsrF32 {
+    pub rows: usize,
+    pub cols: usize,
+    /// Row `r` holds entries `indptr[r]..indptr[r + 1]`.
+    pub indptr: Vec<usize>,
+    pub indices: Vec<usize>,
+    pub values: Vec<f32>,
+}
+impl CsrF32 {
+    /// The non-zeros of a row-major `rows × cols` matrix.
+    pub fn from_dense(rows: usize, cols: usize, data: &[f32]) -> CsrF32 {
+        assert_eq!(data.len(), rows * cols, "CsrF32::from_dense: data length");
+        let (mut indptr, mut indices, mut values) = (vec![0], vec![], vec![]);
+        for r in 0..rows {
+            for (c, &v) in data[r * cols..(r + 1) * cols].iter().enumerate() {
+                if v != 0.0 {
+                    indices.push(c);
+                    values.push(v);
+                }
+            }
+            indptr.push(indices.len());
+        }
+        CsrF32 {
+            rows,
+            cols,
+            indptr,
+            indices,
+            values,
+        }
+    }
+    /// `self · x` for row-major `x` of shape `[cols, k]`.
+    pub fn matmul_dense(&self, x: &[f32], k: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.rows * k];
+        if k == 0 {
+            return out;
+        }
+        let rows_per = if self.values.len() * k >= 1 << 18 {
+            64
+        } else {
+            self.rows.max(1)
+        };
+        dsml_core::parallel::par_chunks_mut(&mut out, rows_per * k, |b, block| {
+            for (i, o) in block.chunks_mut(k).enumerate() {
+                let r = b * rows_per + i;
+                for e in self.indptr[r]..self.indptr[r + 1] {
+                    let (c, v) = (self.indices[e], self.values[e]);
+                    o.iter_mut()
+                        .zip(&x[c * k..(c + 1) * k])
+                        .for_each(|(a, b)| *a += v * b);
+                }
+            }
+        });
+        out
+    }
+}
+
 impl<'t> Var<'t> {
+    /// `a · self` for a constant sparse `a` (`[r, c]`) and `self` of shape `[c, k]`. Only `self`
+    /// receives a gradient (`aᵀ · g`), so no dense `r × c` gradient is ever formed.
+    pub fn spmm(self, a: &std::sync::Arc<CsrF32>) -> Var<'t> {
+        let s = self.shape();
+        assert!(
+            s.len() == 2 && s[0] == a.cols,
+            "spmm: need [{}, k], got {s:?}",
+            a.cols
+        );
+        let k = s[1];
+        let out = self.val(|x| Tensor {
+            shape: vec![a.rows, k],
+            data: a.matmul_dense(&x.data, k),
+        });
+        let a = std::sync::Arc::clone(a);
+        self.tape.op(
+            &[self],
+            out,
+            Box::new(move |g, p, _| {
+                let mut gx = Tensor::zeros(&p[0].shape);
+                for r in 0..a.rows {
+                    let gr = &g.data[r * k..(r + 1) * k];
+                    for e in a.indptr[r]..a.indptr[r + 1] {
+                        let (c, v) = (a.indices[e], a.values[e]);
+                        gx.data[c * k..(c + 1) * k]
+                            .iter_mut()
+                            .zip(gr)
+                            .for_each(|(o, b)| *o += v * b);
+                    }
+                }
+                vec![gx]
+            }),
+        )
+    }
     pub fn tape(&self) -> &'t Tape {
         self.tape
     }
@@ -304,13 +396,17 @@ impl<'t> Var<'t> {
             &[self],
             v,
             Box::new(move |g, p, _| {
-                let mut ks = p[0].shape.clone();
-                ks[axis] = 1;
-                let gk = Tensor {
-                    shape: ks,
-                    data: g.data.clone(),
-                };
-                vec![Tensor::zeros(&p[0].shape).add(&gk).expect("bcast")]
+                // every input element along `axis` receives the gradient of its output cell
+                let (outer, d, inner) = p[0].split_axis(axis);
+                let mut gx = Tensor::zeros(&p[0].shape);
+                for o in 0..outer {
+                    let src = &g.data[o * inner..(o + 1) * inner];
+                    for k in 0..d {
+                        let base = (o * d + k) * inner;
+                        gx.data[base..base + inner].copy_from_slice(src);
+                    }
+                }
+                vec![gx]
             }),
         )
     }
@@ -617,10 +713,24 @@ impl<'t> Var<'t> {
                     shape: vec![o, c * kh * kw],
                     data: wt.data.clone(),
                 };
-                for b in 0..n {
-                    let cols = geom.im2col(&x.data[b * c * h * w..(b + 1) * c * h * w]);
-                    let r = wm.matmul(&cols).expect("mm");
-                    out.data[b * o * oh * ow..(b + 1) * o * oh * ow].copy_from_slice(&r.data);
+                // samples are independent and each product is small: groups of samples run
+                // on the process-wide pool (inputs shared through Arc, outputs returned)
+                let per = c * h * w;
+                let group = n
+                    .div_ceil(dsml_core::parallel::default_threads().max(1))
+                    .max(1);
+                let (xa, wa) = (std::sync::Arc::new(x.data.clone()), std::sync::Arc::new(wm));
+                let starts: Vec<usize> = (0..n).step_by(group).collect();
+                let parts = dsml_core::parallel::pool_map(starts, move |b0| {
+                    let mut o_blk = Vec::with_capacity(group * o * oh * ow);
+                    for b in b0..(b0 + group).min(n) {
+                        let cols = geom.im2col(&xa[b * per..(b + 1) * per]);
+                        o_blk.extend_from_slice(&wa.matmul(&cols).expect("mm").data);
+                    }
+                    o_blk
+                });
+                for (dst, src) in out.data.chunks_mut(group * o * oh * ow).zip(parts) {
+                    dst.copy_from_slice(&src);
                 }
                 out
             })
@@ -637,19 +747,38 @@ impl<'t> Var<'t> {
                     data: wt.data.clone(),
                 };
                 let wmt = wm.t().expect("t");
-                for b in 0..n {
-                    let cols = geom.im2col(&x.data[b * c * h * w..(b + 1) * c * h * w]);
-                    let gb = Tensor {
-                        shape: vec![o, oh * ow],
-                        data: g.data[b * o * oh * ow..(b + 1) * o * oh * ow].to_vec(),
-                    };
-                    let dw = gb.matmul(&cols.t().expect("t")).expect("mm");
-                    gw.data.iter_mut().zip(&dw.data).for_each(|(a, b)| *a += b);
-                    let dcols = wmt.matmul(&gb).expect("mm");
-                    geom.col2im(
-                        &dcols.data,
-                        &mut gx.data[b * c * h * w..(b + 1) * c * h * w],
-                    );
+                // per-sample gradients on the pool; the weight gradients are summed in sample
+                // order afterwards, so the result does not depend on the thread count
+                let per = c * h * w;
+                let group = n
+                    .div_ceil(dsml_core::parallel::default_threads().max(1))
+                    .max(1);
+                let (xa, ga, wa) = (
+                    std::sync::Arc::new(x.data.clone()),
+                    std::sync::Arc::new(g.data.clone()),
+                    std::sync::Arc::new(wmt),
+                );
+                let starts: Vec<usize> = (0..n).step_by(group).collect();
+                let parts = dsml_core::parallel::pool_map(starts, move |b0| {
+                    let b1 = (b0 + group).min(n);
+                    let mut gx_blk = vec![0.0f32; (b1 - b0) * per];
+                    let mut dws = Vec::with_capacity(b1 - b0);
+                    for (b, gxs) in (b0..b1).zip(gx_blk.chunks_mut(per)) {
+                        let cols = geom.im2col(&xa[b * per..(b + 1) * per]);
+                        let gb = Tensor {
+                            shape: vec![o, oh * ow],
+                            data: ga[b * o * oh * ow..(b + 1) * o * oh * ow].to_vec(),
+                        };
+                        dws.push(gb.matmul(&cols.t().expect("t")).expect("mm").data);
+                        geom.col2im(&wa.matmul(&gb).expect("mm").data, gxs);
+                    }
+                    (gx_blk, dws)
+                });
+                for ((gx_blk, dws), dst) in parts.into_iter().zip(gx.data.chunks_mut(group * per)) {
+                    dst.copy_from_slice(&gx_blk);
+                    for dw in &dws {
+                        gw.data.iter_mut().zip(dw).for_each(|(a, b)| *a += b);
+                    }
                 }
                 vec![gx, gw]
             }),
@@ -812,6 +941,25 @@ mod tests {
                 g.data[i]
             );
         }
+    }
+    #[test]
+    fn spmm_matches_dense_and_gradient() {
+        let dense = [0.5, 0.0, 2.0, 0.0, 0.0, -1.0, 0.0, 0.0, 3.0, 0.25, 0.0, 1.5];
+        let a = std::sync::Arc::new(CsrF32::from_dense(3, 4, &dense));
+        assert_eq!(a.values.len(), 6);
+        let x = Tensor::randn(&[4, 2], 1.0, &mut Rng::new(1));
+        let want = Tensor::new(&[3, 4], dense.to_vec())
+            .unwrap()
+            .matmul(&x)
+            .unwrap();
+        let tape = Tape::new();
+        let got = tape.leaf(x).spmm(&a).value();
+        assert!(got
+            .data
+            .iter()
+            .zip(&want.data)
+            .all(|(p, q)| (p - q).abs() < 1e-6));
+        check(&[4, 2], |v| v.spmm(&a));
     }
     #[test]
     fn gradients_match_finite_differences() {

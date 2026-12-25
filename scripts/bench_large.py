@@ -185,20 +185,29 @@ def python_worker(lib, name, kind, dirname, params, predict_rows, path):
 def run_job(cmd, timeout):
     """Run a job, polling its memory; return (result dict | None, peak MB, error)."""
     import psutil
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    ps = psutil.Process(proc.pid)
-    peak, start = 0, time.time()
-    while proc.poll() is None:
-        try:
-            mi = ps.memory_info()
-            peak = max(peak, getattr(mi, "peak_wset", 0) or mi.rss)
-        except psutil.Error:
-            pass
-        if time.time() - start > timeout:
-            proc.kill()
-            return None, peak / 2**20, f"timeout after {timeout}s"
-        time.sleep(0.05)
-    out, err = proc.communicate()
+    import tempfile
+    # output goes to temporary files, not pipes: a child that writes more than a pipe buffer
+    # (warnings, progress logs) would otherwise block until the timeout, because the pipes
+    # are only read after the child exits
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as fo, \
+            tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as fe:
+        proc = subprocess.Popen(cmd, stdout=fo, stderr=fe, text=True)
+        ps = psutil.Process(proc.pid)
+        peak, start = 0, time.time()
+        while proc.poll() is None:
+            try:
+                mi = ps.memory_info()
+                peak = max(peak, getattr(mi, "peak_wset", 0) or mi.rss)
+            except psutil.Error:
+                pass
+            if time.time() - start > timeout:
+                proc.kill()
+                proc.wait()
+                return None, peak / 2**20, f"timeout after {timeout}s"
+            time.sleep(0.05)
+        fo.seek(0)
+        fe.seek(0)
+        out, err = fo.read(), fe.read()
     if proc.returncode != 0:
         return None, peak / 2**20, (err.strip().splitlines() or ["failed"])[-1][:200]
     lines = [l for l in out.splitlines() if l.startswith("{")]

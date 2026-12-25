@@ -726,63 +726,86 @@ pub fn sgemm(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: usize
         }
     }
     let threads = parallel::default_threads().max(1);
-    let parallel = m * k * n > 2_000_000 && m > 2 * MR;
+    let parallel = m * k * n > 2_000_000 && m > 2 * MR && !parallel::in_worker();
     let mc = if parallel {
         m.div_ceil(threads).div_ceil(MR).clamp(1, MC / MR) * MR
     } else {
         MC
     };
-    let block = |bi: usize, oblk: &mut [f32]| {
-        let r0 = bi * mc;
-        let rows = oblk.len() / n;
-        let panels = rows.div_ceil(MR);
-        let mut ap = vec![0.0f32; panels * MR * KC.min(k)];
-        let mut tile = [0.0f32; MR * NR];
-        for p0 in (0..k).step_by(KC) {
-            let kc = (k - p0).min(KC);
-            for q in 0..panels {
-                let qr = (rows - q * MR).min(MR);
-                let dst = &mut ap[q * kc * MR..(q + 1) * kc * MR];
-                for r in 0..MR {
-                    if r < qr {
-                        let at = (r0 + q * MR + r) * k + p0;
-                        for (p, &v) in a[at..at + kc].iter().enumerate() {
-                            dst[p * MR + r] = v;
-                        }
-                    } else {
-                        for p in 0..kc {
-                            dst[p * MR + r] = 0.0;
-                        }
+    if parallel {
+        // row blocks run on the process-wide pool: A is shared through an Arc, each job
+        // updates its own copy of its output block, which is copied back (bit-identical to
+        // the sequential loop, without starting threads for every product)
+        let a = std::sync::Arc::new(a[..m * k].to_vec());
+        let bp = std::sync::Arc::new(bp);
+        let blocks: Vec<(usize, Vec<f32>)> =
+            out.chunks(mc * n).map(|c| c.to_vec()).enumerate().collect();
+        let done = parallel::pool_map(blocks, move |(bi, mut oblk)| {
+            sgemm_block(&a, &bp, k, n, strips, bi * mc, &mut oblk);
+            oblk
+        });
+        for (dst, src) in out.chunks_mut(mc * n).zip(done) {
+            dst.copy_from_slice(&src);
+        }
+    } else {
+        for (bi, oblk) in out.chunks_mut(mc * n).enumerate() {
+            sgemm_block(a, &bp, k, n, strips, bi * mc, oblk);
+        }
+    }
+}
+
+/// One row block of [`sgemm`]: `oblk += A[r0.., :] · B` with `B` packed into 16-column strips.
+fn sgemm_block(
+    a: &[f32],
+    bp: &[f32],
+    k: usize,
+    n: usize,
+    strips: usize,
+    r0: usize,
+    oblk: &mut [f32],
+) {
+    use simd::{MR, NR_F32 as NR};
+    let rows = oblk.len() / n;
+    let panels = rows.div_ceil(MR);
+    let mut ap = vec![0.0f32; panels * MR * KC.min(k)];
+    let mut tile = [0.0f32; MR * NR];
+    for p0 in (0..k).step_by(KC) {
+        let kc = (k - p0).min(KC);
+        for q in 0..panels {
+            let qr = (rows - q * MR).min(MR);
+            let dst = &mut ap[q * kc * MR..(q + 1) * kc * MR];
+            for r in 0..MR {
+                if r < qr {
+                    let at = (r0 + q * MR + r) * k + p0;
+                    for (p, &v) in a[at..at + kc].iter().enumerate() {
+                        dst[p * MR + r] = v;
                     }
-                }
-            }
-            for s in 0..strips {
-                let j0 = s * NR;
-                let w = (n - j0).min(NR);
-                let panel = &bp[(s * k + p0) * NR..(s * k + p0 + kc) * NR];
-                for q in 0..panels {
-                    let qr = (rows - q * MR).min(MR);
-                    let apanel = &ap[q * kc * MR..(q + 1) * kc * MR];
-                    if qr == MR && w == NR {
-                        simd::kernel_6x16_f32(kc, apanel, panel, &mut oblk[q * MR * n + j0..], n);
-                    } else {
-                        tile.fill(0.0);
-                        simd::kernel_6x16_f32(kc, apanel, panel, &mut tile, NR);
-                        for r in 0..qr {
-                            for j in 0..w {
-                                oblk[(q * MR + r) * n + j0 + j] += tile[r * NR + j];
-                            }
-                        }
+                } else {
+                    for p in 0..kc {
+                        dst[p * MR + r] = 0.0;
                     }
                 }
             }
         }
-    };
-    if parallel {
-        parallel::par_chunks_mut(out, mc * n, block);
-    } else {
-        for (bi, oblk) in out.chunks_mut(mc * n).enumerate() {
-            block(bi, oblk);
+        for s in 0..strips {
+            let j0 = s * NR;
+            let w = (n - j0).min(NR);
+            let panel = &bp[(s * k + p0) * NR..(s * k + p0 + kc) * NR];
+            for q in 0..panels {
+                let qr = (rows - q * MR).min(MR);
+                let apanel = &ap[q * kc * MR..(q + 1) * kc * MR];
+                if qr == MR && w == NR {
+                    simd::kernel_6x16_f32(kc, apanel, panel, &mut oblk[q * MR * n + j0..], n);
+                } else {
+                    tile.fill(0.0);
+                    simd::kernel_6x16_f32(kc, apanel, panel, &mut tile, NR);
+                    for r in 0..qr {
+                        for j in 0..w {
+                            oblk[(q * MR + r) * n + j0 + j] += tile[r * NR + j];
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -22,19 +22,25 @@ pub struct Bm25 {
     lens: Vec<f64>,
     avgdl: f64,
     df: HashMap<String, f64>,
+    /// Inverted index `term → [(doc, term frequency)]`, built on first search (not saved).
+    #[state(skip)]
+    postings: std::sync::OnceLock<HashMap<String, Vec<(usize, f64)>>>,
 }
 impl Bm25 {
     pub fn new(corpus: &[String]) -> Self {
-        let docs: Vec<HashMap<String, f64>> = corpus
-            .iter()
-            .map(|d| {
-                let mut m = HashMap::new();
-                for t in analyze(d) {
-                    *m.entry(t).or_insert(0.0) += 1.0;
-                }
-                m
-            })
-            .collect();
+        // analysing (stop words, stemming) dominates: documents are independent
+        let threads = if corpus.len() >= 1000 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        let docs: Vec<HashMap<String, f64>> = dsml_core::parallel::par_map(corpus, threads, |d| {
+            let mut m = HashMap::new();
+            for t in analyze(d) {
+                *m.entry(t).or_insert(0.0) += 1.0;
+            }
+            m
+        });
         let lens: Vec<f64> = docs.iter().map(|m| m.values().sum()).collect();
         let avgdl = lens.iter().sum::<f64>() / lens.len().max(1) as f64;
         let mut df = HashMap::new();
@@ -50,6 +56,7 @@ impl Bm25 {
             lens,
             avgdl,
             df,
+            postings: Default::default(),
         }
     }
     pub fn score(&self, query: &str, doc: usize) -> f64 {
@@ -70,10 +77,30 @@ impl Bm25 {
     }
     /// Top-k (doc index, score), best first.
     pub fn search(&self, query: &str, k: usize) -> Vec<(usize, f64)> {
-        let mut s: Vec<(usize, f64)> = (0..self.docs.len())
-            .map(|i| (i, self.score(query, i)))
-            .filter(|x| x.1 > 0.0)
-            .collect();
+        let postings = self.postings.get_or_init(|| {
+            let mut p: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
+            for (i, m) in self.docs.iter().enumerate() {
+                for (t, &f) in m {
+                    p.entry(t.clone()).or_default().push((i, f));
+                }
+            }
+            p
+        });
+        // only documents containing a query term score above 0; terms are added in query
+        // order, as `score` does, so the sums are identical
+        let n = self.docs.len() as f64;
+        let mut acc = vec![0.0f64; self.docs.len()];
+        for t in analyze(query) {
+            let (Some(list), Some(&df)) = (postings.get(&t), self.df.get(&t)) else {
+                continue;
+            };
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            for &(doc, f) in list {
+                acc[doc] += idf * f * (self.k1 + 1.0)
+                    / (f + self.k1 * (1.0 - self.b + self.b * self.lens[doc] / self.avgdl));
+            }
+        }
+        let mut s: Vec<(usize, f64)> = acc.into_iter().enumerate().filter(|x| x.1 > 0.0).collect();
         s.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite"));
         s.truncate(k);
         s
@@ -146,6 +173,19 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!(r.iter().all(|(i, _)| *i == 1 || *i == 2));
         assert!(idx.search("rust programs", 1)[0].0 == 0);
+        // the inverted index gives exactly the brute-force scores, repeated terms included
+        for q in [
+            "learning machines learning",
+            "the cat programming data",
+            "zebra",
+        ] {
+            let mut want: Vec<(usize, f64)> = (0..corpus.len())
+                .map(|i| (i, idx.score(q, i)))
+                .filter(|x| x.1 > 0.0)
+                .collect();
+            want.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            assert_eq!(idx.search(q, 10), want);
+        }
         assert_eq!(levenshtein("kitten", "sitting"), 3);
         assert!((jaccard("a b c", "b c d") - 0.5).abs() < 1e-12);
         assert!(cosine_text("red apple", "red apple") > 0.999);

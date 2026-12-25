@@ -4,7 +4,10 @@
 
 use crate::common::*;
 use dsml_core::{DsmlError, Estimator, Matrix, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// Kernel rows at least this long are computed on all cores.
+const PAR_ROW_MIN: usize = 4096;
 
 /// Kernel specification.
 #[derive(Clone, Debug, PartialEq, dsml_derive::State)]
@@ -50,22 +53,35 @@ struct QMatrix<'a> {
     kernel: &'a Kernel,
     cache: HashMap<usize, Vec<f64>>,
     cache_cap: usize,
-    order: Vec<usize>,
+    order: VecDeque<usize>,
 }
 impl<'a> QMatrix<'a> {
     fn row(&mut self, i: usize) -> &[f64] {
         if !self.cache.contains_key(&i) {
             if self.cache.len() >= self.cache_cap {
-                let old = self.order.remove(0);
-                self.cache.remove(&old);
+                if let Some(old) = self.order.pop_front() {
+                    self.cache.remove(&old);
+                }
             }
             let n = self.y.len();
-            let xi = self.x.row(i % self.l).to_vec();
-            let row: Vec<f64> = (0..n)
-                .map(|t| self.y[i] * self.y[t] * self.kernel.eval(&xi, self.x.row(t % self.l)))
-                .collect();
+            let (x, l, y, kernel) = (self.x, self.l, self.y, self.kernel);
+            let xi = x.row(i % l);
+            let yi = y[i];
+            let fill = |start: usize, out: &mut [f64]| {
+                for (k, v) in out.iter_mut().enumerate() {
+                    let t = start + k;
+                    *v = yi * y[t] * kernel.eval(xi, x.row(t % l));
+                }
+            };
+            let mut row = vec![0.0; n];
+            if n >= PAR_ROW_MIN {
+                let chunk = n.div_ceil(dsml_core::parallel::default_threads().max(1));
+                dsml_core::parallel::par_chunks_mut(&mut row, chunk, |c, out| fill(c * chunk, out));
+            } else {
+                fill(0, &mut row);
+            }
             self.cache.insert(i, row);
-            self.order.push(i);
+            self.order.push_back(i);
         }
         &self.cache[&i]
     }
@@ -95,7 +111,7 @@ fn smo(
         kernel,
         cache: HashMap::new(),
         cache_cap,
-        order: vec![],
+        order: VecDeque::new(),
     };
     let mut g = p.to_vec();
     for i in 0..n {

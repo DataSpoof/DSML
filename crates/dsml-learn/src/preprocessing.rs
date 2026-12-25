@@ -266,18 +266,19 @@ impl Transformer for RobustScaler {
     }
     fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
         dsml_core::validation::check_finite(x, "X")?;
-        self.center_ = (0..x.ncols()).map(|j| stats::median(&x.col(j))).collect();
-        self.scale_ = (0..x.ncols())
-            .map(|j| {
-                let c = x.col(j);
-                let s = stats::quantile(&c, self.q_high) - stats::quantile(&c, self.q_low);
-                if s > 0.0 {
-                    s
-                } else {
-                    1.0
-                }
-            })
-            .collect();
+        // one sort per column (columns in parallel) serves all three quantiles
+        let threads = dsml_core::parallel::default_threads();
+        let (q_low, q_high) = (self.q_low, self.q_high);
+        let per_col = dsml_core::parallel::par_range(x.ncols(), threads, |j| {
+            let c = stats::sorted(&x.col(j));
+            let s = stats::quantile_sorted(&c, q_high) - stats::quantile_sorted(&c, q_low);
+            (
+                stats::quantile_sorted(&c, 0.5),
+                if s > 0.0 { s } else { 1.0 },
+            )
+        });
+        self.center_ = per_col.iter().map(|p| p.0).collect();
+        self.scale_ = per_col.iter().map(|p| p.1).collect();
         self.n_features = Some(x.ncols());
         Ok(())
     }
@@ -1033,12 +1034,12 @@ impl Transformer for PowerTransformer {
                 "Box-Cox requires strictly positive data; use method='yeo-johnson'",
             ));
         }
-        self.lambdas_ = (0..x.ncols())
-            .map(|j| {
-                let c = x.col(j);
-                dsml_numerical::optimize::golden_section(|l| -self.loglik(&c, l), -3.0, 5.0, 1e-6)
-            })
-            .collect();
+        // each column's λ search is independent: run them on all cores
+        let threads = dsml_core::parallel::default_threads();
+        self.lambdas_ = dsml_core::parallel::par_range(x.ncols(), threads, |j| {
+            let c = x.col(j);
+            dsml_numerical::optimize::golden_section(|l| -self.loglik(&c, l), -3.0, 5.0, 1e-6)
+        });
         self.n_features = Some(x.ncols());
         if self.standardize {
             let t = Matrix::from_fn(x.nrows(), x.ncols(), |r, c| {
@@ -1281,8 +1282,9 @@ impl Transformer for KBinsDiscretizer {
                 let (lo, hi) = (stats::min(&c), stats::max(&c));
                 Ok(match self.strategy.as_str() {
                     "quantile" => {
+                        let sorted = stats::sorted(&c);
                         let mut e: Vec<f64> = (1..k)
-                            .map(|i| stats::quantile(&c, i as f64 / k as f64))
+                            .map(|i| stats::quantile_sorted(&sorted, i as f64 / k as f64))
                             .collect();
                         e.dedup();
                         e

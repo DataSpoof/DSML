@@ -13,5 +13,5 @@
 pub mod autograd;
 pub mod tensor;
 
-pub use autograd::{Grads, Tape, Var};
+pub use autograd::{CsrF32, Grads, Tape, Var};
 pub use tensor::Tensor;

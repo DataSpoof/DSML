@@ -34,10 +34,32 @@ impl GaussianProcessRegressor {
         let d: f64 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
         self.signal_var * (-0.5 * d / (ls * ls)).exp()
     }
-    fn fit_ls(&self, x: &Matrix, yc: &[f64], ls: f64) -> Result<(Matrix, Vec<f64>, f64)> {
+    /// Pairwise squared distances `n × n`, rows in parallel.
+    fn sq_dists(x: &Matrix) -> Vec<f64> {
         let n = x.nrows();
+        let threads = if n * n * x.ncols() >= 1 << 18 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        dsml_core::parallel::par_range(n, threads, |i| {
+            (0..n)
+                .map(|j| {
+                    x.row(i)
+                        .iter()
+                        .zip(x.row(j))
+                        .map(|(a, b)| (a - b).powi(2))
+                        .sum::<f64>()
+                })
+                .collect::<Vec<f64>>()
+        })
+        .concat()
+    }
+    fn fit_ls(&self, d2: &[f64], yc: &[f64], ls: f64) -> Result<(Matrix, Vec<f64>, f64)> {
+        let n = yc.len();
         let kmat = Matrix::from_fn(n, n, |i, j| {
-            self.k(x.row(i), x.row(j), ls) + if i == j { self.noise + 1e-10 } else { 0.0 }
+            self.signal_var * (-0.5 * d2[i * n + j] / (ls * ls)).exp()
+                + if i == j { self.noise + 1e-10 } else { 0.0 }
         });
         let l = linalg::cholesky(&kmat)?;
         let alpha = linalg::cholesky_solve(&l, yc);
@@ -52,25 +74,29 @@ impl GaussianProcessRegressor {
             (Some(a), Some(b)) => (a, b),
             _ => return Err(DsmlError::not_fitted("GaussianProcessRegressor")),
         };
-        let mut mu = vec![];
-        let mut sd = vec![];
-        for r in 0..x.nrows() {
+        // test points are independent: rows in parallel; v = L⁻¹ k by forward substitution
+        let threads = if x.nrows() * xt.nrows() * xt.nrows() >= 1 << 20 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        let out = dsml_core::parallel::par_range(x.nrows(), threads, |r| {
             let ks: Vec<f64> = (0..xt.nrows())
                 .map(|i| self.k(x.row(r), xt.row(i), self.length_scale))
                 .collect();
-            mu.push(self.y_mean + ks.iter().zip(&self.alpha_).map(|(a, b)| a * b).sum::<f64>());
+            let mu = self.y_mean + ks.iter().zip(&self.alpha_).map(|(a, b)| a * b).sum::<f64>();
             let n = ks.len();
             let mut v = vec![0.0; n];
             for i in 0..n {
-                v[i] = (ks[i] - (0..i).map(|j| l.get(i, j) * v[j]).sum::<f64>()) / l.get(i, i);
+                let row = l.row(i);
+                v[i] = (ks[i] - dsml_core::simd::dot(&row[..i], &v[..i])) / row[i];
             }
-            sd.push(
-                (self.signal_var - v.iter().map(|a| a * a).sum::<f64>())
-                    .max(1e-12)
-                    .sqrt(),
-            );
-        }
-        Ok((mu, sd))
+            let sd = (self.signal_var - v.iter().map(|a| a * a).sum::<f64>())
+                .max(1e-12)
+                .sqrt();
+            (mu, sd)
+        });
+        Ok(out.into_iter().unzip())
     }
 }
 impl Estimator for GaussianProcessRegressor {
@@ -91,16 +117,30 @@ impl Estimator for GaussianProcessRegressor {
         } else {
             vec![self.length_scale]
         };
-        let mut best: Option<(f64, Matrix, Vec<f64>, f64)> = None;
-        for ls in cands {
-            if let Ok((l, a, lml)) = self.fit_ls(x, &yc, ls) {
-                if best.as_ref().map(|b| lml > b.3).unwrap_or(true) {
-                    best = Some((ls, l, a, lml));
+        let d2 = Self::sq_dists(x);
+        // candidates are independent: score them in parallel, keeping only the likelihood
+        // (the factor of the winner is recomputed below, so memory stays at one factor per
+        // thread); the first best candidate wins, as in a sequential scan
+        // each running candidate holds a kernel matrix and its factor (16·n² bytes): stay
+        // within about 2 GB of them
+        let per_task = 16 * x.nrows() * x.nrows();
+        let threads = dsml_core::parallel::default_threads()
+            .min((2usize << 30) / per_task.max(1))
+            .max(1);
+        let scores = dsml_core::parallel::par_map(&cands, threads, |&ls| {
+            self.fit_ls(&d2, &yc, ls).ok().map(|r| r.2)
+        });
+        let mut best: Option<(f64, f64)> = None;
+        for (&ls, lml) in cands.iter().zip(scores) {
+            if let Some(lml) = lml {
+                if best.map(|b| lml > b.1).unwrap_or(true) {
+                    best = Some((ls, lml));
                 }
             }
         }
-        let (ls, l, a, lml) =
+        let (ls, _) =
             best.ok_or_else(|| DsmlError::numerical("kernel matrix not positive definite"))?;
+        let (l, a, lml) = self.fit_ls(&d2, &yc, ls)?;
         self.length_scale = ls;
         self.l_ = Some(l);
         self.alpha_ = a;

@@ -5,6 +5,74 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (benchmarks of the other domains)
+* `scripts/bench_domains.py` and the `bench_domains` example (crate `dsml`) benchmark 104 workloads
+  outside classical machine learning against the specialist library for each: PyTorch (deep
+  learning, attention), statsmodels (time series), scikit-image and torchvision (vision), gensim,
+  rank_bm25 and Hugging Face tokenizers (NLP), FAISS (vector search), librosa and SciPy (audio),
+  networkx (graphs), gymnasium and Stable-Baselines3 (RL), hmmlearn, scikit-learn and NumPy/SciPy
+  (probabilistic and numerical), Optuna (AutoML), MAPIE and scikit-learn (meta-estimators, text
+  vectorizers, metrics). Results are in BENCHMARKS.md and ALGORITHMS.md.
+* `dsml_tensor::CsrF32` and `Var::spmm`: sparse × dense products with gradients (used by `Gcn`).
+* `VectorStore::search_batch` (blocked matrix-product scoring for many queries) and
+  `Bpe::encode_batch`.
+* `Word2Vec::workers` (Hogwild training on several threads; 0 or 1 keeps the deterministic
+  sequential path) and `Word2Vec::sample` (frequent-word subsampling). Older models load with both
+  at 0, which is the previous behaviour.
+* `dsml_core::parallel::pool_map`: a process-wide pool of worker threads for short parallel steps
+  that repeat many times, and `in_worker` / `mark_worker`, so nested parallel code runs inline
+  instead of oversubscribing the machine.
+
+### Changed (performance found while benchmarking the other domains)
+* `Bpe::train` keeps pair counts incrementally with a lazy max-heap (the merges are identical);
+  `encode` caches merge ranks. Training on the benchmark corpus: 48 s → 0.25 s.
+* `WordPiece::train` tokenises each distinct word once; `BM25` scores through an inverted index;
+  `CountVectorizer` and `TfidfVectorizer` analyse documents once, in parallel.
+* Tensors: broadcasts of biases, per-row and per-channel values need no index map; `permute`
+  transposes in tiles; small batched products and `conv2d` (forward and backward) run per sample
+  on the worker pool; `sgemm` row blocks run on the pool instead of starting threads for every
+  product. Benchmark training times: CNN 45 s → 8.4 s, Transformer 202 s → 54 s, GPT 443 s → 122 s.
+* `flash_attention` is parallel over query blocks.
+* `linalg`: LU, Cholesky and their solves use SIMD rows and parallel updates; tall `svd` is
+  QR-first, and the Jacobi rotations work on contiguous rows.
+* `GaussianProcessRegressor` computes squared distances once and scores length-scale candidates
+  in parallel; `predict_dist` is row-parallel. HMM Viterbi works on precomputed log tables.
+* `gaussian_blur` is separable and row-parallel; `power_spectrogram` is parallel over frames;
+  `lowpass` filters blocks in parallel. `LogisticRegression` skips zero entries of sparse-looking
+  dense input.
+* `scripts/bench_large.py`: worker output goes to temporary files instead of pipes, so a worker that
+  writes a lot to stderr (warning floods) can no longer deadlock the driver.
+
+### Added (benchmarks of the remaining classical algorithms)
+* `scripts/bench_algos.py` and the `bench_algos` example benchmark 68 `dsml-learn` algorithms against
+  scikit-learn, each in its own process, with fit time, peak memory, score and background CPU load.
+  Results are in BENCHMARKS.md and ALGORITHMS.md.
+* `dsml_numerical::linalg::eigh_largest_psd` (top-k eigenpairs by block subspace iteration) and
+  `eigh_largest_psd_approx` (dominant eigenspace, stopped on Ritz values).
+* `Rng::weighted_indices`: many weighted draws in O((n + k) log n).
+* `SGDRegressor` / `SGDClassifier`: `tol` and `n_iter_no_change` early stopping (scikit-learn
+  defaults); `AffinityPropagation::convergence_iter` (default 15). Models saved before these fields
+  existed load with them at 0, which turns early stopping off, as before.
+
+### Changed (performance and quality found while benchmarking)
+* `eigh` is Householder tridiagonalisation plus implicit QL instead of cyclic Jacobi (KernelPCA at
+  1,000 rows: over 300 s → under 0.3 s). It rejects NaN/inf input and reports non-convergence.
+* `qr` works on contiguous columns with SIMD and parallel reflectors (TruncatedSVD 68 s → 4.8 s).
+* `AgglomerativeClustering` uses the nearest-neighbour chain on condensed distances: O(n²) time
+  instead of O(n³), with a resource error above 30,000 rows.
+* `SpectralClustering` and `KernelPCA` compute only the eigenpairs they need, with parallel affinity
+  and kernel matrices.
+* `NMF` uses HALS coordinate descent with scikit-learn's stopping rule (`max_iter` 200, `tol` 1e-4)
+  instead of multiplicative updates.
+* `AdaBoost*` base trees share one binned matrix and use histogram splits; the regressor's bootstrap
+  no longer costs O(n²).
+* k-means++ seeding (KMeans, GaussianMixture, …) is the greedy variant: best of 2 + ⌊ln k⌋
+  candidates. GaussianMixture ARI on the benchmark blobs: 0.787 → 0.963.
+* Parallel: SVM kernel rows, t-SNE affinities and gradient, FastICA, the GLM objective,
+  `AffinityPropagation`, `RobustScaler`, `PowerTransformer`. `RobustScaler` and `KBinsDiscretizer`
+  sort each column once. `Birch` keeps its centroids in one array. Random splits (`ExtraTrees*`)
+  compute both sides' statistics in one pass.
+
 ### Added (boosting features and AutoML)
 * **Native categorical splits** in `HistGradientBoosting*` (`categorical_features`): one bin per
   category and splits on category subsets ordered by gradient statistics, as in LightGBM and
