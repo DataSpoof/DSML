@@ -59,10 +59,12 @@ println!("consistent hashing: removing node-b moves {moved} of 8 keys; {on_b} ke
     md("""## 2. Federated learning
 Ten clients each hold a skewed slice of the data. `fed_avg` trains locally and averages the
 updates. The second run adds differential privacy (clipping plus Gaussian noise) and secure
-aggregation (pairwise masks that cancel, so the server only sees the sum)."""),
+aggregation: every client hides its update behind random masks that cancel in the sum, so the
+server learns the sum only, even if some clients drop out."""),
     rs(DATA + r'''
 use dsml::core::Rng;
-use dsml::distributed::federated::{fed_avg, Client, FedConfig, pairwise_masks};
+use dsml::distributed::federated::{fed_avg, Client, FedConfig};
+use dsml::distributed::secagg;
 
 struct LinClient { x: Vec<Vec<f64>>, y: Vec<f64> }
 impl Client for LinClient {
@@ -83,21 +85,19 @@ order.sort_by(|&a, &b| x[a][0].total_cmp(&x[b][0]));
 let make = || order.chunks(200).map(|c| LinClient { x: c.iter().map(|&i| x[i].clone()).collect(), y: c.iter().map(|&i| y[i]).collect() }).collect::<Vec<_>>();
 let base = FedConfig { rounds: 40, clients_per_round: 5, local_epochs: 2, lr: 0.05, ..Default::default() };
 let (w, hist) = fed_avg(&mut make(), vec![0.0; 3], &base)?;
-println!("FedAvg:                      w = {:?}, last round loss {:.4}", w.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(), hist.last().unwrap());
+println!("FedAvg:                      w = {:?}, last update size {:.4}", w.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(), hist.last().unwrap());
 let private = FedConfig { clip_norm: Some(1.0), noise_multiplier: 0.5, secure_aggregation: true, ..base.clone() };
 let (wp, hp) = fed_avg(&mut make(), vec![0.0; 3], &private)?;
-println!("FedAvg + DP + secure agg.:   w = {:?}, last round loss {:.4}", wp.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(), hp.last().unwrap());
+println!("FedAvg + DP + secure agg.:   w = {:?}, last update size {:.4}", wp.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(), hp.last().unwrap());
 println!("true w = {:?}", w_true);
-let masks = pairwise_masks(3, 4, 7);
-let total: Vec<f64> = (0..4).map(|j| masks.iter().map(|m| m[j]).sum()).collect();
-println!("secure-aggregation masks for 3 clients: client 0 sends noise like {:?}, but the masks sum to {:?}",
-         masks[0].iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(), total.iter().map(|v| v.abs().round()).collect::<Vec<_>>());
+let secret = [vec![1.0, 10.0], vec![2.0, 20.0], vec![3.0, 30.0]];
+println!("secure aggregation of three secret vectors: the server learns {:?}", secagg::simulate(b"demo round", &secret)?);
 nb::emit("fed", &hist);
 nb::emit("fed_dp", &hp);
 '''),
     py(r'''
 plt.plot(rs["fed"], label="FedAvg"); plt.plot(rs["fed_dp"], label="FedAvg + DP + secure aggregation")
-plt.yscale("log"); plt.xlabel("round"); plt.ylabel("loss"); plt.legend(); plt.show()
+plt.yscale("log"); plt.xlabel("round"); plt.ylabel("average size of a client's update"); plt.legend(); plt.show()
 '''),
     md("""## 3. A multi-process, authenticated TCP ring
 `dsml-ring-worker` is one rank of a TCP ring all-reduce. Every connection is authenticated and

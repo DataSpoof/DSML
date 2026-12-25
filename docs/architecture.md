@@ -55,8 +55,8 @@ Every domain crate builds on `dsml-tensor`/`dsml-deep` (neural parts) and `dsml-
 * `dsml-optimization` covers int8/int4 quantisation, f16/bf16, pruning, distillation and an expression-fusion compiler.
 * `dsml-distributed` covers ring all-reduce, data-parallel SGD, a parameter server, FedAvg with DP and secure
   aggregation, consistent hashing and a retrying scheduler. These run in-process on threads. `net` runs the
-  ring collectives across processes over TCP with HMAC-SHA256 mutual authentication and per-frame
-  integrity (not encryption).
+  ring collectives across processes over TCP with mutual authentication and ChaCha20-Poly1305 encrypted
+  frames. `robust` averages updates of untrusted clients, `secagg` hides them from the server.
 * `dsml` re-exports everything and adds:
   * the unified registry;
   * ONNX export (`dsml::onnx`);
@@ -89,8 +89,8 @@ The Rust `dsml::backend::MLBackend` trait and the Python `MLBackend` ABC have th
 * Model files are declarative data, never code. Loading validates shapes, structure and limits; for example,
   tree child pointers must point forward, which rules out cyclic trees.
 * All parsers enforce size limits and return errors on malformed input: CSV, JSON, YAML, WAV, PNM, DSMF and safetensors.
-* HMAC-SHA256 detached signatures are available for artifacts, with `load_verified` on load.
+* Artifacts can be signed (Ed25519, hybrid ML-DSA-65, HMAC-SHA256) and encrypted, with `load_verified` on load.
 * LLM inputs go through guardrails: prompt-injection heuristics, PII redaction and ChatML control-token neutralisation.
-  RAG retrieval drops documents that look like injection attempts.
+  RAG retrieval drops documents that look like injection attempts or that the user may not read; `ToolGate` decides every tool call.
 
 See [SECURITY.md](../SECURITY.md) for the threat model and reporting process.

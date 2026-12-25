@@ -152,7 +152,6 @@ println!("sha256('abc') = {}", sha256_hex(b"abc"));
 '''),
     md("## 5. Access control, rate limiting, privacy and the software bill of materials"),
     rs(r'''
-use dsml::core::Rng;
 use dsml::security::access::{AccessControl, Permission, Role, RateLimiter};
 use dsml::security::privacy::{dp_mean, PrivacyBudget, k_anonymity};
 use dsml::security::supply_chain::{parse_cargo_lock, sbom_json};
@@ -162,7 +161,7 @@ ac.add_role(Role::viewer());
 ac.add_role(Role::data_scientist());
 ac.add_principal("alice", "team-a", &["data_scientist"])?;
 ac.add_principal("victor", "team-a", &["viewer"])?;
-let key = ac.issue_api_key("alice", &mut Rng::new(0))?;
+let key = ac.issue_api_key("alice")?;
 println!("alice authenticates with her API key: {}", ac.authenticate("alice", &key).is_ok());
 println!("wrong key accepted: {}", ac.authenticate("alice", "not-the-key").is_ok());
 for (who, perm, tenant) in [("alice", Permission::TrainModel, "team-a"), ("victor", Permission::TrainModel, "team-a"), ("alice", Permission::Predict, "team-b")] {
@@ -173,7 +172,7 @@ println!("rate limiter (3 burst): {:?}", (0..5).map(|_| rl.check("client-1", 1.0
 
 let salaries: Vec<f64> = (0..1000).map(|i| 30_000.0 + (i % 50) as f64 * 1000.0).collect();
 let mut budget = PrivacyBudget::new(1.0);
-let m = dp_mean(&salaries, 0.0, 200_000.0, 0.5, &mut budget, &mut Rng::new(1))?;
+let m = dp_mean(&salaries, 0.0, 200_000.0, 0.5, &mut budget)?;
 println!("differentially private mean salary {m:.0} (true {:.0}); privacy budget left {:.2}", salaries.iter().sum::<f64>() / 1000.0, budget.remaining());
 let records: Vec<Vec<String>> = [["30-39", "1001*", "flu"], ["30-39", "1001*", "cold"], ["40-49", "1002*", "flu"], ["40-49", "1002*", "none"]]
     .iter().map(|r| r.iter().map(|s| s.to_string()).collect()).collect();

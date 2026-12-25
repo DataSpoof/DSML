@@ -5,6 +5,58 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+* **Fixed:** `AccessControl::issue_api_key` derived keys from a caller-supplied reproducible generator, so keys
+  could be predicted. Keys, tokens, nonces and privacy noise now come from `SecureRng`.
+* **Fixed:** secure-aggregation masks all came from one shared seed, which the server could use to remove them.
+  `secagg` now agrees on a key per pair of clients (signed X25519) and survives dropouts.
+* **Fixed:** differential-privacy noise was reproducible from a seed.
+* **Fixed:** an audit log could be rewritten completely by anyone able to write the file; checkpoints can
+  now be signed and anchored.
+* **Fixed:** `dsml-secrets` accepted `http://localhost.evil.com` as a local address.
+* **Fixed:** the inference server accepted requests with duplicate `Content-Length` headers and had no total
+  deadline per request; admin endpoints without authentication now answer only to the local machine.
+
+### Added (security)
+* Model files: encryption at rest (`envelope`, `fit --encrypt`, `dsml encrypt|decrypt`, `VaultKey`), releases with
+  rollback protection (`dsml release|accept-release`, `hub pull --state`), signed SLSA provenance
+  (`dsml provenance|verify-provenance`), and hybrid Ed25519 + ML-DSA-65 signatures.
+* `dsml-serve`: API keys with expiry, scopes, models and rate limits (`keys issue|revoke|list`, `--api-keys`,
+  `--rows-per-sec`), detection of model copying (`--watch-extraction`, `--block-extraction`), encrypted registries.
+* `dsml-deep`: `private` (DP-SGD with a Rényi accountant) and `adversarial` (FGSM, PGD, adversarial training,
+  backdoor search). `dsml_security::poison` finds suspicious training rows.
+* `dsml-distributed`: median, trimmed-mean, Krum and Multi-Krum averaging (`FedConfig::aggregator`).
+* `dsml-llm`: `tools::ToolGate`, `leak::LeakDetector`, `redteam`, and `retrieve_for` with per-document readers.
+* Integrations: `dsml-tls` (TLS and mutual TLS, `dsml-serve-tls`) and `dsml-sandbox` (Landlock, seccomp, Job Objects).
+* CI: actions pinned to commits, CodeQL, Dependabot, CODEOWNERS, Miri, advisory checks, ML-DSA against
+  OpenSSL, and a reproducible-build check.
+
+### Changed (breaking)
+* `issue_api_key(id)`, `laplace_mechanism`, `gaussian_mechanism`, `dp_mean`, `dp_count` and `dp_histogram` no longer
+  take a random generator. `pairwise_masks` is gone; use `secagg`. `FedConfig` has a new field.
+* `dsml-serve` rejects options it does not know instead of ignoring them.
+
+### Added (a notebook for every algorithm)
+* `examples/notebooks/`: 245 executed notebooks, one per algorithm, each on a small real dataset that
+  ships with the repository. `_gen/build.py` checks, executes and indexes them.
+* `GaussianMixture` supports the `tied` and `spherical` covariance types; unknown types are an error.
+
+### Fixed (found while writing those notebooks)
+* `ComplementNB` normalised its weights, which made every predicted probability equal to 1/k. It now
+  matches scikit-learn's default (`norm=False`).
+* `ks_2samp` returned p = 0 for identical samples, so `DriftMonitor` reported drift between a dataset
+  and itself. p-values of the t, chi-square, F and normal tests are now computed from the upper tail
+  and no longer round to exactly 0.
+* `HalvingGridSearchCV::cv_results_` holds every round instead of only the last one.
+* `counterfactual` no longer misses a successful change when another candidate was tried first.
+* `GaussianMixture` treated `tied` and `spherical` as `full`, and started from a single k-means run;
+  it now uses the best of 10 (1 above 20,000 rows).
+* `SamplerConfig::repetition_penalty` applies once per distinct token instead of once per occurrence,
+  which compounded in long texts.
+* `QWeight::pack` and `size_bytes` use exactly `bits` bits per weight; 2- and 3-bit weights took 4.
+  Codes packed by earlier versions at 2, 3, 5, 6 or 7 bits have a different layout.
+* `redact_pii` recognises unformatted national phone numbers such as `09071512433`.
+
 ### Added (benchmarks of the other domains)
 * `scripts/bench_domains.py` and the `bench_domains` example (crate `dsml`) benchmark 104 workloads
   outside classical machine learning against the specialist library for each: PyTorch (deep

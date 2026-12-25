@@ -53,6 +53,16 @@ impl ParamStore {
             }
         }
     }
+    /// Put every parameter on the tape as a constant: gradients flow through to the inputs only.
+    pub fn bind_frozen<'t>(&self, tape: &'t Tape) -> Bound<'t> {
+        Bound {
+            vars: self
+                .tensors
+                .iter()
+                .map(|t| tape.constant(t.clone()))
+                .collect(),
+        }
+    }
     /// Put every parameter on the tape as a leaf.
     pub fn bind<'t>(&self, tape: &'t Tape) -> Bound<'t> {
         Bound {

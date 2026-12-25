@@ -1,8 +1,14 @@
 //! Federated averaging (McMahan et al. 2017) with optional client-level differential privacy
-//! (clip + Gaussian noise, DP-FedAvg) and pairwise-mask secure aggregation (Bonawitz et al. 2017, simplified:
-//! no dropout recovery).
+//! (clip + Gaussian noise, DP-FedAvg), [secure aggregation](crate::secagg) and
+//! [robust aggregation](crate::robust) against malicious clients.
+//!
+//! This is a simulation in one process. In a deployment, run the steps of [`crate::secagg`] on the
+//! clients themselves.
 
+use crate::robust::Aggregator;
+use crate::secagg;
 use dsml_core::{DsmlError, Result, Rng};
+use dsml_security::{dpnoise, SecureRng};
 
 /// A federated client: trains locally from the global model and returns its new weights.
 pub trait Client: Send {
@@ -18,9 +24,13 @@ pub struct FedConfig {
     pub lr: f64,
     /// L2 clip on each client's model delta (None = no clipping).
     pub clip_norm: Option<f64>,
-    /// Gaussian noise multiplier σ (std = σ · clip / m); requires `clip_norm`.
+    /// Gaussian noise multiplier σ (std = σ · clip / m); requires `clip_norm`. The noise is
+    /// cryptographically secure, so runs with noise are not reproducible from `seed`.
     pub noise_multiplier: f64,
+    /// Hide the individual updates from the server; needs at least 2 clients per round.
     pub secure_aggregation: bool,
+    /// How updates are combined. Anything but the mean excludes `secure_aggregation`.
+    pub aggregator: Aggregator,
     pub seed: u64,
 }
 impl Default for FedConfig {
@@ -33,28 +43,19 @@ impl Default for FedConfig {
             clip_norm: None,
             noise_multiplier: 0.0,
             secure_aggregation: false,
+            aggregator: Aggregator::Mean,
             seed: 0,
         }
     }
 }
 
-/// Pairwise cancelling masks: client i adds Σ_{j>i} PRG(s_ij) − Σ_{j<i} PRG(s_ji).
-/// Their sum over all participating clients is exactly zero, so the server learns only the aggregate.
-pub fn pairwise_masks(n_clients: usize, dim: usize, round_seed: u64) -> Vec<Vec<f64>> {
-    let mut masks = vec![vec![0.0; dim]; n_clients];
-    for i in 0..n_clients {
-        for j in i + 1..n_clients {
-            let mut prg = Rng::new(
-                round_seed ^ ((i as u64) << 32 | j as u64).wrapping_mul(0x9E3779B97F4A7C15),
-            );
-            for d in 0..dim {
-                let m = prg.uniform(-1e3, 1e3);
-                masks[i][d] += m;
-                masks[j][d] -= m;
-            }
-        }
+impl<C: Client + ?Sized> Client for Box<C> {
+    fn n_samples(&self) -> usize {
+        (**self).n_samples()
     }
-    masks
+    fn local_train(&mut self, global: &[f64], epochs: usize, lr: f64, rng: &mut Rng) -> Vec<f64> {
+        (**self).local_train(global, epochs, lr, rng)
+    }
 }
 
 /// Run FedAvg; returns (global model, per-round mean client delta norm).
@@ -69,9 +70,18 @@ pub fn fed_avg<C: Client>(
     if cfg.noise_multiplier > 0.0 && cfg.clip_norm.is_none() {
         return Err(DsmlError::invalid("DP noise requires clip_norm"));
     }
+    if cfg.secure_aggregation && cfg.aggregator != Aggregator::Mean {
+        return Err(DsmlError::invalid(
+            "robust aggregation must see individual updates, which secure aggregation hides",
+        ));
+    }
+    if cfg.noise_multiplier > 0.0 && cfg.aggregator != Aggregator::Mean {
+        return Err(DsmlError::invalid(
+            "the privacy guarantee of the noise holds for the mean only",
+        ));
+    }
     let mut rng = Rng::new(cfg.seed);
     let mut global = init;
-    let dim = global.len();
     let mut norms = vec![];
     for round in 0..cfg.rounds {
         let k = cfg.clients_per_round.clamp(1, clients.len());
@@ -86,14 +96,9 @@ pub fn fed_avg<C: Client>(
                 .collect()
         };
         let wsum: f64 = weights.iter().sum();
-        let masks = if cfg.secure_aggregation {
-            pairwise_masks(k, dim, cfg.seed.wrapping_add(round as u64))
-        } else {
-            vec![vec![0.0; dim]; k]
-        };
-        let mut agg = vec![0.0; dim];
+        let mut updates = Vec::with_capacity(k);
         let mut norm_acc = 0.0;
-        for (slot, &c) in chosen.iter().enumerate() {
+        for &c in &chosen {
             let mut local_rng = rng.fork(round as u64 * 1_000_003 + c as u64);
             let w = clients[c].local_train(&global, cfg.local_epochs, cfg.lr, &mut local_rng);
             let mut delta: Vec<f64> = w.iter().zip(&global).map(|(a, b)| a - b).collect();
@@ -103,19 +108,24 @@ pub fn fed_avg<C: Client>(
                 let s = (cn / nrm.max(1e-12)).min(1.0);
                 delta.iter_mut().for_each(|v| *v *= s);
             }
-            // what the client actually uploads: weighted delta + mask (looks random to the server)
-            for d in 0..dim {
-                agg[d] += weights[slot] / wsum * delta[d] + masks[slot][d];
-            }
+            updates.push(delta);
         }
-        // masks cancel in the sum, leaving the weighted mean delta
-        for d in 0..dim {
-            let mut v = agg[d];
-            if let Some(cn) = cfg.clip_norm {
-                v += rng.gaussian(0.0, cfg.noise_multiplier * cn / k as f64);
+        let mut agg = if cfg.secure_aggregation {
+            for (u, w) in updates.iter_mut().zip(&weights) {
+                u.iter_mut().for_each(|v| *v *= w / wsum);
             }
-            global[d] += v;
+            let id = [cfg.seed.to_le_bytes(), (round as u64).to_le_bytes()].concat();
+            secagg::simulate(&id, &updates)?
+        } else {
+            cfg.aggregator.combine(&updates, &weights)?
+        };
+        if let (Some(clip), true) = (cfg.clip_norm, cfg.noise_multiplier > 0.0) {
+            // one client changes the mean by at most clip / k
+            let sensitivity = clip / k as f64;
+            let sigma = cfg.noise_multiplier * sensitivity;
+            dpnoise::gaussian_vec(&mut agg, sensitivity, sigma, &mut SecureRng::new())?;
         }
+        global.iter_mut().zip(&agg).for_each(|(g, a)| *g += a);
         norms.push(norm_acc / k as f64);
     }
     Ok((global, norms))
@@ -199,9 +209,48 @@ mod tests {
         };
         let (w3, _) = fed_avg(&mut clients(1), vec![0.0, 0.0], &dp).unwrap();
         assert!((w3[0] - 2.0).abs() < 0.3, "{w3:?}");
-        let m = pairwise_masks(4, 3, 9);
-        for d in 0..3 {
-            assert!(m.iter().map(|v| v[d]).sum::<f64>().abs() < 1e-9);
+    }
+
+    /// A client that pushes the model away as hard as it can.
+    struct Attacker;
+    impl Client for Attacker {
+        fn n_samples(&self) -> usize {
+            1_000_000
         }
+        fn local_train(&mut self, g: &[f64], _: usize, _: f64, _: &mut Rng) -> Vec<f64> {
+            g.iter().map(|v| v - 100.0).collect()
+        }
+    }
+    #[test]
+    fn robust_aggregation_and_invalid_combinations() {
+        let team = || -> Vec<Box<dyn Client>> {
+            let mut v: Vec<Box<dyn Client>> = vec![Box::new(Attacker)];
+            v.extend(
+                clients(1)
+                    .into_iter()
+                    .map(|c| Box::new(c) as Box<dyn Client>),
+            );
+            v
+        };
+        let cfg = |aggregator| FedConfig {
+            rounds: 60,
+            clients_per_round: 11,
+            local_epochs: 5,
+            lr: 0.05,
+            aggregator,
+            ..Default::default()
+        };
+        let error = |c: &FedConfig| {
+            let (w, _) = fed_avg(&mut team(), vec![0.0, 0.0], c).unwrap();
+            (w[0] - 2.0).abs() + (w[1] + 1.0).abs()
+        };
+        assert!(error(&cfg(Aggregator::Mean)) > 1000.0);
+        let e = error(&cfg(Aggregator::TrimmedMean { f: 1 }));
+        assert!(e < 0.2, "{e}");
+        let bad = FedConfig {
+            secure_aggregation: true,
+            ..cfg(Aggregator::Median)
+        };
+        assert!(fed_avg(&mut team(), vec![0.0, 0.0], &bad).is_err());
     }
 }

@@ -53,6 +53,48 @@ dsml-serve serve --root registry --model churn --split churn=3:90,4:10 --shadow 
 keep each caller on the same variant. `--shadow` scores every request with an extra version
 without returning its answers; agreement and latency appear in `/metrics`.
 
+### API keys
+
+One shared token cannot be limited or withdrawn for a single client. Issue keys instead:
+
+```bash
+dsml-serve keys issue  --file keys.json --owner billing --scope predict --model churn --days 90 --rows-per-sec 200
+dsml-serve keys list   --file keys.json
+dsml-serve keys revoke --file keys.json --id <id>
+dsml-serve serve --root registry --model churn --api-keys keys.json --watch-extraction 50000
+```
+
+* `keys issue` prints the key once; the file holds only its hash. A running server follows changes to
+  the file, so revoking needs no restart.
+* Scopes are `predict` (the default), `read` (model list, drift, metrics) and `admin` (reload, shutdown).
+* `--rows-per-sec` limits every client; a key can have its own limit. Clients over it get `429`.
+* `--watch-extraction ROWS` reports clients that ask about more than ROWS different rows per day, or
+  mostly about rows near the decision boundary, as model copiers do. `--block-extraction` also refuses them.
+
+### TLS and client certificates
+
+The core has no third-party code, so TLS is in the `dsml-tls` integration, which provides the same command
+line under another name:
+
+```bash
+cd integrations && cargo build --release -p dsml-tls
+target/release/dsml-serve-tls serve --root registry --model churn --host 0.0.0.0 --api-keys keys.json \
+    --tls-cert server.pem --tls-key server.key --tls-client-ca clients-ca.pem
+```
+
+`--tls-client-ca` is optional and requires every client to present a certificate. Renewed certificate files
+are picked up without a restart.
+
+### Encrypted registries
+
+```bash
+dsml keygen --kind encryption --out /secure/models.key
+export DSML_ENCRYPTION_KEY_FILE=/secure/models.key      # for `registry register` and for `serve`
+```
+
+Registered models and reference data are then stored encrypted. When you embed the server, pass
+`dsml_secrets::VaultKey` as `ServeConfig::model_keys`, and the wrapping key never leaves Vault.
+
 ### Single sign-on
 
 The `dsml-identity` integration crate validates OIDC access tokens (Okta, Entra ID, Google,
@@ -86,7 +128,20 @@ dsml-serve hub pull    --hub ./hub --name churn --public-key <hex> --out churn.d
 
 The hub directory can be copied anywhere: a bucket, a CDN or a USB drive. `pull` checks the
 Ed25519-signed index and the file hash before writing anything, so a mirror cannot substitute a
-model. Keep the seed in a secret manager (`dsml-secrets` reads it from Vault). Never commit it.
+model. Add `--state trusted.json` to also refuse a hub that is older than the last one you saw. Keep the seed in a secret manager (`dsml-secrets` reads it from Vault). Never commit it.
+
+Outside a hub, sign single releases and record how a model was made:
+
+```bash
+export DSML_ED25519_SEED_FILE=/secure/release.seed
+dsml release    --artifact model.dsmf --name churn --version 7 --min-version 5
+dsml provenance --artifact model.dsmf --materials train.csv --repository https://github.com/me/churn --commit <sha>
+# on the other side, with DSML_ED25519_PUBLIC set
+dsml accept-release    --artifact model.dsmf --name churn --state trusted.json   # refuses older versions
+dsml verify-provenance --artifact model.dsmf
+```
+
+`dsml keygen --kind hybrid` and `DSML_HYBRID=1` add a post-quantum ML-DSA-65 signature to each of these.
 
 ## 5. Documentation and audit evidence
 

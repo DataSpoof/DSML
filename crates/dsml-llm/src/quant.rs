@@ -93,16 +93,24 @@ impl QWeight {
         }
         Tensor::new(&[self.rows, self.cols], out).expect("shape")
     }
-    /// Codes packed little-end first: two per byte for ≤4 bits, otherwise one per byte.
+    /// Codes as one bit stream, low bits first, `bits` bits per code without padding between
+    /// codes; only the last byte may be partly empty.
     pub fn pack(&self) -> Vec<u8> {
-        if self.bits <= 4 {
-            self.codes
-                .chunks(2)
-                .map(|c| c[0] | (c.get(1).copied().unwrap_or(0) << 4))
-                .collect()
-        } else {
-            self.codes.clone()
+        let mut out = Vec::with_capacity((self.codes.len() * self.bits as usize).div_ceil(8));
+        let (mut buf, mut filled) = (0u16, 0u32);
+        for &c in &self.codes {
+            buf |= (c as u16) << filled;
+            filled += self.bits;
+            while filled >= 8 {
+                out.push(buf as u8);
+                buf >>= 8;
+                filled -= 8;
+            }
         }
+        if filled > 0 {
+            out.push(buf as u8);
+        }
+        out
     }
     /// Storage size in bytes of the packed codes plus f32 scales and zeros.
     pub fn size_bytes(&self) -> usize {
@@ -393,6 +401,31 @@ mod tests {
         x
     }
 
+    #[test]
+    fn packing_uses_exactly_the_configured_bits() {
+        let w = Tensor::new(&[16, 4], (0..64).map(|i| (i as f32 * 0.7).sin()).collect()).unwrap();
+        for bits in 2..=8u32 {
+            let q = quantize_rtn(
+                &w,
+                &QuantConfig {
+                    bits,
+                    group_size: 16,
+                },
+            )
+            .unwrap();
+            let packed = q.pack();
+            assert_eq!(packed.len(), (64 * bits as usize).div_ceil(8));
+            // reading the stream back gives the codes
+            for (i, &c) in q.codes.iter().enumerate() {
+                let mut v = 0u8;
+                for b in 0..bits as usize {
+                    let at = i * bits as usize + b;
+                    v |= ((packed[at / 8] >> (at % 8)) & 1) << b;
+                }
+                assert_eq!(v, c);
+            }
+        }
+    }
     #[test]
     fn rtn_roundtrip_and_packing() {
         let mut rng = Rng::new(1);

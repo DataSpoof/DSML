@@ -7,10 +7,9 @@
 #     serve --root /registry --model price --host 0.0.0.0 --token-env DSML_API_TOKEN
 #
 # The runtime image is distroless (no shell, no package manager) and runs as a non-root user.
-# For reproducible builds, pin both base images by digest (`image@sha256:...`) in your fork.
 
-ARG RUST_VERSION=1.83
-FROM rust:${RUST_VERSION}-slim-bookworm AS build
+# Both base images are pinned by digest; Dependabot proposes updates.
+FROM rust:1.83-slim-bookworm@sha256:540c902e99c384163b688bbd8b5b8520e94e7731b27f7bd0eaa56ae1960627ab AS build
 WORKDIR /src
 # No third-party crates: the build needs no network access after the base image is pulled.
 COPY Cargo.toml Cargo.lock ./
@@ -21,7 +20,7 @@ RUN cargo build --release --locked -p dsml-serve -p dsml --bins \
  && mkdir -p /out \
  && cp target/release/dsml-serve target/release/dsml /out/
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 LABEL org.opencontainers.image.title="dsml-serve" \
       org.opencontainers.image.description="DSML model server: REST inference, model registry, drift monitoring, A/B and shadow deployment" \
       org.opencontainers.image.source="https://github.com/DataSpoof/DSML" \

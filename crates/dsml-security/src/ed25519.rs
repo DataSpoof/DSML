@@ -519,41 +519,10 @@ fn scalar_is_canonical(s: &[u8; 32]) -> bool {
 
 // ---------------------------------------------------------------- public API
 
-/// Generate a fresh 32-byte secret seed.
-///
-/// `std` has no CSPRNG API, so entropy is gathered from:
-/// * the OS randomness behind `std::collections::hash_map::RandomState`;
-/// * `/dev/urandom` where it exists;
-/// * high-resolution time, the process id and stack addresses.
-///
-/// Everything is hashed with SHA-512. The result carries at least the 128 bits of OS entropy that
-/// seed `RandomState`, which matches Ed25519's 128-bit security level.
+/// Generate a fresh 32-byte secret seed from the operating system's randomness
+/// (see [`crate::rng::entropy`]).
 pub fn generate_seed() -> [u8; 32] {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = Sha512::new();
-    for i in 0..16u64 {
-        let mut x = std::collections::hash_map::RandomState::new().build_hasher();
-        x.write_u64(i);
-        h.update(&x.finish().to_le_bytes());
-    }
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let mut b = [0u8; 64];
-        if f.read_exact(&mut b).is_ok() {
-            h.update(&b);
-        }
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    h.update(&now.to_le_bytes());
-    h.update(&std::process::id().to_le_bytes());
-    let marker = 0u8;
-    h.update(&(&marker as *const u8 as usize).to_le_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&h.finalize()[..32]);
-    out
+    crate::rng::entropy()
 }
 
 fn expand_seed(seed: &[u8; 32]) -> [u8; 64] {

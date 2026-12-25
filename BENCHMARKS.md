@@ -630,9 +630,12 @@ codecs, where PyTorch, LAPACK, libjpeg, libpng and soxr are hand-tuned C, C++ or
   4 and takes the root mean square of the two directions, a factor of 4·√2 = 5.66 (0.2268 / 0.0401).
 * *HOG*: DSML always normalises overlapping 2×2-cell blocks (255² blocks × 36 = 2,340,900 values);
   the reference was called with `cells_per_block=(1, 1)` (256² × 9 = 589,824), so DSML did more work.
-* *Harris*: both keep 3×3 local maxima above 1% of the strongest response, yet the counts differ by
-  two orders of magnitude (54,845 vs 380). The cause is not yet identified; compare the corner
-  sets before relying on DSML's Harris detector for anything count-sensitive.
+* *Harris*: both keep 3×3 local maxima above 1% of the strongest response, but scikit-image treats
+  pixels outside the image as black. That creates false corners along the border, whose response is
+  14 times the strongest real one here, so the 1% threshold removes nearly all real corners (380 left).
+  DSML repeats the border pixels. With `mode="nearest"`, scikit-image finds 55,233 corners on this
+  image, and on four real photos every DSML corner is also a scikit-image corner (115 of 115, 340
+  of 341, 256 of 256, 36 of 36).
 * *WordPiece*: DSML adds every character and its `##` continuation form to the 5,000 BPE entries,
   giving 5,552.
 * *JPEG encode*: DSML writes 4:4:4 with the Annex K tables; Pillow subsamples chroma 4:2:0 by default,

@@ -1,24 +1,23 @@
 //! Privacy: differential-privacy mechanisms with a budget accountant, k-anonymity
 //! checks and membership-inference risk assessment.
 
-use dsml_core::{DsmlError, Result, Rng};
+use crate::dpnoise;
+use crate::rng::SecureRng;
+use dsml_core::{DsmlError, Result};
 use std::collections::HashMap;
 
-/// Laplace mechanism: value + Lap(sensitivity / ε).
-pub fn laplace_mechanism(value: f64, sensitivity: f64, epsilon: f64, rng: &mut Rng) -> f64 {
-    value + rng.laplace(sensitivity / epsilon)
+/// Laplace mechanism: `value` + Lap(sensitivity / ε), ε-differentially private.
+///
+/// The noise is cryptographically secure and sampled exactly; see [`crate::dpnoise`]. It cannot be
+/// seeded, because noise that can be reproduced can be removed.
+pub fn laplace_mechanism(value: f64, sensitivity: f64, epsilon: f64) -> Result<f64> {
+    dpnoise::laplace(value, sensitivity, epsilon, &mut SecureRng::new())
 }
 
-/// Gaussian mechanism for (ε, δ)-DP (classic calibration, ε < 1).
-pub fn gaussian_mechanism(
-    value: f64,
-    sensitivity: f64,
-    epsilon: f64,
-    delta: f64,
-    rng: &mut Rng,
-) -> f64 {
-    let sigma = sensitivity * (2.0 * (1.25 / delta).ln()).sqrt() / epsilon;
-    value + rng.gaussian(0.0, sigma)
+/// Gaussian mechanism: (ε, δ)-differentially private for every ε > 0.
+pub fn gaussian_mechanism(value: f64, sensitivity: f64, epsilon: f64, delta: f64) -> Result<f64> {
+    let sigma = dpnoise::gaussian_sigma(sensitivity, epsilon, delta)?;
+    dpnoise::gaussian(value, sensitivity, sigma, &mut SecureRng::new())
 }
 
 /// Tracks cumulative privacy loss (basic sequential composition).
@@ -36,6 +35,10 @@ impl PrivacyBudget {
         }
     }
     pub fn spend(&mut self, epsilon: f64) -> Result<()> {
+        // a negative or NaN request would otherwise refund the budget or disable the check
+        if !(epsilon > 0.0 && epsilon.is_finite()) {
+            return Err(DsmlError::invalid("epsilon must be positive and finite"));
+        }
         if self.spent + epsilon > self.total + 1e-12 {
             return Err(DsmlError::security(format!(
                 "privacy budget exhausted: spent {:.3} of {:.3}, requested {epsilon:.3}",
@@ -57,27 +60,26 @@ pub fn dp_mean(
     hi: f64,
     epsilon: f64,
     budget: &mut PrivacyBudget,
-    rng: &mut Rng,
 ) -> Result<f64> {
     if values.is_empty() {
         return Err(DsmlError::invalid("dp_mean of empty data"));
+    }
+    if !(lo < hi && lo.is_finite() && hi.is_finite()) || values.iter().any(|v| v.is_nan()) {
+        return Err(DsmlError::invalid(
+            "dp_mean needs finite bounds lo < hi and no missing values",
+        ));
     }
     budget.spend(epsilon)?;
     let n = values.len() as f64;
     let sum: f64 = values.iter().map(|v| v.clamp(lo, hi)).sum();
     // sensitivity of the mean with known n
-    Ok(laplace_mechanism(sum / n, (hi - lo) / n, epsilon, rng))
+    laplace_mechanism(sum / n, (hi - lo) / n, epsilon)
 }
 
 /// ε-DP count.
-pub fn dp_count(
-    count: usize,
-    epsilon: f64,
-    budget: &mut PrivacyBudget,
-    rng: &mut Rng,
-) -> Result<f64> {
+pub fn dp_count(count: usize, epsilon: f64, budget: &mut PrivacyBudget) -> Result<f64> {
     budget.spend(epsilon)?;
-    Ok(laplace_mechanism(count as f64, 1.0, epsilon, rng).max(0.0))
+    Ok(laplace_mechanism(count as f64, 1.0, epsilon)?.max(0.0))
 }
 
 /// ε-DP histogram (each record contributes to one bin → sensitivity 1).
@@ -85,13 +87,13 @@ pub fn dp_histogram(
     counts: &[usize],
     epsilon: f64,
     budget: &mut PrivacyBudget,
-    rng: &mut Rng,
 ) -> Result<Vec<f64>> {
     budget.spend(epsilon)?;
-    Ok(counts
+    let mut rng = SecureRng::new();
+    counts
         .iter()
-        .map(|&c| laplace_mechanism(c as f64, 1.0, epsilon, rng).max(0.0))
-        .collect())
+        .map(|&c| Ok(dpnoise::laplace(c as f64, 1.0, epsilon, &mut rng)?.max(0.0)))
+        .collect()
 }
 
 /// Smallest equivalence-class size over the quasi-identifier columns (k in k-anonymity).
@@ -133,16 +135,19 @@ mod tests {
     use super::*;
     #[test]
     fn dp_and_risk() {
-        let mut rng = Rng::new(5);
         let mut b = PrivacyBudget::new(1.0);
         let data: Vec<f64> = (0..10_000).map(|i| (i % 100) as f64).collect();
-        let m = dp_mean(&data, 0.0, 100.0, 0.5, &mut b, &mut rng).unwrap();
+        let m = dp_mean(&data, 0.0, 100.0, 0.5, &mut b).unwrap();
         assert!((m - 49.5).abs() < 1.0);
-        assert!(
-            dp_count(10, 0.6, &mut b, &mut rng).is_err(),
-            "budget enforced"
-        );
+        assert!(dp_count(10, 0.6, &mut b).is_err(), "budget enforced");
         assert!((b.remaining() - 0.5).abs() < 1e-12);
+        assert!(b.spend(-1.0).is_err() && b.spend(f64::NAN).is_err());
+        assert!(dp_mean(&[f64::NAN], 0.0, 1.0, 0.1, &mut b).is_err());
+        assert_ne!(
+            laplace_mechanism(1.0, 1.0, 1.0).unwrap(),
+            laplace_mechanism(1.0, 1.0, 1.0).unwrap(),
+            "noise must not repeat"
+        );
         let recs = vec![
             vec!["30".to_string(), "NY".into()],
             vec!["30".into(), "NY".into()],

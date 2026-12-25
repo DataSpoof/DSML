@@ -9,6 +9,8 @@ pub struct SamplerConfig {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    /// Divides the score of every token already present in the text; 1 → off. Use 1 for
+    /// character-level models, where repeating tokens is normal.
     pub repetition_penalty: f32,
     pub max_new_tokens: usize,
     pub stop_tokens: Vec<usize>,
@@ -42,7 +44,13 @@ impl SamplerConfig {
 pub fn sample(logits: &[f32], history: &[usize], cfg: &SamplerConfig, rng: &mut Rng) -> usize {
     let mut l = logits.to_vec();
     if cfg.repetition_penalty != 1.0 {
+        // once per distinct token, however often it occurred (Keskar et al. 2019)
+        let mut seen = vec![false; l.len()];
         for &t in history {
+            if seen.get(t).copied().unwrap_or(true) {
+                continue;
+            }
+            seen[t] = true;
             if let Some(v) = l.get_mut(t) {
                 *v = if *v > 0.0 {
                     *v / cfg.repetition_penalty
@@ -177,4 +185,22 @@ pub fn beam_search(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(best.map(|b| b.0).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repetition_penalty_counts_each_token_once() {
+        let cfg = SamplerConfig {
+            temperature: 0.0,
+            repetition_penalty: 1.1,
+            ..Default::default()
+        };
+        // 2.0 / 1.1 = 1.82 still beats 1.5, no matter how often token 0 was used
+        assert_eq!(sample(&[2.0, 1.5], &[0; 50], &cfg, &mut Rng::new(0)), 0);
+        // but the penalty does apply
+        assert_eq!(sample(&[2.0, 1.9], &[0], &cfg, &mut Rng::new(0)), 1);
+    }
 }

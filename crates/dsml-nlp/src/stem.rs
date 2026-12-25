@@ -43,7 +43,7 @@ fn cvc(w: &[u8], len: usize) -> bool {
         && is_cons(w, len - 1)
         && !is_cons(w, len - 2)
         && is_cons(w, len - 3)
-        && !matches!(w[len - 1], b'w' | b'x' | b'y')
+        && !matches!(w[len - 1], b'w'..=b'y')
 }
 
 fn ends(w: &[u8], s: &str) -> bool {

@@ -100,7 +100,12 @@ fn entries(index: &Json) -> Result<Vec<HubEntry>> {
     Ok(out)
 }
 
-fn index_json(all: &[HubEntry]) -> String {
+/// How often the hub was published to; 0 for hubs made before this was recorded.
+fn serial(index: &Json) -> u64 {
+    index.get("serial").and_then(Json::as_f64).unwrap_or(0.0) as u64
+}
+
+fn index_json(all: &[HubEntry], serial: u64) -> String {
     let mut models = Json::object();
     let mut names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
     names.dedup();
@@ -126,12 +131,17 @@ fn index_json(all: &[HubEntry]) -> String {
     }
     Json::object()
         .with("format", "dsml-hub/1")
+        .with("serial", serial)
         .with("models", models)
         .to_string_pretty()
 }
 
 /// Read and verify the hub index against `public_key`.
 pub fn verified_index(hub: &Path, public_key: &[u8; 32]) -> Result<Vec<HubEntry>> {
+    entries(&verified_json(hub, public_key)?)
+}
+
+fn verified_json(hub: &Path, public_key: &[u8; 32]) -> Result<Json> {
     let bytes = std::fs::read(hub.join(INDEX))
         .map_err(|e| DsmlError::Io(format!("{}: {e}", hub.join(INDEX).display())))?;
     let sig = Json::parse(
@@ -147,9 +157,7 @@ pub fn verified_index(hub: &Path, public_key: &[u8; 32]) -> Result<Vec<HubEntry>
     ed25519::verify(public_key, &bytes, &s).map_err(|_| {
         DsmlError::security("hub index signature does not verify with the pinned public key")
     })?;
-    entries(&Json::parse(
-        std::str::from_utf8(&bytes).map_err(|_| DsmlError::security("index is not UTF-8"))?,
-    )?)
+    Json::parse(std::str::from_utf8(&bytes).map_err(|_| DsmlError::security("index is not UTF-8"))?)
 }
 
 /// Publish `artifact` (and an optional model card) as the next version of `name`, then
@@ -166,10 +174,11 @@ pub fn publish(
     valid_name(name)?;
     std::fs::create_dir_all(hub)?;
     let public = ed25519::public_key(seed);
-    let mut all = if hub.join(INDEX).exists() {
-        verified_index(hub, &public)?
+    let (mut all, before) = if hub.join(INDEX).exists() {
+        let j = verified_json(hub, &public)?;
+        (entries(&j)?, serial(&j))
     } else {
-        vec![]
+        (vec![], 0)
     };
     for e in &all {
         let data = std::fs::read(hub.join(&e.file))?;
@@ -222,7 +231,7 @@ pub fn publish(
     };
     all.push(entry.clone());
     all.sort_by(|a, b| (a.name.as_str(), a.version).cmp(&(b.name.as_str(), b.version)));
-    let text = index_json(&all);
+    let text = index_json(&all, before + 1);
     let sig = ed25519::sign(seed, text.as_bytes());
     let sig_json = Json::object()
         .with("alg", "ed25519")
@@ -253,6 +262,45 @@ pub fn verify(hub: &Path, public_key: &[u8; 32]) -> Result<Vec<HubEntry>> {
         }
     }
     Ok(all)
+}
+
+/// Like [`pull`], and refuses a hub that is older than the one seen last time. A signature alone
+/// cannot tell: an old copy of the hub, with a model that was replaced for a good reason, is still
+/// validly signed. `state` is a file on the consumer's side that remembers the newest hub; keep it out of
+/// reach of whoever delivers the hub.
+pub fn pull_newest(
+    hub: &Path,
+    name: &str,
+    version: Option<u32>,
+    public_key: &[u8; 32],
+    dest: &Path,
+    state: &Path,
+) -> Result<HubEntry> {
+    let key = to_hex(public_key);
+    let mut seen = match std::fs::read_to_string(state) {
+        Ok(t) => Json::parse(&t)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Json::object(),
+        Err(e) => return Err(e.into()),
+    };
+    let last = match seen.get(&key) {
+        None => 0,
+        Some(v) => v
+            .as_f64()
+            .ok_or_else(|| DsmlError::security("the hub state file is damaged"))?
+            as u64,
+    };
+    let now = serial(&verified_json(hub, public_key)?);
+    if now < last {
+        return Err(DsmlError::security(format!(
+            "this hub is out of date: it is copy {now}, but copy {last} was seen before (rollback)"
+        )));
+    }
+    let e = pull(hub, name, version, public_key, dest)?;
+    seen.insert(key, now);
+    let tmp = state.with_extension("tmp");
+    std::fs::write(&tmp, seen.to_string_pretty())?;
+    std::fs::rename(&tmp, state)?;
+    Ok(e)
 }
 
 /// Copy `name` (latest version, or `version`) from the hub to `dest` after verifying the
@@ -344,6 +392,19 @@ mod tests {
                 .as_deref(),
             Some("models/price/1/MODEL_CARD.md")
         );
+        // an old copy of the hub is still signed, but refused by a consumer that saw a newer one
+        let state = dir.join("state.json");
+        let newest = |to: &str| pull_newest(&hub, "price", None, &public, &dir.join(to), &state);
+        let old = [INDEX, SIG].map(|f| (hub.join(f), std::fs::read(hub.join(f)).unwrap()));
+        newest("n.dsmf").unwrap();
+        publish(&hub, "price", &dir.join("m.dsmf"), None, &seed, "k1").unwrap();
+        assert_eq!(newest("n.dsmf").unwrap().version, 3);
+        old.iter().for_each(|(p, b)| std::fs::write(p, b).unwrap());
+        assert_eq!(verified_index(&hub, &public).unwrap().len(), 2);
+        assert!(newest("n.dsmf")
+            .unwrap_err()
+            .to_string()
+            .contains("rollback"));
         // wrong key
         let (_, other) = keygen();
         assert!(pull(

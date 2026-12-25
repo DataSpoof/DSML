@@ -1,8 +1,6 @@
 //! Minimal, bounded HTTP/1.1 request reader and response writer (one request per connection).
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
 
 /// Largest accepted header block.
 pub const MAX_HEADER: usize = 16 * 1024;
@@ -33,14 +31,8 @@ pub enum ReadError {
     Reject(u16, &'static str),
 }
 
-/// Read one request, enforcing header and body limits and the socket timeout.
-pub fn read_request(
-    s: &mut TcpStream,
-    max_body: usize,
-    timeout: Duration,
-) -> Result<Request, ReadError> {
-    let _ = s.set_read_timeout(Some(timeout));
-    let _ = s.set_write_timeout(Some(timeout));
+/// Read one request, enforcing header and body limits. Timeouts are the stream's business.
+pub fn read_request<S: Read + ?Sized>(s: &mut S, max_body: usize) -> Result<Request, ReadError> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -62,13 +54,21 @@ pub fn read_request(
     let target = first.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/").to_string();
     let mut headers = vec![];
-    let mut content_length = 0usize;
+    let mut content_length = None;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
-            let (k, v) = (k.trim().to_string(), v.trim().to_string());
+            // "Name : value" and continuation lines are read differently by different proxies
+            if k.is_empty() || k.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(ReadError::Reject(400, "malformed header"));
+            }
+            let (k, v) = (k.to_string(), v.trim().to_string());
             if k.eq_ignore_ascii_case("content-length") {
+                // two lengths, or "+5", are a way to smuggle a second request past a proxy
+                if content_length.is_some() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ReadError::Reject(400, "bad Content-Length"));
+                }
                 content_length = match v.parse::<usize>() {
-                    Ok(n) if n <= max_body => n,
+                    Ok(n) if n <= max_body => Some(n),
                     Ok(_) => return Err(ReadError::Reject(413, "request body too large")),
                     Err(_) => return Err(ReadError::Reject(400, "bad Content-Length")),
                 };
@@ -79,8 +79,11 @@ pub fn read_request(
                 ));
             }
             headers.push((k, v));
+        } else {
+            return Err(ReadError::Reject(400, "malformed header"));
         }
     }
+    let content_length = content_length.unwrap_or(0);
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < content_length {
         match s.read(&mut chunk) {
@@ -102,6 +105,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         411 => "Length Required",
@@ -115,8 +119,8 @@ fn reason(status: u16) -> &'static str {
 }
 
 /// Write a complete response and close.
-pub fn respond(
-    s: &mut TcpStream,
+pub fn respond<S: Write + ?Sized>(
+    s: &mut S,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -134,4 +138,31 @@ pub fn respond(
     let _ = s.write_all(head.as_bytes());
     let _ = s.write_all(body);
     let _ = s.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refuses_ambiguous_requests() {
+        let read = |t: &str| match read_request(&mut t.as_bytes(), 100) {
+            Ok(r) => (200, r.body),
+            Err(ReadError::Reject(c, _)) => (c, vec![]),
+            Err(ReadError::Closed) => (0, vec![]),
+        };
+        let req = |h: &str| read(&format!("POST / HTTP/1.1\r\n{h}\r\n\r\nhello"));
+        assert_eq!(req("Content-Length: 5"), (200, b"hello".to_vec()));
+        for bad in [
+            "Content-Length: 5\r\nContent-Length: 0",
+            "Content-Length: +5",
+            "Content-Length : 5",
+            "Content-Length: 5\r\n folded",
+            "Content-Length: x",
+        ] {
+            assert_eq!(req(bad).0, 400, "{bad}");
+        }
+        assert_eq!(req("Transfer-Encoding: chunked").0, 411);
+        assert_eq!(req("Content-Length: 101").0, 413);
+        assert_eq!(req("Content-Length: 6").0, 0);
+    }
 }

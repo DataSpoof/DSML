@@ -215,7 +215,8 @@ pub fn counterfactual(
         }
         // try single-feature moves; take the smallest one that reaches the target, else
         // the one that maximises the target-class probability (if available).
-        let mut best: Option<(f64, usize, f64)> = None; // (cost or -score, feature, value)
+        let mut flip: Option<(f64, usize, f64)> = None; // (cost, feature, value)
+        let mut best: Option<(f64, usize, f64)> = None; // (target probability, feature, value)
         let classes = model.classes().to_vec();
         let tgt_idx = classes.iter().position(|c| *c == target);
         for f in 0..cur.len() {
@@ -225,14 +226,10 @@ pub fn counterfactual(
                 let m = Matrix::row_vector(&cand);
                 if model.predict(&m)?[0] == target {
                     let cost = s.abs();
-                    if best
-                        .map(|b| b.0 > -cost && cost < -b.0 || b.0 < 0.0 && cost < -b.0)
-                        .unwrap_or(true)
-                    {
-                        best = Some((-cost, f, cand[f]));
+                    if flip.map(|b| cost < b.0).unwrap_or(true) {
+                        flip = Some((cost, f, cand[f]));
                     }
-                } else if let (Some(ti), true) = (tgt_idx, best.map(|b| b.0 >= 0.0).unwrap_or(true))
-                {
+                } else if let (Some(ti), None) = (tgt_idx, flip) {
                     let p = model
                         .predict_proba(&m)
                         .map(|pp| pp.get(0, ti))
@@ -243,7 +240,7 @@ pub fn counterfactual(
                 }
             }
         }
-        match best {
+        match flip.or(best) {
             Some((_, f, v)) => cur[f] = v,
             None => return Ok(None),
         }
@@ -258,6 +255,51 @@ pub fn counterfactual(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Class 1 when x0 + 0.1*x1 > 1, with a matching probability.
+    #[derive(Clone)]
+    struct Cut;
+    impl Estimator for Cut {
+        fn name(&self) -> &'static str {
+            "Cut"
+        }
+        fn fit(&mut self, _x: &Matrix, _y: &[f64]) -> Result<()> {
+            Ok(())
+        }
+        fn predict(&self, x: &Matrix) -> Result<Vec<f64>> {
+            let p = self.predict_proba(x)?;
+            Ok((0..x.nrows())
+                .map(|i| (p.get(i, 1) > 0.5) as u8 as f64)
+                .collect())
+        }
+        fn predict_proba(&self, x: &Matrix) -> Result<Matrix> {
+            Ok(Matrix::from_fn(x.nrows(), 2, |i, c| {
+                let p = 1.0 / (1.0 + (1.0 - x.get(i, 0) - 0.1 * x.get(i, 1)).exp());
+                if c == 1 {
+                    p
+                } else {
+                    1.0 - p
+                }
+            }))
+        }
+        fn classes(&self) -> &[f64] {
+            &[0.0, 1.0]
+        }
+        fn box_clone(&self) -> Box<dyn Estimator> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn counterfactual_takes_the_smallest_flip() {
+        let train = Matrix::from_fn(200, 2, |i, _| if i % 2 == 0 { 1.0 } else { -1.0 });
+        // the first candidates tried do not flip the class; a later one does
+        let new = counterfactual(&Cut, &[0.0, 0.0], 1.0, &train, 1)
+            .unwrap()
+            .expect("a flip within one change");
+        assert!(new[0] > 1.0 && new[0] < 1.3 && new[1] == 0.0, "{new:?}");
+        assert_eq!(Cut.predict(&Matrix::row_vector(&new)).unwrap(), [1.0]);
+    }
 
     /// y = 3*x0 + 0*x1 (a fixed linear "model").
     #[derive(Clone)]

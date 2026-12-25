@@ -415,6 +415,7 @@ dependencies = [
  "dsml-core",
  "dsml-derive",
  "dsml-numerical",
+ "dsml-security",
  "dsml-serialization",
  "dsml-tensor",
 ]
@@ -588,6 +589,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsml-sandbox"
+version = "0.1.0"
+dependencies = [
+ "dsml-core",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "dsml-secrets"
 version = "0.1.0"
 dependencies = [
@@ -649,6 +659,17 @@ dependencies = [
  "dsml-core",
  "dsml-derive",
  "dsml-numerical",
+]
+
+[[package]]
+name = "dsml-tls"
+version = "0.1.0"
+dependencies = [
+ "dsml",
+ "dsml-core",
+ "dsml-security",
+ "dsml-serve",
+ "rustls",
 ]
 
 [[package]]

@@ -11,6 +11,8 @@ members = [
     "dsml-sql",
     "dsml-grpc",
     "dsml-kafka",
+    "dsml-tls",
+    "dsml-sandbox",
 ]
 # dsml-kafka links librdkafka (C, built with cmake); build it explicitly with `-p dsml-kafka`.
 default-members = [
@@ -20,6 +22,8 @@ default-members = [
     "dsml-tracking",
     "dsml-sql",
     "dsml-grpc",
+    "dsml-tls",
+    "dsml-sandbox",
 ]
 
 [workspace.package]

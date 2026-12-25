@@ -1,18 +1,21 @@
 //! The inference server.
 //!
-//! Endpoints (JSON unless noted; every endpoint except the two health checks requires the
-//! bearer token when one is configured):
+//! Endpoints (JSON unless noted), and the scope an API key needs:
 //!
-//! | Method | Path | Purpose |
-//! |---|---|---|
-//! | GET  | `/healthz` | liveness |
-//! | GET  | `/readyz` | readiness (503 while draining) |
-//! | GET  | `/metrics` | Prometheus text format |
-//! | GET  | `/v1/models` | deployed models, versions, traffic split, shadow |
-//! | POST | `/v1/models/{name}/predict` | `{"instances": [[..], ..]}` or `{"inputs": {"col": [..]}}`; `"proba": true` adds probabilities |
-//! | GET  | `/v1/models/{name}/drift` | per-feature PSI / KS of recent traffic against the registered reference data |
-//! | POST | `/v1/models/{name}/reload` | re-read the registry (picks up promotions and rollbacks) |
-//! | POST | `/v1/admin/shutdown` | stop accepting connections, drain, exit |
+//! | Method | Path | Scope | Purpose |
+//! |---|---|---|---|
+//! | GET  | `/healthz` | none | liveness |
+//! | GET  | `/readyz` | none | readiness (503 while draining) |
+//! | GET  | `/metrics` | read | Prometheus text format |
+//! | GET  | `/v1/models` | read | deployed models, versions, traffic split, shadow |
+//! | POST | `/v1/models/{name}/predict` | predict | `{"instances": [[..], ..]}` or `{"inputs": {"col": [..]}}`; `"proba": true` adds probabilities |
+//! | GET  | `/v1/models/{name}/drift` | read | per-feature PSI / KS of recent traffic against the registered reference data |
+//! | POST | `/v1/models/{name}/reload` | admin | re-read the registry (picks up promotions and rollbacks) |
+//! | POST | `/v1/admin/shutdown` | admin | stop accepting connections, drain, exit |
+//!
+//! Clients authenticate with the one shared `token`, which may do everything, or with an
+//! [API key](dsml_security::apikeys) that expires and is limited to some actions and models. Without
+//! any authentication, the two admin endpoints answer only to the machine itself.
 //!
 //! Requests to one model version are micro-batched: concurrent requests are merged into one
 //! `predict` call of up to `max_batch_rows` rows, waiting at most `batch_wait` for company.
@@ -20,15 +23,20 @@
 //! and a shadow version can receive a copy of every request; its answers are compared with the
 //! primary's and counted in the metrics, never returned.
 
+use crate::conn::{Accepted, Acceptor, Connection};
 use crate::http::{read_request, respond, ReadError, Request};
 use crate::registry::{ModelRegistry, Stage};
 use dsml::backend::{MLBackend, RustBackend};
 use dsml_core::json::Json;
 use dsml_core::{DsmlError, Matrix, Result};
 use dsml_evaluation::drift::DriftMonitor;
+use dsml_security::access::RateLimiter;
+use dsml_security::apikeys::{ApiKey, KeyFile, KeyStore, Scope};
+use dsml_security::envelope::KeyWrapper;
+use dsml_security::extraction::{ExtractionConfig, ExtractionMonitor};
 use dsml_security::Signer;
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
@@ -37,8 +45,23 @@ use std::time::{Duration, Instant};
 /// Server settings.
 #[derive(Clone)]
 pub struct ServeConfig {
-    /// Bearer token required on every non-health endpoint.
+    /// Bearer token with full access. When neither this nor `api_keys` is set, no token is needed.
     pub token: Option<String>,
+    /// API keys with scopes, expiry and their own rate limits. A running server follows changes to
+    /// the file.
+    pub api_keys: Option<Arc<KeyFile>>,
+    /// Rows per second allowed per client (bursts of ten seconds' worth), for clients whose key has no
+    /// limit of its own. 0 means no limit. Clients are told apart by key, client certificate or
+    /// else network address.
+    pub rows_per_sec: f64,
+    /// Watch for clients that try to copy a model.
+    pub extraction: Option<ExtractionConfig>,
+    /// Refuse such clients until the window ends, instead of only reporting them.
+    pub block_extraction: bool,
+    /// Encrypts connections; see the `dsml-tls` integration. Without it, put a TLS proxy in front.
+    pub acceptor: Option<Acceptor>,
+    /// Decrypts models that are encrypted at rest.
+    pub model_keys: Option<Arc<dyn KeyWrapper + Send + Sync>>,
     /// Largest request body in bytes.
     pub max_body: usize,
     /// Largest number of rows in one request.
@@ -49,8 +72,10 @@ pub struct ServeConfig {
     pub batch_wait: Duration,
     /// Concurrent connection limit (excess connections get 429).
     pub max_connections: usize,
-    /// Socket read/write timeout.
+    /// Longest wait for a single read or write, and for a prediction.
     pub io_timeout: Duration,
+    /// Time in which a client must deliver its whole request, and later collect the whole answer.
+    pub request_timeout: Duration,
     /// Rows of recent traffic kept per model for drift monitoring.
     pub drift_window: usize,
     /// Verify artifact signatures on load.
@@ -70,12 +95,19 @@ impl Default for ServeConfig {
     fn default() -> Self {
         ServeConfig {
             token: None,
+            api_keys: None,
+            rows_per_sec: 0.0,
+            extraction: None,
+            block_extraction: false,
+            acceptor: None,
+            model_keys: None,
             max_body: 8 << 20,
             max_rows: 10_000,
             max_batch_rows: 256,
             batch_wait: Duration::from_millis(2),
             max_connections: 256,
             io_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(60),
             drift_window: 2_000,
             signer: None,
             access_log: false,
@@ -516,6 +548,24 @@ struct State {
     shutdown: Arc<AtomicBool>,
     active: AtomicUsize,
     started: Instant,
+    limiter: Option<RateLimiter>,
+    monitors: BTreeMap<String, Monitor>,
+    /// Requests refused for lack of authentication or permission, and for exceeding a rate.
+    denied: AtomicU64,
+    limited: AtomicU64,
+}
+
+struct Monitor {
+    watch: ExtractionMonitor,
+    alerts: AtomicU64,
+}
+
+/// Counts a connection until it is dropped, also when its handler panics.
+struct Active(Arc<State>);
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A running (or ready-to-run) inference server.
@@ -531,7 +581,27 @@ impl Server {
                 "nothing to serve: give at least one model",
             ));
         }
-        let registry = ModelRegistry::open(root)?;
+        if !(cfg.rows_per_sec >= 0.0 && cfg.rows_per_sec.is_finite()) {
+            return Err(DsmlError::invalid("rows_per_sec must be 0 or more"));
+        }
+        let mut registry = ModelRegistry::open(root)?;
+        if let Some(k) = &cfg.model_keys {
+            registry = registry.with_keys(k.clone());
+        }
+        let monitors = match cfg.extraction {
+            Some(c) => deployments
+                .iter()
+                .map(|d| {
+                    let m = Monitor {
+                        watch: ExtractionMonitor::new(c),
+                        alerts: AtomicU64::new(0),
+                    };
+                    (d.model.clone(), m)
+                })
+                .collect(),
+            None => BTreeMap::new(),
+        };
+        let limiter = (cfg.rows_per_sec > 0.0).then(|| RateLimiter::with_burst(cfg.rows_per_sec));
         let mut endpoints = BTreeMap::new();
         for d in &deployments {
             if endpoints.contains_key(&d.model) {
@@ -551,6 +621,10 @@ impl Server {
                 shutdown: Arc::new(AtomicBool::new(false)),
                 active: AtomicUsize::new(0),
                 started: Instant::now(),
+                limiter,
+                monitors,
+                denied: AtomicU64::new(0),
+                limited: AtomicU64::new(0),
             }),
         })
     }
@@ -567,25 +641,28 @@ impl Server {
             .map_err(|e| DsmlError::Io(e.to_string()))?;
         while !self.st.shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((mut s, _)) => {
+                Ok((s, peer)) => {
                     let _ = s.set_nonblocking(false);
                     let _ = s.set_nodelay(true);
-                    if self.st.active.load(Ordering::SeqCst) >= self.st.cfg.max_connections {
-                        respond(
-                            &mut s,
-                            429,
-                            "application/json",
-                            br#"{"error":"server busy"}"#,
-                            &[("Retry-After", "1".into())],
-                        );
+                    let cfg = &self.st.cfg;
+                    let mut c = Connection::new(s, cfg.io_timeout, cfg.request_timeout);
+                    if self.st.active.load(Ordering::SeqCst) >= cfg.max_connections {
+                        // a TLS client could not read a plain answer; closing tells it enough
+                        if cfg.acceptor.is_none() {
+                            c.deadline().restart(Duration::from_millis(100));
+                            respond(
+                                &mut c,
+                                429,
+                                "application/json",
+                                br#"{"error":"server busy"}"#,
+                                &[("Retry-After", "1".into())],
+                            );
+                        }
                         continue;
                     }
                     self.st.active.fetch_add(1, Ordering::SeqCst);
-                    let st = self.st.clone();
-                    std::thread::spawn(move || {
-                        handle(&st, s);
-                        st.active.fetch_sub(1, Ordering::SeqCst);
-                    });
+                    let active = Active(self.st.clone());
+                    std::thread::spawn(move || handle(&active.0, c, peer.ip()));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(1));
@@ -601,7 +678,7 @@ impl Server {
     }
 }
 
-fn json_reply(status: u16, j: &Json) -> (u16, &'static str, Vec<u8>) {
+fn json_reply(status: u16, j: &Json) -> Answer {
     (
         status,
         "application/json",
@@ -609,22 +686,40 @@ fn json_reply(status: u16, j: &Json) -> (u16, &'static str, Vec<u8>) {
     )
 }
 
-fn err(status: u16, msg: impl Into<String>) -> (u16, &'static str, Vec<u8>) {
+fn err(status: u16, msg: impl Into<String>) -> Answer {
     json_reply(status, &Json::object().with("error", msg.into()))
 }
 
-fn handle(st: &State, mut s: TcpStream) {
+fn handle(st: &State, c: Connection, peer: IpAddr) {
     let t0 = Instant::now();
-    let req = match read_request(&mut s, st.cfg.max_body, st.cfg.io_timeout) {
+    let deadline = c.deadline();
+    let (mut s, cert) = match &st.cfg.acceptor {
+        None => (Box::new(c) as Box<dyn crate::conn::Stream>, None),
+        Some(accept) => match accept(c) {
+            Ok(Accepted { stream, client }) => (stream, client),
+            Err(e) => {
+                if st.cfg.access_log {
+                    let j = Json::object()
+                        .with("event", "handshake_failed")
+                        .with("peer", peer.to_string())
+                        .with("error", e.to_string());
+                    eprintln!("{}", j.to_string_compact());
+                }
+                return;
+            }
+        },
+    };
+    let req = match read_request(&mut *s, st.cfg.max_body) {
         Ok(r) => r,
         Err(ReadError::Closed) => return,
         Err(ReadError::Reject(code, msg)) => {
             let (c, ct, b) = err(code, msg);
-            return respond(&mut s, c, ct, &b, &[]);
+            return respond(&mut *s, c, ct, &b, &[]);
         }
     };
     let mut log = Json::object();
-    let (status, ct, body) = route(st, &req, &mut log);
+    let from = Origin { peer, cert };
+    let (status, ct, body) = route(st, &req, &from, &mut log);
     let request_id = req
         .header("x-request-id")
         .filter(|v| v.len() <= 128 && v.chars().all(|c| c.is_ascii_graphic()))
@@ -635,13 +730,13 @@ fn handle(st: &State, mut s: TcpStream) {
                 fnv1a(format!("{:?}{}", t0, st.started.elapsed().as_nanos()).as_bytes())
             )
         });
-    respond(
-        &mut s,
-        status,
-        ct,
-        &body,
-        &[("X-Request-Id", request_id.clone())],
-    );
+    let mut extra = vec![("X-Request-Id", request_id.clone())];
+    if status == 429 {
+        extra.push(("Retry-After", "1".into()));
+    }
+    deadline.restart(st.cfg.request_timeout);
+    respond(&mut *s, status, ct, &body, &extra);
+    drop(s);
     if st.cfg.access_log {
         log.insert(
             "ts",
@@ -659,24 +754,86 @@ fn handle(st: &State, mut s: TcpStream) {
     }
 }
 
-fn authorised(st: &State, req: &Request) -> bool {
-    if let Some(f) = &st.cfg.authorizer {
-        if !f(req.header("authorization"), &req.path) {
-            return false;
-        }
-    }
-    match &st.cfg.token {
-        None => true,
-        Some(tok) => {
-            let want = format!("Bearer {tok}");
-            req.header("authorization").is_some_and(|a| {
-                dsml_security::crypto::constant_time_eq(a.as_bytes(), want.as_bytes())
-            })
+/// Where a request came from.
+struct Origin {
+    peer: IpAddr,
+    /// Verified identity from the TLS layer.
+    cert: Option<String>,
+}
+
+/// Who is asking.
+struct Caller {
+    /// Name for logs, rate limits and extraction monitoring.
+    id: String,
+    key: Option<(ApiKey, Arc<KeyStore>)>,
+    admin: bool,
+}
+
+impl Caller {
+    fn may(&self, scope: Scope, model: Option<&str>) -> bool {
+        match &self.key {
+            Some((k, _)) => k.allows(scope, model),
+            None => scope != Scope::Admin || self.admin,
         }
     }
 }
 
-fn route(st: &State, req: &Request, log: &mut Json) -> (u16, &'static str, Vec<u8>) {
+/// Identify the caller, or `None` if authentication failed.
+fn authenticate(st: &State, req: &Request, from: &Origin) -> Option<Caller> {
+    let header = req.header("authorization");
+    if let Some(f) = &st.cfg.authorizer {
+        if !f(header, &req.path) {
+            return None;
+        }
+    }
+    let caller = |id: String, admin: bool| Caller {
+        id,
+        key: None,
+        admin,
+    };
+    if st.cfg.token.is_none() && st.cfg.api_keys.is_none() {
+        let known = st.cfg.authorizer.is_some() || from.cert.is_some();
+        let id = from.cert.clone().unwrap_or_else(|| from.peer.to_string());
+        return Some(caller(id, known || from.peer.is_loopback()));
+    }
+    let given = header?.strip_prefix("Bearer ")?;
+    if let Some(tok) = &st.cfg.token {
+        if dsml_security::crypto::constant_time_eq(given.as_bytes(), tok.as_bytes()) {
+            return Some(caller("token".into(), true));
+        }
+    }
+    let store = st.cfg.api_keys.as_ref()?.current();
+    let key = store.authenticate(given).ok()?.clone();
+    Some(Caller {
+        id: key.id.clone(),
+        key: Some((key, store)),
+        admin: false,
+    })
+}
+
+/// Charge the caller's rate limit for a request with `rows` rows, of which `paid` were charged before.
+/// `Err` holds the answer to send.
+fn charge(st: &State, who: &Caller, rows: usize, paid: usize) -> std::result::Result<(), Answer> {
+    let own = who.key.as_ref().and_then(|(k, s)| s.limiter(k));
+    let Some(l) = own.or(st.limiter.as_ref()) else {
+        return Ok(());
+    };
+    if rows as f64 > l.capacity() {
+        let most = l.capacity().floor();
+        return Err(err(
+            413,
+            format!("this client may send at most {most} rows at once"),
+        ));
+    }
+    l.check(&who.id, (rows - paid) as f64).map_err(|_| {
+        st.limited.fetch_add(1, Ordering::Relaxed);
+        err(429, "rate limit exceeded")
+    })
+}
+
+type Answer = (u16, &'static str, Vec<u8>);
+
+fn route(st: &State, req: &Request, from: &Origin, log: &mut Json) -> Answer {
     let parts: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     match (req.method.as_str(), parts.as_slice()) {
         ("GET", ["healthz"]) => return json_reply(200, &Json::object().with("status", "ok")),
@@ -689,8 +846,23 @@ fn route(st: &State, req: &Request, log: &mut Json) -> (u16, &'static str, Vec<u
         }
         _ => {}
     }
-    if !authorised(st, req) {
-        return err(401, "missing or wrong bearer token");
+    let Some(who) = authenticate(st, req, from) else {
+        st.denied.fetch_add(1, Ordering::Relaxed);
+        return err(401, "missing, wrong or expired credentials");
+    };
+    log.insert("client", who.id.as_str());
+    let (scope, model) = match parts.as_slice() {
+        ["v1", "models", name, "predict"] => (Scope::Predict, Some(*name)),
+        ["v1", "models", name, "reload"] => (Scope::Admin, Some(*name)),
+        ["v1", "admin", ..] => (Scope::Admin, None),
+        ["v1", "models", name, ..] => (Scope::Read, Some(*name)),
+        _ => (Scope::Read, None),
+    };
+    // metrics describe every model, so a key for some models may not read them
+    let all_models = parts != ["metrics"] || who.may(Scope::Read, Some("*"));
+    if !who.may(scope, model) || !all_models {
+        st.denied.fetch_add(1, Ordering::Relaxed);
+        return err(403, "these credentials do not allow this");
     }
     let endpoint = |name: &str| st.endpoints.read().ok().and_then(|m| m.get(name).cloned());
     match (req.method.as_str(), parts.as_slice()) {
@@ -703,11 +875,16 @@ fn route(st: &State, req: &Request, log: &mut Json) -> (u16, &'static str, Vec<u
                 .unwrap_or_default();
             json_reply(
                 200,
-                &Json::Array(eps.iter().map(|e| endpoint_json(e)).collect()),
+                &Json::Array(
+                    eps.iter()
+                        .filter(|e| who.may(Scope::Read, Some(&e.name)))
+                        .map(|e| endpoint_json(e))
+                        .collect(),
+                ),
             )
         }
         ("POST", ["v1", "models", name, "predict"]) => match endpoint(name) {
-            Some(e) => predict(st, &e, req, log),
+            Some(e) => predict(st, &e, req, &who, log).unwrap_or_else(|refused| refused),
             None => err(404, format!("no deployed model named '{name}'")),
         },
         ("GET", ["v1", "models", name, "drift"]) => match endpoint(name) {
@@ -832,20 +1009,30 @@ fn predict(
     st: &State,
     e: &Arc<Endpoint>,
     req: &Request,
+    who: &Caller,
     log: &mut Json,
-) -> (u16, &'static str, Vec<u8>) {
+) -> std::result::Result<Answer, Answer> {
     let t0 = Instant::now();
+    // before parsing, which costs time as well
+    charge(st, who, 1, 0)?;
+    let monitor = st.monitors.get(&e.name);
+    let known = monitor.and_then(|m| m.watch.status(&who.id));
+    if known.is_some() && st.cfg.block_extraction {
+        st.limited.fetch_add(1, Ordering::Relaxed);
+        return Err(err(429, "unusual query volume; contact the operator"));
+    }
     let body = match std::str::from_utf8(&req.body)
         .ok()
         .and_then(|t| Json::parse(t).ok())
     {
         Some(b) => b,
-        None => return err(400, "body is not JSON"),
+        None => return Err(err(400, "body is not JSON")),
     };
     let x = match parse_inputs(&body, e.features.as_deref(), st.cfg.max_rows) {
         Ok(x) => x,
-        Err(m) => return err(400, m.to_string()),
+        Err(m) => return Err(err(400, m.to_string())),
     };
+    charge(st, who, x.nrows(), 1)?;
     let v = e.pick(req.header("x-variant-key"));
     log.insert("model", e.name.as_str());
     log.insert("version", v.version as usize);
@@ -863,27 +1050,42 @@ fn predict(
         Ok(Ok(p)) => p,
         Ok(Err(m)) => {
             v.stats.errors.fetch_add(1, Ordering::Relaxed);
-            return err(422, m.to_string());
+            return Err(err(422, m.to_string()));
         }
         Err(_) => {
             v.stats.errors.fetch_add(1, Ordering::Relaxed);
-            return err(503, "prediction timed out");
+            return Err(err(503, "prediction timed out"));
         }
     };
     let mut out = Json::object()
         .with("model", e.name.as_str())
         .with("version", v.version as usize)
         .with("predictions", preds.clone());
-    if want_proba {
-        match v.backend.predict_proba(&x) {
-            Ok(p) => out.insert(
-                "proba",
-                (0..p.nrows())
-                    .map(|r| Json::from(p.row(r)))
-                    .collect::<Vec<Json>>(),
-            ),
-            Err(m) => out.insert("proba_error", m.to_string()),
+    let proba = (want_proba || monitor.is_some()).then(|| v.backend.predict_proba(&x));
+    if let Some(m) = monitor {
+        let p = proba.as_ref().and_then(|p| p.as_ref().ok());
+        if let Some(alert) = m.watch.observe(&who.id, &x, p) {
+            log.insert("extraction_alert", alert.to_string());
+            if known.is_none() {
+                m.alerts.fetch_add(1, Ordering::Relaxed);
+                let j = Json::object()
+                    .with("event", "extraction_alert")
+                    .with("model", e.name.as_str())
+                    .with("client", who.id.as_str())
+                    .with("reason", alert.to_string());
+                eprintln!("{}", j.to_string_compact());
+            }
         }
+    }
+    match proba.filter(|_| want_proba) {
+        Some(Ok(p)) => out.insert(
+            "proba",
+            (0..p.nrows())
+                .map(|r| Json::from(p.row(r)))
+                .collect::<Vec<Json>>(),
+        ),
+        Some(Err(m)) => out.insert("proba_error", m.to_string()),
+        None => {}
     }
     v.stats.rows.fetch_add(x.nrows() as u64, Ordering::Relaxed);
     v.stats.observe(t0.elapsed().as_secs_f64());
@@ -917,7 +1119,7 @@ fn predict(
             }),
         );
     }
-    json_reply(200, &out)
+    Ok(json_reply(200, &out))
 }
 
 fn esc(s: &str) -> String {
@@ -964,6 +1166,35 @@ fn metrics(st: &State) -> String {
             st.active.load(Ordering::Relaxed)
         )],
     );
+    family(
+        "dsml_refused_requests_total",
+        "counter",
+        "Requests refused by access control or rate limits.",
+        [("denied", &st.denied), ("rate", &st.limited)]
+            .iter()
+            .map(|(why, n)| {
+                let n = n.load(Ordering::Relaxed);
+                format!("dsml_refused_requests_total{{reason=\"{why}\"}} {n}")
+            })
+            .collect(),
+    );
+    if !st.monitors.is_empty() {
+        family(
+            "dsml_extraction_alerts_total",
+            "counter",
+            "Clients suspected of copying a model.",
+            st.monitors
+                .iter()
+                .map(|(name, m)| {
+                    let n = m.alerts.load(Ordering::Relaxed);
+                    format!(
+                        "dsml_extraction_alerts_total{{model=\"{}\"}} {n}",
+                        esc(name)
+                    )
+                })
+                .collect(),
+        );
+    }
     let all: Vec<(&Endpoint, &Variant)> = eps
         .iter()
         .flat_map(|e| {

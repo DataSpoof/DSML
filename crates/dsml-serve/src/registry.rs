@@ -16,11 +16,13 @@
 //! previous production version is archived (and can be restored with [`ModelRegistry::rollback`]).
 //! The index is rewritten atomically (write to a temporary file, then rename).
 
-use dsml::backend::RustBackend;
+use dsml::backend::{read_signature, RustBackend};
 use dsml_core::json::Json;
 use dsml_core::{DsmlError, Matrix, Result};
+use dsml_security::envelope::{self, KeyWrapper};
 use dsml_security::{sha256_hex, Signer};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Lifecycle stage of a model version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +121,7 @@ struct ModelEntry {
 /// atomically, so several CLI invocations can share a registry directory.
 pub struct ModelRegistry {
     root: PathBuf,
+    keys: Option<Arc<dyn KeyWrapper + Send + Sync>>,
 }
 
 fn now() -> u64 {
@@ -163,6 +166,7 @@ impl ModelRegistry {
         std::fs::create_dir_all(root)?;
         let reg = ModelRegistry {
             root: root.to_path_buf(),
+            keys: None,
         };
         if reg.index_path().exists() {
             return Err(DsmlError::invalid(format!(
@@ -181,6 +185,7 @@ impl ModelRegistry {
     pub fn open(root: &Path) -> Result<Self> {
         let reg = ModelRegistry {
             root: root.to_path_buf(),
+            keys: None,
         };
         if !reg.index_path().exists() {
             return Err(DsmlError::invalid(format!(
@@ -247,6 +252,24 @@ impl ModelRegistry {
             .ok_or_else(|| DsmlError::invalid(format!("no model named '{name}' in the registry")))
     }
 
+    /// Encrypt models and reference data in this registry with `keys`, and decrypt them on loading.
+    /// Versions registered earlier stay as they are.
+    pub fn with_keys(mut self, keys: Arc<dyn KeyWrapper + Send + Sync>) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
+    fn keys(&self) -> Option<&dyn KeyWrapper> {
+        self.keys.as_deref().map(|k| k as &dyn KeyWrapper)
+    }
+
+    fn protect(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        match self.keys() {
+            Some(k) if !envelope::is_encrypted(&bytes) => envelope::encrypt(&bytes, k),
+            _ => Ok(bytes),
+        }
+    }
+
     /// Register a new version of `name` from the artifact at `artifact`. The artifact is
     /// parsed and loaded once to prove it is a valid DSML model. With a `signer`, its
     /// `.sig` side-car is verified and copied in. Returns the new version number.
@@ -268,8 +291,8 @@ impl ModelRegistry {
             ));
         }
         // Validate before copying anything: the model must load (and verify, when signed).
-        let backend = RustBackend::load(artifact, signer)?;
-        let bytes = std::fs::read(artifact)?;
+        let backend = RustBackend::load_with(artifact, signer, self.keys())?;
+        let bytes = self.protect(std::fs::read(artifact)?)?;
         let entry = idx.models.entry(name.to_string()).or_default();
         let version = entry.versions.iter().map(|v| v.version).max().unwrap_or(0) + 1;
         let dir = self.version_dir(name, version);
@@ -283,7 +306,7 @@ impl ModelRegistry {
         if let Some(r) = reference {
             std::fs::write(
                 dir.join("reference.npy"),
-                dsml_serialization::npy::to_npy(r),
+                self.protect(dsml_serialization::npy::to_npy(r))?,
             )?;
         }
         let at = now();
@@ -447,7 +470,9 @@ impl ModelRegistry {
                 path.display()
             )));
         }
-        RustBackend::load(&path, signer)
+        // the very bytes that were hashed are loaded; the file may have changed since
+        let sig = signer.map(|_| read_signature(&path)).transpose()?;
+        RustBackend::from_bytes(&bytes, signer.zip(sig.as_deref()), self.keys())
     }
 
     /// Reference data stored for drift monitoring, if any.
@@ -456,7 +481,14 @@ impl ModelRegistry {
         if !p.exists() {
             return Ok(None);
         }
-        Ok(Some(dsml_serialization::npy::from_npy(&std::fs::read(p)?)?))
+        let mut bytes = std::fs::read(p)?;
+        if envelope::is_encrypted(&bytes) {
+            let keys = self
+                .keys()
+                .ok_or_else(|| DsmlError::security("the reference data is encrypted"))?;
+            bytes = envelope::decrypt(&bytes, keys)?;
+        }
+        Ok(Some(dsml_serialization::npy::from_npy(&bytes)?))
     }
 
     // ---- index (de)serialisation ----

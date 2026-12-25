@@ -67,6 +67,21 @@ spec:
             - --token-env
             - DSML_API_TOKEN
             {{- end }}
+            {{- if .Values.auth.apiKeysSecret }}
+            - --api-keys
+            - {{ printf "/etc/dsml/keys/%s" .Values.auth.apiKeysKey | quote }}
+            {{- end }}
+            {{- if .Values.limits.rowsPerSec }}
+            - --rows-per-sec
+            - {{ .Values.limits.rowsPerSec | quote }}
+            {{- end }}
+            {{- if .Values.limits.watchExtraction }}
+            - --watch-extraction
+            - {{ .Values.limits.watchExtraction | int64 | quote }}
+            {{- if .Values.limits.blockExtraction }}
+            - --block-extraction
+            {{- end }}
+            {{- end }}
             {{- range .Values.models }}
             {{- if .split }}
             - --split
@@ -97,6 +112,10 @@ spec:
             - name: DSML_KEY_ID
               value: {{ .Values.signing.keyId | quote }}
             {{- end }}
+            {{- if .Values.encryption.existingSecret }}
+            - name: DSML_ENCRYPTION_KEY_FILE
+              value: {{ printf "/etc/dsml/encryption/%s" .Values.encryption.keyKey | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.server.port }}
@@ -122,6 +141,16 @@ spec:
             - name: registry
               mountPath: {{ .Values.registry.mountPath }}
               readOnly: true
+            {{- if .Values.auth.apiKeysSecret }}
+            - name: api-keys
+              mountPath: /etc/dsml/keys
+              readOnly: true
+            {{- end }}
+            {{- if .Values.encryption.existingSecret }}
+            - name: encryption
+              mountPath: /etc/dsml/encryption
+              readOnly: true
+            {{- end }}
       volumes:
         - name: registry
           {{- if .Values.registry.existingClaim }}
@@ -131,6 +160,16 @@ spec:
           {{- else }}
           {{- toYaml .Values.registry.volume | nindent 10 }}
           {{- end }}
+        {{- if .Values.auth.apiKeysSecret }}
+        - name: api-keys
+          secret:
+            secretName: {{ .Values.auth.apiKeysSecret }}
+        {{- end }}
+        {{- if .Values.encryption.existingSecret }}
+        - name: encryption
+          secret:
+            secretName: {{ .Values.encryption.existingSecret }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

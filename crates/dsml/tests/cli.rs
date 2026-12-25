@@ -11,6 +11,10 @@ fn dsml() -> Command {
         "DSML_ED25519_PUBLIC",
         "DSML_SIGNING_KEY",
         "DSML_KEY_ID",
+        "DSML_HYBRID",
+        "DSML_HYBRID_PUBLIC_FILE",
+        "DSML_ENCRYPTION_KEY_FILE",
+        "DSML_ENCRYPTION_KEY_ID",
     ] {
         c.env_remove(v);
     }
@@ -139,5 +143,76 @@ fn export_onnx_and_reimport() {
     assert!(ok, "{out}");
     let m = dsml_serialization::onnx_runtime::OnnxModel::from_file(d.join("rf.onnx")).unwrap();
     assert!(!m.outputs.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn encrypted_hybrid_signed_model_with_release_and_provenance() {
+    let d = workdir("enc");
+    write_data(&d);
+    // runs with the working directory `d`; `env` holds NAME=value pairs
+    let cli = |env: &str, line: &str| {
+        let mut c = dsml();
+        c.current_dir(&d).args(line.split_whitespace());
+        for e in env.split_whitespace() {
+            let (k, v) = e.split_once('=').unwrap();
+            c.env(k, v);
+        }
+        run(&mut c)
+    };
+    let must = |env: &str, line: &str| {
+        let (ok, out) = cli(env, line);
+        assert!(ok, "{line}: {out}");
+        out
+    };
+    must("", "keygen --kind hybrid --out s.seed");
+    must("", "keygen --kind encryption --out e.key");
+    assert!(
+        !cli("", "keygen --kind encryption --out e.key").0,
+        "overwrote a key"
+    );
+    let sign = "DSML_HYBRID=1 DSML_ED25519_SEED_FILE=s.seed DSML_ENCRYPTION_KEY_FILE=e.key";
+    let check = "DSML_HYBRID_PUBLIC_FILE=s.seed.pub DSML_ENCRYPTION_KEY_FILE=e.key";
+    must(sign, "fit --model LogisticRegression --train train.csv --target label --out m.dsmf --sign --encrypt");
+    let stored = std::fs::read(d.join("m.dsmf")).unwrap();
+    assert!(dsml_security::envelope::is_encrypted(&stored));
+    must(check, "predict --artifact m.dsmf --data new.csv --verify");
+    assert!(
+        !cli("", "predict --artifact m.dsmf --data new.csv").0,
+        "read without the key"
+    );
+    // decrypting keeps the signature valid
+    must(check, "decrypt --in m.dsmf --out plain.dsmf");
+    must(
+        "DSML_HYBRID_PUBLIC_FILE=s.seed.pub",
+        "predict --artifact plain.dsmf --data new.csv --verify",
+    );
+
+    // releases: version 2 is accepted, going back to version 1 is not
+    std::fs::copy(d.join("m.dsmf"), d.join("old.dsmf")).unwrap();
+    must(sign, "release --artifact old.dsmf --name churn --version 1");
+    must(sign, "release --artifact m.dsmf --name churn --version 2");
+    must(
+        check,
+        "accept-release --artifact old.dsmf --name churn --state seen.json",
+    );
+    must(
+        check,
+        "accept-release --artifact m.dsmf --name churn --state seen.json",
+    );
+    let (ok, out) = cli(
+        check,
+        "accept-release --artifact old.dsmf --name churn --state seen.json",
+    );
+    assert!(!ok && out.contains("rollback"), "{out}");
+
+    must(sign, "provenance --artifact m.dsmf --materials train.csv --repository https://example.com/r --commit abc123");
+    let out = must(check, "verify-provenance --artifact m.dsmf");
+    assert!(out.contains("train.csv") && out.contains("abc123"), "{out}");
+    let (ok, _) = cli(
+        check,
+        "verify-provenance --artifact plain.dsmf --provenance m.dsmf.intoto.jsonl",
+    );
+    assert!(!ok, "provenance of another file");
     let _ = std::fs::remove_dir_all(&d);
 }

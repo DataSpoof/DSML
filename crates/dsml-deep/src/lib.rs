@@ -26,11 +26,13 @@
 //! assert!((ps.get("fc.weight").unwrap().data[0] - 2.0).abs() < 0.05);
 //! ```
 
+pub mod adversarial;
 pub mod init;
 pub mod layers;
 pub mod mlp;
 pub mod optim;
 pub mod params;
+pub mod private;
 pub mod schedule;
 pub mod train;
 

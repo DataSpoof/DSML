@@ -5,12 +5,17 @@
 //! dsml info
 //! dsml models
 //! dsml train       --config mlpilot.yaml
-//! dsml fit         --model NAME [--params JSON] --train CSV --target COL --out MODEL.dsmf [--sign]
+//! dsml fit         --model NAME [--params JSON] --train CSV --target COL --out MODEL.dsmf [--sign] [--encrypt]
 //! dsml predict     --artifact MODEL.dsmf --data CSV [--proba] [--verify]
 //! dsml fit-predict --model NAME [--params JSON] --train CSV --target COL --test CSV [--proba]
 //! dsml export-onnx --artifact MODEL.dsmf --out MODEL.onnx [--verify]
 //! dsml validate-config --config mlpilot.yaml
-//! dsml keygen      --out publisher.seed        (Ed25519; prints the public key)
+//! dsml keygen      --out FILE [--kind ed25519|hybrid|encryption]
+//! dsml encrypt     --in FILE --out FILE        (and `decrypt`)
+//! dsml release     --artifact MODEL.dsmf --name NAME --version N [--min-version N] [--days 90]
+//! dsml accept-release --artifact MODEL.dsmf --name NAME --state trusted.json
+//! dsml provenance  --artifact MODEL.dsmf [--materials A.csv,B.yaml] [--repository URL --commit ID]
+//! dsml verify-provenance --artifact MODEL.dsmf
 //! dsml sbom        --lock Cargo.lock [--format cyclonedx|spdx] [--name dsml] [--version 0.1.0]
 //! dsml gym-serve   [--host 127.0.0.1] [--port 5000] [--token-env VAR] [--max-instances 64]
 //! ```
@@ -20,24 +25,27 @@
 //! port), then serves until `POST /v1/shutdown/`. With `--token-env VAR` every request must
 //! send `Authorization: Bearer $VAR`. Binding a non-loopback host requires a token.
 //!
-//! Signing keys come from the environment (key id: `DSML_KEY_ID`, default `dsml-cli`):
-//! * `DSML_ED25519_SEED_FILE`: a file holding a 64-hex-character Ed25519 seed (signs and verifies);
-//! * `DSML_ED25519_PUBLIC`: a 64-hex-character Ed25519 public key (verify only);
-//! * `DSML_SIGNING_KEY`: a shared HMAC-SHA256 secret of at least 32 bytes.
+//! `release` signs name, version, hash and expiry date; `accept-release` refuses anything older than
+//! what the state file has seen, so an attacker cannot serve an outdated model. `provenance` records
+//! what a model was made from, in the in-toto/SLSA format.
+//!
+//! Signing and encryption keys come from the environment; see [`dsml::keys`].
 
 use dsml::backend::{MLBackend, RustBackend};
 use dsml::config::{BackendKind, MlPilotConfig};
+use dsml::keys::{encryption_key, signer, verifier, write_secret};
 use dsml_core::json::Json;
 use dsml_core::{DsmlError, Matrix, ParamValue, Params, Result};
 use dsml_data::csv::{read_csv, CsvOptions};
 use dsml_data::frame::DataFrame;
+use dsml_security::envelope::{self, KeyWrapper, LocalKey};
 use dsml_security::Signer;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Options that never take a value. A value after one of them is an error rather than being
 /// swallowed, so `--verify key.seed` cannot silently turn signature verification off.
-const BOOL_FLAGS: [&str; 3] = ["sign", "verify", "proba"];
+const BOOL_FLAGS: [&str; 4] = ["sign", "verify", "proba", "encrypt"];
 
 fn args_map(args: &[String]) -> Result<(BTreeMap<String, String>, Vec<String>)> {
     let mut kv = BTreeMap::new();
@@ -74,24 +82,37 @@ fn req<'a>(kv: &'a BTreeMap<String, String>, k: &str) -> Result<&'a str> {
         .ok_or_else(|| DsmlError::invalid(format!("missing --{k}")))
 }
 
-fn signer() -> Result<Signer> {
-    let id = std::env::var("DSML_KEY_ID").unwrap_or_else(|_| "dsml-cli".to_string());
-    if let Ok(path) = std::env::var("DSML_ED25519_SEED_FILE") {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| DsmlError::security(format!("cannot read {path}: {e}")))?;
-        let seed = Signer::parse_public_key(&text)
-            .map_err(|_| DsmlError::security("the seed file must hold 64 hex characters"))?;
-        return Signer::ed25519(&id, &seed);
+/// Load a model, checking its signature with `--verify` and decrypting it if necessary.
+fn load_model(path: &str, verify: bool) -> Result<RustBackend> {
+    let s = if verify { Some(verifier()?) } else { None };
+    let k = encryption_key()?;
+    let keys = k.as_ref().map(|k| k as &dyn KeyWrapper);
+    RustBackend::load_with(Path::new(path), s.as_ref(), keys)
+}
+
+/// Save a model, with `--sign` and `--encrypt` as given.
+fn save_model(b: &RustBackend, path: &Path, sign: bool, encrypt: bool) -> Result<()> {
+    let s = if sign { Some(signer()?) } else { None };
+    if encrypt {
+        b.save_encrypted(path, s.as_ref(), &need_encryption_key()?)
+    } else {
+        b.save(path, s.as_ref())
     }
-    if let Ok(pk) = std::env::var("DSML_ED25519_PUBLIC") {
-        return Signer::ed25519_verifier(&id, &Signer::parse_public_key(&pk)?);
-    }
-    let key = std::env::var("DSML_SIGNING_KEY").map_err(|_| {
-        DsmlError::security(
-            "no signing key: set DSML_ED25519_SEED_FILE, DSML_ED25519_PUBLIC or DSML_SIGNING_KEY",
-        )
-    })?;
-    Signer::new(&id, key.as_bytes())
+}
+
+fn need_encryption_key() -> Result<LocalKey> {
+    encryption_key()?.ok_or_else(|| {
+        DsmlError::security("no encryption key: set DSML_ENCRYPTION_KEY_FILE (make one with `dsml keygen --kind encryption`)")
+    })
+}
+
+fn number(kv: &BTreeMap<String, String>, k: &str) -> Result<Option<u64>> {
+    kv.get(k)
+        .map(|v| {
+            v.parse()
+                .map_err(|_| DsmlError::invalid(format!("--{k} must be a whole number")))
+        })
+        .transpose()
 }
 
 fn parse_params(s: Option<&String>) -> Result<Params> {
@@ -194,16 +215,88 @@ fn run(args: &[String]) -> Result<Json> {
         )),
         "keygen" => {
             let out = req(&kv, "out")?;
-            if Path::new(out).exists() {
-                return Err(DsmlError::invalid(format!("{out} already exists; refusing to overwrite a key")));
+            let key = dsml_security::ed25519::generate_seed();
+            let kind = kv.get("kind").map_or("ed25519", String::as_str);
+            let mut j = Json::object().with("seed_file", out).with("kind", kind);
+            let to_verifiers = "keep the seed file secret; distribute the public key to verifiers";
+            match kind {
+                "ed25519" => {
+                    write_secret(Path::new(out), &dsml_security::to_hex(&key))?;
+                    let pk = dsml_security::ed25519::public_key(&key);
+                    j.insert("public_key", dsml_security::to_hex(&pk));
+                    j.insert("note", to_verifiers);
+                }
+                "hybrid" => {
+                    // 2 kB of hex is too long for a terminal, so the public key goes to a file
+                    let public = format!("{out}.pub");
+                    let s = Signer::hybrid("k", &key)?;
+                    write_secret(Path::new(out), &dsml_security::to_hex(&key))?;
+                    std::fs::write(&public, dsml_security::to_hex(s.hybrid_public_key().unwrap_or_default()))?;
+                    j.insert("public_key_file", public);
+                    j.insert("note", to_verifiers);
+                }
+                "encryption" => {
+                    write_secret(Path::new(out), &dsml_security::to_hex(&key))?;
+                    j.insert("note", "whoever has this file can read and write encrypted models; without it they are lost");
+                }
+                k => return Err(DsmlError::invalid(format!("unknown key kind `{k}` (ed25519 | hybrid | encryption)"))),
             }
-            let seed = dsml_security::ed25519::generate_seed();
-            std::fs::write(out, dsml_security::to_hex(&seed))?;
-            let pk = dsml_security::ed25519::public_key(&seed);
-            Ok(Json::object()
-                .with("seed_file", out)
-                .with("public_key", dsml_security::to_hex(&pk))
-                .with("note", "keep the seed file secret; distribute the public key to verifiers"))
+            Ok(j)
+        }
+        "encrypt" | "decrypt" => {
+            let (input, out) = (req(&kv, "in")?, req(&kv, "out")?);
+            let key = need_encryption_key()?;
+            let data = std::fs::read(input)?;
+            let done = if cmd == "encrypt" { envelope::encrypt(&data, &key)? } else { envelope::decrypt(&data, &key)? };
+            std::fs::write(out, &done)?;
+            // a model's signature covers the decrypted bytes, so it stays valid
+            let sig = dsml::backend::sidecar(Path::new(input), ".sig");
+            if sig.exists() && input != out {
+                std::fs::copy(&sig, dsml::backend::sidecar(Path::new(out), ".sig"))?;
+            }
+            Ok(Json::object().with("ok", true).with("out", out).with("bytes", done.len()))
+        }
+        "release" => {
+            use dsml_security::release::Release;
+            let art = req(&kv, "artifact")?;
+            let version = number(&kv, "version")?.ok_or_else(|| DsmlError::invalid("missing --version"))?;
+            let days = number(&kv, "days")?.unwrap_or(90);
+            let days = u32::try_from(days).map_err(|_| DsmlError::invalid("--days is too large"))?;
+            let mut r = Release::new(req(&kv, "name")?, version, &std::fs::read(art)?, days);
+            r.min_version = number(&kv, "min-version")?.unwrap_or(0);
+            let out = kv.get("out").cloned().unwrap_or_else(|| format!("{art}.release.json"));
+            std::fs::write(&out, r.sign(&signer()?)?)?;
+            Ok(Json::object().with("ok", true).with("release", out).with("version", version).with("expires", r.expires))
+        }
+        "accept-release" => {
+            use dsml_security::release::TrustStore;
+            let art = req(&kv, "artifact")?;
+            let doc = kv.get("release").cloned().unwrap_or_else(|| format!("{art}.release.json"));
+            let mut store = TrustStore::open(Path::new(req(&kv, "state")?))?;
+            let r = store.accept(req(&kv, "name")?, &std::fs::read_to_string(doc)?, &std::fs::read(art)?, &verifier()?)?;
+            Ok(Json::object().with("ok", true).with("name", r.name).with("version", r.version).with("expires", r.expires))
+        }
+        "provenance" => {
+            use dsml_security::provenance::Provenance;
+            let art = req(&kv, "artifact")?;
+            let builder = kv.get("builder").map_or("dsml-cli", String::as_str);
+            let mut p = Provenance::new(kv.get("name").map_or(art, String::as_str), &std::fs::read(art)?, builder);
+            for file in kv.get("materials").into_iter().flat_map(|m| m.split(',')) {
+                p = p.material(file.trim(), &std::fs::read(file.trim())?);
+            }
+            if let (Some(repo), Some(id)) = (kv.get("repository"), kv.get("commit")) {
+                p = p.commit(repo, id);
+            }
+            let out = kv.get("out").cloned().unwrap_or_else(|| format!("{art}.intoto.jsonl"));
+            std::fs::write(&out, p.sign(&signer()?)?)?;
+            Ok(Json::object().with("ok", true).with("provenance", out))
+        }
+        "verify-provenance" => {
+            use dsml_security::provenance::Provenance;
+            let art = req(&kv, "artifact")?;
+            let doc = kv.get("provenance").cloned().unwrap_or_else(|| format!("{art}.intoto.jsonl"));
+            let p = Provenance::verify(&std::fs::read_to_string(doc)?, &std::fs::read(art)?, &verifier()?)?;
+            Ok(Json::object().with("ok", true).with("statement", p.statement()))
         }
         "sbom" => {
             use dsml_security::supply_chain::{parse_cargo_lock, sbom_json, spdx_json, utc_timestamp};
@@ -251,8 +344,7 @@ fn run(args: &[String]) -> Result<Json> {
                 if let Some(dir) = p.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                let s = if cfg.sign { Some(signer()?) } else { None };
-                b.save(&p, s.as_ref())?;
+                save_model(&b, &p, cfg.sign, has("encrypt"))?;
                 out.insert("model_path", p.to_string_lossy().to_string());
                 out.insert("signed", cfg.sign);
             }
@@ -263,18 +355,16 @@ fn run(args: &[String]) -> Result<Json> {
             let mut b = RustBackend::new(req(&kv, "model")?, &parse_params(kv.get("params"))?)?;
             b.fit(&x, &y)?;
             b.feature_names = Some(names.clone());
-            let s = if has("sign") { Some(signer()?) } else { None };
             let out = req(&kv, "out")?;
-            b.save(Path::new(out), s.as_ref())?;
-            let mut j = Json::object().with("ok", true).with("model", b.model_name.as_str()).with("artifact", out).with("signed", s.is_some()).with("features", strs(&names)).with("dropped_categorical", strs(&dropped));
+            save_model(&b, Path::new(out), has("sign"), has("encrypt"))?;
+            let mut j = Json::object().with("ok", true).with("model", b.model_name.as_str()).with("artifact", out).with("signed", has("sign")).with("encrypted", has("encrypt")).with("features", strs(&names)).with("dropped_categorical", strs(&dropped));
             if let Some(c) = classes {
                 j.insert("classes", strs(&c));
             }
             Ok(j)
         }
         "predict" => {
-            let s = if has("verify") { Some(signer()?) } else { None };
-            let b = RustBackend::load(Path::new(req(&kv, "artifact")?), s.as_ref())?;
+            let b = load_model(req(&kv, "artifact")?, has("verify"))?;
             let df = read_csv(req(&kv, "data")?, &CsvOptions::default())?;
             let (x, _, _) = features(&df, b.feature_names.as_deref())?;
             let mut j = Json::object().with("ok", true).with("model", b.model_name.as_str()).with("predictions", nums(&b.predict(&x)?));
@@ -284,8 +374,7 @@ fn run(args: &[String]) -> Result<Json> {
             Ok(j)
         }
         "export-onnx" => {
-            let s = if has("verify") { Some(signer()?) } else { None };
-            let b = RustBackend::load(Path::new(req(&kv, "artifact")?), s.as_ref())?;
+            let b = load_model(req(&kv, "artifact")?, has("verify"))?;
             let bytes = dsml::onnx::export_onnx(b.estimator())?;
             let out = req(&kv, "out")?;
             std::fs::write(out, &bytes)?;
@@ -320,9 +409,8 @@ fn run(args: &[String]) -> Result<Json> {
                 cfg.shard = Some((r.parse().map_err(|_| DsmlError::invalid("bad shard rank"))?, w.parse().map_err(|_| DsmlError::invalid("bad shard world"))?));
             }
             let report = b.fit_stream(&Source::from_path(req(&kv, "train")?), &cfg)?;
-            let s = if has("sign") { Some(signer()?) } else { None };
             let out = req(&kv, "out")?;
-            b.save(Path::new(out), s.as_ref())?;
+            save_model(&b, Path::new(out), has("sign"), has("encrypt"))?;
             Ok(Json::object()
                 .with("ok", true)
                 .with("model", b.model_name.as_str())
@@ -348,9 +436,8 @@ fn run(args: &[String]) -> Result<Json> {
         }
         "model-card" => {
             use dsml::governance::{CardContext, ModelCard, ModelCardInput};
-            let s = if has("verify") { Some(signer()?) } else { None };
             let art = req(&kv, "artifact")?;
-            let b = RustBackend::load(Path::new(art), s.as_ref())?;
+            let b = load_model(art, has("verify"))?;
             let target = req(&kv, "target")?;
             let load = |path: &str| -> Result<(Matrix, Vec<f64>, Vec<String>, DataFrame)> {
                 let df = read_csv(path, &CsvOptions::default())?;
@@ -399,8 +486,7 @@ fn run(args: &[String]) -> Result<Json> {
             write_card(kv.get("out"), card.to_json(), card.to_markdown())
         }
         "explain" => {
-            let s = if has("verify") { Some(signer()?) } else { None };
-            let b = RustBackend::load(Path::new(req(&kv, "artifact")?), s.as_ref())?;
+            let b = load_model(req(&kv, "artifact")?, has("verify"))?;
             let df = read_csv(req(&kv, "data")?, &CsvOptions::default())?;
             let (x, names, _) = features(&df, b.feature_names.as_deref())?;
             let row: usize = kv.get("row").map(|r| r.parse()).transpose().map_err(|_| DsmlError::invalid("--row must be a row index"))?.unwrap_or(0);
@@ -414,7 +500,7 @@ fn run(args: &[String]) -> Result<Json> {
         }
         "manifest" => {
             let art = req(&kv, "artifact")?;
-            let b = RustBackend::load(Path::new(art), None)?;
+            let b = load_model(art, false)?;
             let (x, y, _, _, _) = load_xy(req(&kv, "train")?, req(&kv, "target")?)?;
             let seed: u64 = kv.get("seed").and_then(|v| v.parse().ok()).unwrap_or(0);
             let m = dsml::governance::ReproManifest::record(b.estimator(), seed, &std::fs::read(art)?, &[("train", &x, Some(&y))]);
@@ -457,7 +543,7 @@ fn run(args: &[String]) -> Result<Json> {
             dsml::rl::gym_server::serve(listener, cfg)?;
             Ok(Json::object().with("ok", true).with("stopped", true))
         }
-        _ => Err(DsmlError::invalid("usage: dsml <info|models|train|fit|predict|fit-predict|export-onnx|validate-config|keygen|sbom|fit-stream|data-card|model-card|explain|manifest|verify-manifest|gym-serve> [--options]  (see crate docs)")),
+        _ => Err(DsmlError::invalid("usage: dsml <info|models|train|fit|predict|fit-predict|export-onnx|validate-config|keygen|encrypt|decrypt|release|accept-release|provenance|verify-provenance|sbom|fit-stream|data-card|model-card|explain|manifest|verify-manifest|gym-serve> [--options]  (see crate docs)")),
     }
 }
 

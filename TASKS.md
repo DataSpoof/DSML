@@ -15,6 +15,11 @@ Planned work is described in [ROADMAP.md](ROADMAP.md).
 | SHA-256/HMAC, signing, differential privacy, PII redaction, access control, audit log, sandbox | ✅ | `dsml-security` |
 | DSMF artifacts, safetensors, `.npy` | ✅ | `dsml-serialization` |
 | ONNX export (about 45 model kinds) and import (reference interpreter), GGUF read/write with K- and I-quants, safe PyTorch checkpoint loading (zip, zip64, legacy) | ✅ | `dsml::onnx`, `dsml-serialization::{onnx, onnx_runtime, gguf, torch}`; verified locally: ONNX against onnxruntime (45 exports, 113 operator cases), 21 GGUF block types bit-exact against gguf-py, PyTorch checkpoints against torch |
+| Model encryption, ML-DSA-65, releases with rollback protection, provenance | ✅ | `dsml-security::{envelope, mldsa, release, provenance}` |
+| API keys with scopes and expiry, extraction monitoring, TLS | ✅ | `dsml-security::{apikeys, extraction}`, `dsml-serve`, `integrations/dsml-tls` |
+| DP-SGD, adversarial attacks and training, poisoning checks, robust federated averaging | ✅ | `dsml-deep::{private, adversarial}`, `dsml-security::poison`, `dsml-distributed::{robust, secagg}` |
+| Tool permissions, leak detection, red-team suite | ✅ | `dsml-llm::{tools, leak, redteam}` |
+| Operating-system sandbox | 🟡 | `integrations/dsml-sandbox`: complete on Linux, resources only on Windows, no macOS |
 | Ed25519 signing, ChaCha20-Poly1305 AEAD, CycloneDX/SPDX SBOM | ✅ | `dsml-security::{ed25519, aead, supply_chain}`, `dsml keygen`, `dsml sbom` |
 | Logging, metrics, tracing, profiler, experiment tracking, lineage | ✅ | `dsml-observability` |
 

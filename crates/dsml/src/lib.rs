@@ -50,6 +50,7 @@ pub mod config;
 #[doc(hidden)]
 pub mod fuzz;
 pub mod governance;
+pub mod keys;
 pub mod onnx;
 pub mod registry;
 pub mod stream;

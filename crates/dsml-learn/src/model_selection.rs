@@ -824,12 +824,12 @@ impl HalvingGridSearchCV {
                 // final ranking uses only the last (largest-budget) round
                 self.core
                     .finish(rows.into_iter().take(keep).collect(), x, y)?;
+                // but the report keeps every round (`n_samples` tells them apart)
+                self.core.cv_results_ = all_rows;
                 break;
             }
             budget = (budget * f).min(n);
         }
-        let final_rows = std::mem::take(&mut self.core.cv_results_);
-        self.core.cv_results_ = final_rows;
         Ok(())
     }
 }
@@ -1003,6 +1003,11 @@ mod tests {
         let mut hs = HalvingGridSearchCV::new(Box::new(Ridge::default()), grid);
         hs.fit(&xr, &yr).unwrap();
         assert!(hs.core.best_score_ > 0.9);
+        // every round is reported: all six candidates first, then the survivors on more rows
+        let rows = &hs.core.cv_results_;
+        let first = rows[0].n_samples;
+        assert_eq!(rows.iter().filter(|r| r.n_samples == first).count(), 6);
+        assert!(rows.last().unwrap().n_samples > first);
         let (sz, _tr, te) = learning_curve(&lr, &x, &y, &[0.2, 1.0], 3, "accuracy").unwrap();
         assert!(sz[0] < sz[1] && te[1] > 0.6);
         let (_, p_scores, p) = permutation_test_score(&lr, &x, &y, 3, "accuracy", 5, 0).unwrap();

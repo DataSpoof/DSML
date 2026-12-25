@@ -8,7 +8,9 @@ audited ecosystem crates.
 |---|---|---|
 | `dsml-cloud` | Amazon S3, Azure Blob/ADLS, Google Cloud Storage, local files | `object_store` |
 | `dsml-identity` | OIDC SSO (Okta, Entra ID, Google, Auth0, Keycloak, Ping, Cognito) plus role mapping; plugs into `dsml-serve` | `jsonwebtoken`, `ureq` (rustls) |
-| `dsml-secrets` | HashiCorp Vault KV v2 and Transit, with AppRole or Kubernetes auth. Model-signing keys come from Vault; cloud KMS is reached via Vault | `ureq` (rustls) |
+| `dsml-secrets` | HashiCorp Vault KV v2 and Transit, with AppRole or Kubernetes auth. Model-signing keys come from Vault; cloud KMS is reached via Vault. `VaultKey` encrypts model files with a Transit key that never leaves Vault | `ureq` (rustls) |
+| `dsml-tls` | TLS and mutual TLS for the inference server; the `dsml-serve-tls` program is `dsml-serve` plus `--tls-*` options | `rustls` |
+| `dsml-sandbox` | Runs untrusted programs with limits on files, network, memory and time (complete on Linux, resources only on Windows) | Landlock, seccomp, Job Objects |
 | `dsml-tracking` | MLflow and Weights & Biases | `ureq` (rustls) |
 | `dsml-sql` | PostgreSQL (and Redshift, AlloyDB, CockroachDB), Snowflake SQL API, BigQuery | `postgres`, `ureq` |
 | `dsml-grpc` | gRPC inference service (`proto/dsml.proto`) | `tonic`, `prost` |

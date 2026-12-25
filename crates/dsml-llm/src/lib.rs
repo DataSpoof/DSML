@@ -10,6 +10,9 @@
 //! * [`tokenizer`] — `Tokenizer` trait, character tokenizer, BPE adapter
 //! * [`rag`] — chunking, embeddings, vector store, hybrid (BM25 + vector) retrieval, grounded prompts
 //! * [`guard`] — prompt-injection heuristics, PII / secret redaction, input limits
+//! * [`tools`] — permission checks for tool calls, with confirmation and untrusted-text tracking
+//! * [`leak`] — answers checked for system-prompt leaks, secrets and personal data
+//! * [`redteam`] — repeatable attack suite for language-model applications
 //! * [`chat`] — chat message templates
 //!
 //! These models are meant for education, research, on-device and domain-specific use
@@ -21,10 +24,13 @@ pub mod chat;
 pub mod generate;
 pub mod guard;
 pub mod hf;
+pub mod leak;
 pub mod model;
 pub mod quant;
 pub mod rag;
+pub mod redteam;
 pub mod tokenizer;
+pub mod tools;
 
 pub use generate::{beam_search, generate, SamplerConfig};
 pub use model::{Gpt, GptConfig, QuantMethod, QuantizedWeights, TrainConfig};

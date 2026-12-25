@@ -13,12 +13,13 @@ use crate::registry::make_estimator;
 use dsml_core::json::Json;
 use dsml_core::{DsmlError, Estimator, Matrix, Params, Result};
 use dsml_learn::model_selection::cross_val_score;
-use dsml_security::Signer;
+use dsml_security::envelope::{self, KeyWrapper};
+use dsml_security::{Signature, Signer};
 use dsml_serialization::state_codec::{
     estimator_from_artifact, estimator_to_artifact, is_state_artifact,
 };
 use dsml_serialization::ModelArtifact;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Backend contract shared with MLPilot.
 pub trait MLBackend {
@@ -52,6 +53,20 @@ pub(crate) fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T>
     })
 }
 
+/// `path` with `suffix` appended to the file name.
+pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(suffix);
+    p.into()
+}
+
+/// The text of the `.sig` side-car of a model file.
+pub fn read_signature(path: &Path) -> Result<String> {
+    let p = sidecar(path, ".sig");
+    std::fs::read_to_string(&p)
+        .map_err(|e| DsmlError::security(format!("no signature: cannot read {}: {e}", p.display())))
+}
+
 /// Native DSML backend.
 #[derive(Clone)]
 pub struct RustBackend {
@@ -76,11 +91,78 @@ impl RustBackend {
     }
     /// Load a fitted model; verifies the detached signature when a signer is given.
     pub fn load(path: &Path, signer: Option<&Signer>) -> Result<Self> {
-        let a = match signer {
+        Self::load_with(path, signer, None)
+    }
+    /// Like [`load`](Self::load), and decrypts the file first if it is encrypted. The signature covers
+    /// the decrypted model.
+    pub fn load_with(
+        path: &Path,
+        signer: Option<&Signer>,
+        keys: Option<&dyn KeyWrapper>,
+    ) -> Result<Self> {
+        use std::io::Read;
+        let mut head = [0u8; 8];
+        let encrypted = std::fs::File::open(path)?.read_exact(&mut head).is_ok()
+            && envelope::is_encrypted(&head);
+        if encrypted {
+            let sig = signer.map(|_| read_signature(path)).transpose()?;
+            let bytes = std::fs::read(path)?;
+            return Self::from_bytes(&bytes, signer.zip(sig.as_deref()), keys);
+        }
+        Self::from_artifact(&match signer {
             Some(s) => ModelArtifact::load_verified(path, s)?,
             None => ModelArtifact::load(path)?,
+        })
+    }
+    /// Load from memory: decrypt if necessary, check the signature if one is given with its
+    /// verifier, then parse.
+    pub fn from_bytes(
+        bytes: &[u8],
+        signature: Option<(&Signer, &str)>,
+        keys: Option<&dyn KeyWrapper>,
+    ) -> Result<Self> {
+        let decrypted;
+        let plain = if envelope::is_encrypted(bytes) {
+            let keys = keys.ok_or_else(|| {
+                DsmlError::security(format!(
+                    "the model is encrypted with the key `{}`: supply it (command line: \
+                     DSML_ENCRYPTION_KEY_FILE)",
+                    envelope::key_id(bytes).unwrap_or_default()
+                ))
+            })?;
+            decrypted = envelope::decrypt(bytes, keys)?;
+            &decrypted
+        } else {
+            bytes
         };
-        let model = load_estimator_artifact(&a)?;
+        if let Some((signer, sig)) = signature {
+            signer.verify(plain, &Signature::decode(sig.trim())?)?;
+        }
+        Self::from_artifact(&ModelArtifact::from_bytes(plain)?)
+    }
+    /// Save encrypted, and signed when a signer is given (`.sig` side-car over the decrypted model).
+    pub fn save_encrypted(
+        &self,
+        path: &Path,
+        signer: Option<&Signer>,
+        keys: &dyn KeyWrapper,
+    ) -> Result<()> {
+        self.check_fitted()?;
+        let plain = self.artifact()?.to_bytes();
+        if let Some(s) = signer {
+            std::fs::write(sidecar(path, ".sig"), s.sign(&plain)?.encode())?;
+        }
+        Ok(std::fs::write(path, envelope::encrypt(&plain, keys)?)?)
+    }
+    fn artifact(&self) -> Result<ModelArtifact> {
+        let mut a = estimator_to_artifact(self.model.as_ref())?;
+        if let Some(f) = &self.feature_names {
+            a.strings.insert("feature_names".into(), f.clone());
+        }
+        Ok(a)
+    }
+    fn from_artifact(a: &ModelArtifact) -> Result<Self> {
+        let model = load_estimator_artifact(a)?;
         Ok(RustBackend {
             model_name: a.model_type.clone(),
             params: model.get_params(),
@@ -138,10 +220,7 @@ impl MLBackend for RustBackend {
     }
     fn save(&self, path: &Path, signer: Option<&Signer>) -> Result<()> {
         self.check_fitted()?;
-        let mut a = estimator_to_artifact(self.model.as_ref())?;
-        if let Some(f) = &self.feature_names {
-            a.strings.insert("feature_names".into(), f.clone());
-        }
+        let a = self.artifact()?;
         match signer {
             Some(s) => a.save_signed(path, s),
             None => a.save(path),

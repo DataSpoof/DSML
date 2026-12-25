@@ -9,12 +9,56 @@
 //! TLS is required except for `http://127.0.0.1` / `localhost` development servers.
 
 use dsml_core::{DsmlError, Result};
+use dsml_security::envelope::KeyWrapper;
 use dsml_security::Signer;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 fn err(e: impl std::fmt::Display) -> DsmlError {
     DsmlError::Io(format!("vault: {e}"))
+}
+
+/// Encrypts model files with a Vault Transit key: every file has its own data key, which only Vault can
+/// decrypt. Vault in turn can keep its keys in a cloud KMS or an HSM.
+///
+/// ```no_run
+/// # fn main() -> dsml_core::Result<()> {
+/// let keys = dsml_secrets::VaultKey::new(dsml_secrets::Vault::from_env()?, "models");
+/// let file = dsml_security::envelope::encrypt(b"model", &keys)?;
+/// # Ok(()) }
+/// ```
+#[derive(Debug)]
+pub struct VaultKey {
+    vault: Vault,
+    key: String,
+    id: String,
+}
+
+impl VaultKey {
+    /// `key` is the name of a key in Vault's Transit engine.
+    pub fn new(vault: Vault, key: &str) -> Self {
+        VaultKey {
+            vault,
+            key: key.to_string(),
+            id: format!("vault:{key}"),
+        }
+    }
+}
+
+impl KeyWrapper for VaultKey {
+    fn key_id(&self) -> &str {
+        &self.id
+    }
+    fn wrap(&self, data_key: &[u8; 32]) -> Result<Vec<u8>> {
+        Ok(self.vault.encrypt(&self.key, data_key)?.into_bytes())
+    }
+    fn unwrap(&self, wrapped: &[u8]) -> Result<[u8; 32]> {
+        let text = std::str::from_utf8(wrapped).map_err(err)?;
+        self.vault
+            .decrypt(&self.key, text)?
+            .try_into()
+            .map_err(|_| err("this is not a wrapped data key"))
+    }
 }
 
 /// A Vault client.
@@ -84,10 +128,12 @@ fn unb64(s: &str) -> Result<Vec<u8>> {
 impl Vault {
     fn check_addr(addr: &str) -> Result<String> {
         let a = addr.trim_end_matches('/').to_string();
-        if a.starts_with("https://")
-            || a.starts_with("http://127.0.0.1")
-            || a.starts_with("http://localhost")
-        {
+        // compare the whole host: http://localhost.example.com is not this machine
+        let host = a
+            .strip_prefix("http://")
+            .and_then(|r| r.split(['/', '?', '#']).next())
+            .map(|h| h.rsplit_once(':').map_or(h, |(h, _)| h));
+        if a.starts_with("https://") || matches!(host, Some("127.0.0.1" | "localhost")) {
             Ok(a)
         } else {
             Err(DsmlError::security("VAULT_ADDR must use https"))
@@ -392,6 +438,19 @@ mod tests {
             Signer::ed25519_verifier("prod-2026", &dsml_security::ed25519::public_key(&[7u8; 32]))
                 .unwrap();
         verifier.verify(b"model bytes", &sig).unwrap();
+        for bad in [
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com:8200",
+            "http://127.0.0.1@example.com",
+        ] {
+            assert!(Vault::with_token(bad, "t").is_err(), "{bad}");
+        }
+        let keys = VaultKey::new(Vault::with_token(&v.addr, &v.token).unwrap(), "dsml");
+        let file = dsml_security::envelope::encrypt(b"model", &keys).unwrap();
+        assert_eq!(
+            dsml_security::envelope::decrypt(&file, &keys).unwrap(),
+            b"model"
+        );
         let ct = v.encrypt("dsml", b"customer data").unwrap();
         assert!(ct.starts_with("vault:v1:"));
         assert_eq!(v.decrypt("dsml", &ct).unwrap(), b"customer data");

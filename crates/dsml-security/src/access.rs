@@ -110,16 +110,23 @@ impl AccessControl {
         );
         Ok(())
     }
-    /// Issue an API key; only its SHA-256 hash is stored.
-    pub fn issue_api_key(&mut self, id: &str, rng: &mut dsml_core::Rng) -> Result<String> {
+    /// Issue an API key with 256 bits of operating-system randomness; only its SHA-256 hash is
+    /// stored. It replaces the principal's previous key. For keys that expire or are limited to
+    /// some models, see [`crate::apikeys`].
+    pub fn issue_api_key(&mut self, id: &str) -> Result<String> {
         let p = self
             .principals
             .get_mut(id)
             .ok_or_else(|| DsmlError::security(format!("unknown principal `{id}`")))?;
-        let raw: Vec<u8> = (0..32).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-        let key = format!("dsml_{}", crate::crypto::to_hex(&raw));
+        let key = format!("dsml_{}", crate::rng::token(32));
         p.key_hash = Some(sha256(key.as_bytes()));
         Ok(key)
+    }
+    /// Invalidate the principal's API key. Returns whether there was one.
+    pub fn revoke_api_key(&mut self, id: &str) -> bool {
+        self.principals
+            .get_mut(id)
+            .is_some_and(|p| p.key_hash.take().is_some())
     }
     /// Authenticate an API key, returning the principal id.
     pub fn authenticate(&self, id: &str, api_key: &str) -> Result<&str> {
@@ -158,7 +165,11 @@ impl AccessControl {
     }
 }
 
-/// Token-bucket rate limiter keyed by client.
+/// Clients a [`RateLimiter`] remembers at once.
+const MAX_CLIENTS: usize = 100_000;
+
+/// Token-bucket rate limiter keyed by client. Its memory is bounded: clients whose bucket has
+/// refilled are forgotten when the table is full, and if none has, new clients are refused.
 pub struct RateLimiter {
     capacity: f64,
     refill_per_sec: f64,
@@ -173,12 +184,32 @@ impl RateLimiter {
             buckets: Mutex::new(HashMap::new()),
         }
     }
+    /// A long-term average of `per_sec`, with bursts of ten seconds' worth.
+    pub fn with_burst(per_sec: f64) -> Self {
+        Self::new((10.0 * per_sec).max(1.0), per_sec)
+    }
+    /// The most that can ever be consumed at once.
+    pub fn capacity(&self) -> f64 {
+        self.capacity
+    }
     /// Try to consume `cost` tokens; `Err` when the client is over its rate.
     pub fn check(&self, client: &str, cost: f64) -> Result<()> {
         self.check_at(client, cost, Instant::now())
     }
     pub fn check_at(&self, client: &str, cost: f64, now: Instant) -> Result<()> {
+        if !(cost >= 0.0) {
+            return Err(DsmlError::invalid("the cost must not be negative"));
+        }
         let mut b = self.buckets.lock().expect("rate limiter lock");
+        if b.len() >= MAX_CLIENTS && !b.contains_key(client) {
+            b.retain(|_, (tokens, at)| {
+                let idle = now.saturating_duration_since(*at).as_secs_f64();
+                *tokens + idle * self.refill_per_sec < self.capacity
+            });
+            if b.len() >= MAX_CLIENTS {
+                return Err(DsmlError::security("rate limiter is full"));
+            }
+        }
         let entry = b.entry(client.to_string()).or_insert((self.capacity, now));
         let elapsed = now.saturating_duration_since(entry.1).as_secs_f64();
         entry.0 = (entry.0 + elapsed * self.refill_per_sec).min(self.capacity);
@@ -214,7 +245,7 @@ impl TenantQuotas {
         })?;
         let mut used = self.used.lock().expect("quota lock");
         let u = used.entry(key).or_insert(0);
-        if *u + amount > limit {
+        if amount > limit.saturating_sub(*u) {
             return Err(DsmlError::resource(format!(
                 "tenant `{tenant}` exceeded its `{resource}` quota of {limit}"
             )));
@@ -245,10 +276,13 @@ mod tests {
             ac.authorize("eve", Permission::ReadModel, "acme").is_err(),
             "tenant isolation"
         );
-        let mut rng = dsml_core::Rng::new(1);
-        let key = ac.issue_api_key("alice", &mut rng).unwrap();
+        let old = ac.issue_api_key("alice").unwrap();
+        let key = ac.issue_api_key("alice").unwrap();
+        assert!(old != key && ac.authenticate("alice", &old).is_err());
         assert!(ac.authenticate("alice", &key).is_ok());
         assert!(ac.authenticate("alice", "dsml_wrong").is_err());
+        assert!(ac.revoke_api_key("alice") && !ac.revoke_api_key("alice"));
+        assert!(ac.authenticate("alice", &key).is_err());
 
         let rl = RateLimiter::new(2.0, 1.0);
         let t0 = Instant::now();
@@ -256,6 +290,8 @@ mod tests {
         assert!(rl.check_at("c", 1.0, t0).is_ok());
         assert!(rl.check_at("c", 1.0, t0).is_err());
         assert!(rl.check_at("c", 1.0, t0 + Duration::from_secs(1)).is_ok());
+
+        assert!(rl.check_at("c", -5.0, t0).is_err(), "no refunds");
 
         let mut q = TenantQuotas::default();
         q.set_limit("acme", "predictions", 10);

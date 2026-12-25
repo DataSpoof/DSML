@@ -24,6 +24,7 @@ How it works
 * ``nb::emit("name", &value)`` sends any ``Debug`` value (numbers, strings, vectors, nested
   vectors) back to Python, where it appears as ``rs["name"]`` (the ``rs`` dict in the notebook).
   Use it to plot results with matplotlib.
+* Programs run in the notebook's own folder, so relative file paths work as in Python cells.
 * ``%%rust --gpu`` builds against ``bindings/dsml-gpu`` too (wgpu; needs its crates in the local
   cargo cache or network access).
 * The first cell compiles the whole library (a few minutes); later cells rebuild only the cell.
@@ -146,21 +147,12 @@ def _parse_value(text: str):
         return t
 
 
-def build(code: str, gpu: bool = False, quiet: bool = True, name: str | None = None) -> str:
-    """Write the cell, build it, and return the path of the executable.
-
-    Each cell becomes its own binary, `src/bin/cell_<hash>.rs`, named after a hash of its
-    source. Unchanged cells are not rebuilt, and several notebooks can run at the same time
-    (cargo serialises the builds; no two cells share a source file or an executable).
-    `name` additionally keeps a copy of the program as `src/bin/NAME.rs`.
-    """
+def write_cell(code: str, gpu: bool = False) -> tuple[str, str, str]:
+    """Write a cell as `src/bin/cell_<hash>.rs`; returns (runner folder, binary name, file)."""
     d = _runner(gpu)
     src = wrap(code)
     bins = os.path.join(d, "src", "bin")
     os.makedirs(bins, exist_ok=True)
-    stale_main = os.path.join(d, "src", "main.rs")  # left by older versions of this helper
-    if os.path.exists(stale_main):
-        os.remove(stale_main)
     bin_name = "cell_" + hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
     path = os.path.join(bins, bin_name + ".rs")
     if not os.path.exists(path):
@@ -170,10 +162,27 @@ def build(code: str, gpu: bool = False, quiet: bool = True, name: str | None = N
         os.replace(tmp, path)
     else:
         os.utime(path)
+    return d, bin_name, path
+
+
+def build(code: str, gpu: bool = False, quiet: bool = True, name: str | None = None) -> str:
+    """Write the cell, build it, and return the path of the executable.
+
+    Each cell becomes its own binary, `src/bin/cell_<hash>.rs`, named after a hash of its
+    source. Unchanged cells are not rebuilt, and several notebooks can run at the same time
+    (cargo serialises the builds; no two cells share a source file or an executable).
+    `name` additionally keeps a copy of the program as `src/bin/NAME.rs`.
+    """
+    d, bin_name, path = write_cell(code, gpu)
+    src = wrap(code)
+    bins = os.path.dirname(path)
+    stale_main = os.path.join(d, "src", "main.rs")  # left by older versions of this helper
+    if os.path.exists(stale_main):
+        os.remove(stale_main)
     if name:
         with open(os.path.join(bins, name + ".rs"), "w", encoding="utf-8", newline="\n") as f:
             f.write(src)
-    _prune(bins, keep=300)
+    _prune(bins, keep=1000)
     cmd = ["cargo", "build", "--release", "--offline", "--bin", bin_name, "--message-format=short"]
     if quiet:
         cmd.append("--quiet")
@@ -205,13 +214,16 @@ def _prune(bins: str, keep: int) -> None:
             pass
 
 
-def run(code: str, gpu: bool = False, quiet: bool = True, name: str | None = None, results: dict | None = None, echo=print) -> dict:
-    """Build and run a Rust snippet; printed lines are echoed, emitted values are returned."""
+def run(code: str, gpu: bool = False, quiet: bool = True, name: str | None = None, results: dict | None = None, echo=print, cwd: str | None = None) -> dict:
+    """Build and run a Rust snippet; printed lines are echoed, emitted values are returned.
+
+    The program runs in `cwd` (default: the `notebooks` folder).
+    """
     exe = build(code, gpu=gpu, quiet=quiet, name=name)
     results = {} if results is None else results
     env = dict(os.environ)
     env.setdefault("RUST_BACKTRACE", "1")
-    proc = subprocess.Popen([exe], cwd=NB_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=env)
+    proc = subprocess.Popen([exe], cwd=cwd or NB_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=env)
     assert proc.stdout is not None
     for line in proc.stdout:
         if line.startswith("@@DSML "):
@@ -238,4 +250,4 @@ def load_ipython_extension(ip):
         name = None
         if "--name" in args:
             name = args[args.index("--name") + 1]
-        run(cell, gpu=gpu, quiet=quiet, name=name, results=ip.user_ns["rs"])
+        run(cell, gpu=gpu, quiet=quiet, name=name, results=ip.user_ns["rs"], cwd=os.getcwd())

@@ -1,5 +1,7 @@
 # DSML example notebooks
 
+Looking for one particular algorithm? See [`examples/notebooks/`](../examples/notebooks/README.md): one notebook per algorithm, on real data.
+
 These are standard Python 3 Jupyter notebooks. `%load_ext dsml_nb` adds a `%%rust` cell magic:
 
 * Each Rust cell is compiled against this repository's `dsml` crate (in `.rust_runner/`) and run.

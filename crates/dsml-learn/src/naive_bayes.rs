@@ -261,9 +261,9 @@ impl DiscreteNB {
                             .map(|j| total_f[j] - self.counts.get(c, j) + a)
                             .collect();
                         let s: f64 = comp.iter().sum();
-                        let lw: Vec<f64> = comp.iter().map(|v| (v / s).ln()).collect();
-                        let norm: f64 = lw.iter().map(|v| v.abs()).sum();
-                        lw.iter().map(|v| v / norm).collect()
+                        // no weight normalisation, as with scikit-learn's default `norm=False`:
+                        // dividing by the sum over all features flattens every probability to 1/k
+                        comp.iter().map(|v| (v / s).ln()).collect()
                     })
                     .collect();
                 Matrix::from_fn(x.nrows(), k, |r, c| -dot(x.row(r), &w[c]))
@@ -408,5 +408,22 @@ mod tests {
             assert!((p.row(0).iter().sum::<f64>() - 1.0).abs() < 1e-9);
         }
         assert!(MultinomialNB(1.0).fit(&x, &y).is_err());
+    }
+    #[test]
+    fn complement_nb_probabilities_match_sklearn() {
+        let x = Matrix::from_rows(vec![
+            vec![2.0, 1.0, 0.0],
+            vec![0.0, 1.0, 3.0],
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 2.0],
+        ])
+        .unwrap();
+        let mut m = ComplementNB(1.0);
+        m.fit(&x, &[0.0, 1.0, 0.0, 1.0]).unwrap();
+        let q = Matrix::from_rows(vec![vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 2.0]]).unwrap();
+        let p = m.predict_proba(&q).unwrap();
+        // scikit-learn 1.10: ComplementNB().fit(x, y).predict_proba(q)
+        assert!((p.get(0, 0) - 0.837_209_302).abs() < 1e-8);
+        assert!((p.get(1, 0) - 0.055_746_730_9).abs() < 1e-8);
     }
 }

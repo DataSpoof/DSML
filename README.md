@@ -133,7 +133,10 @@ cargo run --release -p dsml --example tiny_gpt      # train a tiny GPT, retrieva
 cargo run --release -p dsml --example domains_tour  # one call into each AI domain
 ```
 
-Prefer notebooks? [`notebooks/`](notebooks/README.md) has 19 of them, from a first tour to GPU training.
+Prefer notebooks?
+
+- 📓 [**Learn one algorithm at a time**](examples/notebooks/README.md): 245 notebooks, one per algorithm, each on real data and with plain explanations. You can read them on GitHub, results included.
+- [`notebooks/`](notebooks/README.md): 19 tours by topic, from a first look to GPU training.
 
 ## 🧩 What's inside
 
@@ -428,11 +431,22 @@ dependencies. See the [serving guide](docs/serving.md) for the full lifecycle.
 
 - **Code-free models:** loading a DSML model never runs pickle code. PyTorch checkpoints go through an
   allow-listed reader that never runs code either.
-- **Signed models:** Ed25519 or HMAC signatures, plus a signed hub for sharing models between teams.
+- **Signed and encrypted models:** Ed25519, post-quantum hybrid (ML-DSA-65) or HMAC signatures, encryption with keys
+  that can stay in Vault or a cloud KMS, rollback protection and signed provenance.
+- **Protected server:** API keys with expiry, scopes and rate limits, detection of model copying, and
+  TLS with client certificates ([`dsml-tls`](integrations/README.md)).
 - **Hardened parsers:** size limits throughout, guards against decompression bombs, and nightly fuzzing.
 - **Small `unsafe` surface:** only the SIMD kernels and the tracking allocator use it, and CI enforces the list.
-- **Privacy tools:** differential privacy, PII redaction, access control and tamper-evident audit logs.
-- **Verifiable releases:** the release workflow produces SBOMs, Sigstore signatures and SLSA provenance.
+- **Privacy tools:** private training (DP-SGD) with a proven bound, secure aggregation, PII redaction, access control
+  and audit logs with signed checkpoints.
+- **Attack testing:** FGSM and PGD attacks, adversarial training, poisoning and backdoor checks, and robust
+  federated averaging.
+- **Safer language-model apps:** permission checks for every tool call and retrieved document, leak detection, and a
+  red-team suite.
+- **Verifiable releases:** the release workflow produces SBOMs, Sigstore signatures and SLSA provenance, and CI checks
+  that builds are reproducible.
+
+The cryptography is checked against official test vectors but has not been audited by an outside party.
 
 Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
@@ -476,7 +490,7 @@ To reproduce the benchmarks:
 | [Migrating from scikit-learn](docs/migrating-from-sklearn.md) | [Algorithms](ALGORITHMS.md) | [Roadmap](ROADMAP.md) |
 | [Serving models](docs/serving.md) | [Benchmarks](BENCHMARKS.md) | [Changelog](CHANGELOG.md) |
 | [Integrations](integrations/README.md) | [Architecture](docs/architecture.md) | [Tasks and status](TASKS.md) |
-| [Notebooks](notebooks/README.md) | [API stability](docs/stability.md) | [Releasing](RELEASING.md) |
+| [Notebook per algorithm](examples/notebooks/README.md) · [Tours](notebooks/README.md) | [API stability](docs/stability.md) | [Releasing](RELEASING.md) |
 | [Security policy](SECURITY.md) | [Compliance mapping](docs/compliance.md) | [Contributing](CONTRIBUTING.md) |
 
 For the Rust API reference, run `cargo doc --workspace --no-deps --open`.

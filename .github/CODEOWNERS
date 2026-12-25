@@ -1,0 +1,11 @@
+# Who must review what. Takes effect with the branch rule "Require review from Code Owners".
+*                          @DataSpoof
+
+# security-critical: read these changes with extra care
+/crates/dsml-security/     @DataSpoof
+/crates/dsml-core/src/simd.rs              @DataSpoof
+/crates/dsml-observability/src/alloc.rs    @DataSpoof
+/integrations/dsml-sandbox/                @DataSpoof
+/integrations/dsml-tls/                    @DataSpoof
+/.github/                  @DataSpoof
+/deny.toml                 @DataSpoof

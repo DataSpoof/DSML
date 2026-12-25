@@ -1,6 +1,6 @@
 //! Statistical hypothesis tests (inferential statistics).
 
-use crate::distributions::{norm_cdf, ChiSquared, Continuous, FDist, StudentT};
+use crate::special::{beta_inc, erfc, gamma_q};
 use crate::stats::{mean, rank, variance};
 use dsml_core::{DsmlError, Result};
 
@@ -18,8 +18,25 @@ impl TestResult {
     }
 }
 
+// Upper tails are computed directly. `1 - cdf` cannot go below about 1e-16, so every
+// strong result would be reported as exactly 0.
+
 fn two_sided_t(t: f64, df: f64) -> f64 {
-    2.0 * (1.0 - StudentT { df }.cdf(t.abs()))
+    if t.is_infinite() {
+        return 0.0;
+    }
+    beta_inc(df / 2.0, 0.5, df / (df + t * t))
+}
+
+fn chi2_upper(stat: f64, df: f64) -> f64 {
+    if stat <= 0.0 {
+        return 1.0;
+    }
+    gamma_q(df / 2.0, stat / 2.0)
+}
+
+fn f_upper(f: f64, d1: f64, d2: f64) -> f64 {
+    beta_inc(d2 / 2.0, d1 / 2.0, d2 / (d2 + d1 * f))
 }
 
 /// One-sample t-test of H0: mean(x) = mu.
@@ -78,7 +95,7 @@ pub fn chisquare(observed: &[f64], expected: &[f64]) -> Result<TestResult> {
     let df = observed.len() as f64 - 1.0;
     Ok(TestResult {
         statistic: stat,
-        p_value: 1.0 - ChiSquared { df }.cdf(stat),
+        p_value: chi2_upper(stat, df),
         df: Some(df),
     })
 }
@@ -107,7 +124,7 @@ pub fn chi2_contingency(table: &[Vec<f64>]) -> Result<TestResult> {
     let df = ((r - 1) * (c - 1)) as f64;
     Ok(TestResult {
         statistic: stat,
-        p_value: 1.0 - ChiSquared { df }.cdf(stat),
+        p_value: chi2_upper(stat, df),
         df: Some(df),
     })
 }
@@ -142,7 +159,7 @@ pub fn f_oneway(groups: &[&[f64]]) -> Result<TestResult> {
     let p = if f.is_infinite() {
         0.0
     } else {
-        1.0 - FDist { d1: dfb, d2: dfw }.cdf(f)
+        f_upper(f, dfb, dfw)
     };
     Ok(TestResult {
         statistic: f,
@@ -189,10 +206,14 @@ pub fn ks_2samp(a: &[f64], b: &[f64]) -> Result<TestResult> {
     }
     let en = ((na * nb) as f64 / (na + nb) as f64).sqrt();
     let lambda = (en + 0.12 + 0.11 / en) * d;
-    let mut p = 0.0;
-    for k in 1..=100 {
-        let k = k as f64;
-        p += 2.0 * (-1f64).powf(k - 1.0) * (-2.0 * k * k * lambda * lambda).exp();
+    // The alternating series only converges for lambda > 0: at 0 its partial sums are 0 or 2,
+    // and below 0.2 the true value is 1 to more than 12 digits.
+    let mut p = if lambda < 0.2 { 1.0 } else { 0.0 };
+    if lambda >= 0.2 {
+        for k in 1..=100 {
+            let k = k as f64;
+            p += 2.0 * (-1f64).powf(k - 1.0) * (-2.0 * k * k * lambda * lambda).exp();
+        }
     }
     Ok(TestResult {
         statistic: d,
@@ -230,7 +251,7 @@ pub fn mann_whitney_u(a: &[f64], b: &[f64]) -> Result<TestResult> {
     let z = if sigma == 0.0 { 0.0 } else { (u1 - mu) / sigma };
     Ok(TestResult {
         statistic: u1,
-        p_value: 2.0 * (1.0 - norm_cdf(z.abs())),
+        p_value: erfc(z.abs() / std::f64::consts::SQRT_2),
         df: None,
     })
 }
@@ -250,6 +271,28 @@ pub fn normality_r2(x: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ks_of_identical_samples_is_not_significant() {
+        let a: Vec<f64> = (0..50).map(|i| i as f64).collect();
+        let r = ks_2samp(&a, &a).unwrap();
+        assert_eq!((r.statistic, r.p_value), (0.0, 1.0));
+        let b: Vec<f64> = a.iter().map(|v| v + 1.0).collect();
+        assert!(ks_2samp(&a, &b).unwrap().p_value > 0.99);
+        let c: Vec<f64> = a.iter().map(|v| v + 40.0).collect();
+        assert!(ks_2samp(&a, &c).unwrap().p_value < 1e-6);
+    }
+    #[test]
+    fn tail_probabilities_keep_their_precision() {
+        // reference values: scipy.stats sf()
+        let close = |a: f64, b: f64| assert!((a / b - 1.0).abs() < 1e-6, "{a:e} vs {b:e}");
+        close(two_sided_t(20.0, 30.0), 6.749_083_665_771_29e-19);
+        close(two_sided_t(-0.5, 7.0), 0.632_407_135_689_284_4);
+        close(chi2_upper(200.0, 5.0), 2.840_622_898_641_553e-41);
+        close(chi2_upper(3.0, 4.0), 0.557_825_400_371_074_8);
+        close(f_upper(1180.16, 2.0, 147.0), 2.856_974_630_988_681e-91);
+        close(erfc(12.0 / 2f64.sqrt()), 3.552_964_224_155_306e-33);
+        assert_eq!(chi2_upper(0.0, 3.0), 1.0);
+    }
     #[test]
     fn known_results() {
         let a = [5.1, 4.9, 5.6, 5.8, 6.0, 5.5, 5.3];

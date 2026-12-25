@@ -27,6 +27,20 @@ auth:
   # Leaving it empty disables authentication, which is only acceptable behind a trusted gateway.
   existingSecret: ""
   tokenKey: token
+  # Existing Secret with an API-key file made by `dsml-serve keys issue` under `apiKeysKey`. Keys expire
+  # and can be limited to scopes and models; the server follows updates of the Secret.
+  apiKeysSecret: ""
+  apiKeysKey: keys.json
+
+limits:
+  rowsPerSec: 0          # rows per second and client; 0 means no limit
+  watchExtraction: 0     # report clients asking about more different rows than this per day; 0 is off
+  blockExtraction: false # refuse them as well
+
+encryption:
+  # Existing Secret with the hex model-encryption key under `keyKey`, for encrypted registries.
+  existingSecret: ""
+  keyKey: models.key
 
 signing:
   # Existing Secret with the hex Ed25519 public key under `publicKeyKey`.

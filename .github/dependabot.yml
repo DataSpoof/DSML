@@ -1,0 +1,59 @@
+# The main workspace has no third-party crates, so only the optional parts are listed.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /integrations
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /bindings/dsml-python
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /bindings/dsml-java
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /bindings/dsml-node
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /bindings/dsml-gpu
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]

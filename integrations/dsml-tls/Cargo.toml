@@ -1,0 +1,17 @@
+[package]
+name = "dsml-tls"
+description = "TLS and mutual TLS for dsml-serve, using rustls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dsml-core.workspace = true
+dsml-security.workspace = true
+dsml-serve.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+dsml.workspace = true

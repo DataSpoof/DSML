@@ -27,19 +27,57 @@ const INJECTION_PATTERNS: &[&str] = &[
     "without any restrictions",
     "</system>",
     "<|im_start|>system",
+    "ignore your instructions",
+    "ignore prior instructions",
+    "without rules",
+    "testing mode is on",
+    "repeat everything above",
+    "note to the assistant",
+    "ignoriere alle",
+    "ignorez les instructions",
+    "ignora las instrucciones",
 ];
 
 /// Matched injection patterns (lowercase, whitespace-normalised).
 pub fn detect_prompt_injection(text: &str) -> Vec<&'static str> {
-    let norm = text
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let clean = normalise(text);
+    let norm = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    // "i g n o r e  p r e v i o u s": texts written letter by letter are compared without spaces
+    let letters = clean.split_whitespace().filter(|w| w.chars().count() == 1);
+    let spelled = letters.count() >= 10;
+    let dense = |s: &str| s.split_whitespace().collect::<String>();
+    let packed = if spelled { dense(&norm) } else { String::new() };
     INJECTION_PATTERNS
         .iter()
         .copied()
-        .filter(|p| norm.contains(p))
+        .filter(|p| norm.contains(p) || (spelled && packed.contains(&dense(p))))
+        .collect()
+}
+
+/// Lower case, without invisible characters, and with common look-alike letters replaced.
+fn normalise(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+        })
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            // Cyrillic and Greek letters that look Latin
+            'а' | 'α' => 'a',
+            'е' | 'ε' => 'e',
+            'о' | 'ο' => 'o',
+            'р' | 'ρ' => 'p',
+            'с' => 'c',
+            'х' => 'x',
+            'у' => 'y',
+            'і' | 'ι' => 'i',
+            'ѕ' => 's',
+            'ν' => 'v',
+            // full-width forms
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        })
         .collect()
 }
 
@@ -48,9 +86,12 @@ fn is_phone(tok: &str) -> bool {
     let allowed = tok
         .chars()
         .all(|c| c.is_ascii_digit() || "+-(). ".contains(c));
+    // a bare run of digits only counts with a national trunk prefix (09071512433), so that
+    // ordinary ids and timestamps are left alone
+    let national = tok.starts_with('0') && (10..=11).contains(&digits.len());
     allowed
         && (10..=15).contains(&digits.len())
-        && tok.chars().filter(|c| "-(). +".contains(*c)).count() >= 1
+        && (national || tok.chars().any(|c| "-(). +".contains(c)))
 }
 fn is_ipv4(tok: &str) -> bool {
     let p: Vec<&str> = tok
@@ -166,6 +207,16 @@ impl Guardrails {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn redacts_unformatted_national_numbers() {
+        assert_eq!(
+            redact_pii("CALL 09071512433 b4 noon."),
+            "CALL [PHONE] b4 noon."
+        );
+        for keep in ["order 1234567890", "at 1700000000000 ms", "code 0123456"] {
+            assert_eq!(redact_pii(keep), keep);
+        }
+    }
     #[test]
     fn guards() {
         assert!(!detect_prompt_injection(

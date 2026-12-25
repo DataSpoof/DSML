@@ -1,14 +1,16 @@
 //! Artifact signing and verification with key identifiers and key rotation.
 //!
-//! Two algorithms are supported:
+//! Three algorithms are supported:
 //!
 //! * **HMAC-SHA256** (`Signer::new`) — a shared secret. This proves integrity and that the artifact came
 //!   from a holder of the key, for example an organisation's own model registry.
 //! * **Ed25519** (`Signer::ed25519`, `Signer::ed25519_verifier`) — public-key signatures (RFC 8032).
 //!   A publisher signs with a private seed, and anyone can verify with the public key alone. Use this
 //!   for models distributed to third parties.
+//! * **Ed25519 + ML-DSA-65** (`Signer::hybrid`, `Signer::hybrid_verifier`) — both signatures must
+//!   verify, so models stay protected even against a future quantum computer.
 //!
-//! A `Signer` can hold keys of both kinds (one key ring). Verification picks the key by id
+//! A `Signer` can hold keys of all kinds (one key ring). Verification picks the key by id
 //! and fails closed on:
 //! * an unknown id;
 //! * an algorithm mismatch;
@@ -16,6 +18,7 @@
 
 use crate::crypto::{constant_time_eq, from_hex, hmac_sha256, to_hex};
 use crate::ed25519;
+use crate::mldsa::{self, Level};
 use dsml_core::{DsmlError, Result};
 
 /// Signature algorithm.
@@ -23,19 +26,28 @@ use dsml_core::{DsmlError, Result};
 pub enum SigAlg {
     HmacSha256,
     Ed25519,
+    /// Ed25519 and ML-DSA-65 together.
+    Hybrid,
 }
 
 impl SigAlg {
-    fn tag(self) -> &'static str {
+    pub(crate) fn parse(tag: &str) -> Option<Self> {
+        [SigAlg::HmacSha256, SigAlg::Ed25519, SigAlg::Hybrid]
+            .into_iter()
+            .find(|a| a.tag() == tag)
+    }
+    pub(crate) fn tag(self) -> &'static str {
         match self {
             SigAlg::HmacSha256 => "hmac-sha256",
             SigAlg::Ed25519 => "ed25519",
+            SigAlg::Hybrid => "ed25519+mldsa65",
         }
     }
     fn hex_len(self) -> usize {
         match self {
             SigAlg::HmacSha256 => 64,
             SigAlg::Ed25519 => 128,
+            SigAlg::Hybrid => 2 * (64 + 3309),
         }
     }
 }
@@ -59,15 +71,8 @@ impl Signature {
             (Some(a), Some(k), Some(m)) => (a, k, m),
             _ => return Err(DsmlError::security("malformed signature string")),
         };
-        let alg = match a {
-            "hmac-sha256" => SigAlg::HmacSha256,
-            "ed25519" => SigAlg::Ed25519,
-            _ => {
-                return Err(DsmlError::security(format!(
-                    "unsupported signature algorithm `{a}`"
-                )))
-            }
-        };
+        let alg = SigAlg::parse(a)
+            .ok_or_else(|| DsmlError::security(format!("unsupported signature algorithm `{a}`")))?;
         if m.len() != alg.hex_len() || !m.bytes().all(|b| b.is_ascii_hexdigit()) || k.is_empty() {
             return Err(DsmlError::security("malformed signature string"));
         }
@@ -82,14 +87,55 @@ impl Signature {
 #[derive(Clone)]
 enum Key {
     Hmac(Vec<u8>),
-    Ed25519Secret { seed: [u8; 32], public: [u8; 32] },
+    Ed25519Secret {
+        seed: [u8; 32],
+        public: [u8; 32],
+    },
     Ed25519Public([u8; 32]),
+    HybridSecret {
+        ed: [u8; 32],
+        pq: [u8; 32],
+        public: Vec<u8>,
+    },
+    HybridPublic(Vec<u8>),
+}
+
+/// Bytes of a hybrid public key: Ed25519 (32) followed by ML-DSA-65 (1952).
+pub const HYBRID_PUBLIC_LEN: usize = 32 + 1952;
+
+/// What both halves of a hybrid signature sign. The prefix keeps either half from being passed off
+/// as a plain Ed25519 or ML-DSA signature of the payload.
+fn hybrid_message(payload: &[u8]) -> Vec<u8> {
+    [b"dsml-hybrid-signature/1\0", payload].concat()
+}
+
+/// Independent secret seeds for the two algorithms, derived from one.
+fn hybrid_seeds(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    (
+        hmac_sha256(seed, b"dsml-hybrid/1 ed25519"),
+        hmac_sha256(seed, b"dsml-hybrid/1 ml-dsa-65"),
+    )
+}
+
+fn hybrid_verify(public: &[u8], payload: &[u8], sig: &[u8]) -> bool {
+    if public.len() != HYBRID_PUBLIC_LEN || sig.len() < 64 {
+        return false;
+    }
+    let msg = hybrid_message(payload);
+    let (ed_pk, pq_pk) = public.split_at(32);
+    let (ed_sig, pq_sig) = sig.split_at(64);
+    let ed_ok = match (ed_pk.try_into(), ed_sig.try_into()) {
+        (Ok(pk), Ok(s)) => ed25519::verify(pk, &msg, s).is_ok(),
+        _ => false,
+    };
+    ed_ok && mldsa::verify(Level::MlDsa65, pq_pk, &msg, b"", pq_sig).is_ok()
 }
 
 impl Key {
     fn alg(&self) -> SigAlg {
         match self {
             Key::Hmac(_) => SigAlg::HmacSha256,
+            Key::HybridSecret { .. } | Key::HybridPublic(_) => SigAlg::Hybrid,
             _ => SigAlg::Ed25519,
         }
     }
@@ -169,6 +215,46 @@ impl Signer {
             active: None,
         })
     }
+    /// Post-quantum signer from a 32-byte secret seed: every signature consists of an Ed25519 and an
+    /// ML-DSA-65 signature, and **both** must verify. It stays secure if either algorithm is broken.
+    /// Publish [`Signer::hybrid_public_key`].
+    pub fn hybrid(key_id: &str, seed: &[u8; 32]) -> Result<Self> {
+        check_id(key_id)?;
+        let (ed, pq) = hybrid_seeds(seed);
+        let mut public = ed25519::public_key(&ed).to_vec();
+        public.extend(mldsa::public_key(Level::MlDsa65, &pq));
+        Ok(Signer {
+            keys: vec![(key_id.to_string(), Key::HybridSecret { ed, pq, public })],
+            active: Some(0),
+        })
+    }
+    /// Verify-only key ring holding a hybrid public key ([`HYBRID_PUBLIC_LEN`] bytes).
+    pub fn hybrid_verifier(key_id: &str, public_key: &[u8]) -> Result<Self> {
+        let mut ring = Signer {
+            keys: vec![],
+            active: None,
+        };
+        ring.add_hybrid_public(key_id, public_key)?;
+        Ok(ring)
+    }
+    /// Trust an additional hybrid public key for verification.
+    pub fn add_hybrid_public(&mut self, key_id: &str, public_key: &[u8]) -> Result<()> {
+        check_id(key_id)?;
+        if public_key.len() != HYBRID_PUBLIC_LEN {
+            return Err(DsmlError::security(format!(
+                "a hybrid public key has {HYBRID_PUBLIC_LEN} bytes"
+            )));
+        }
+        self.push(key_id, Key::HybridPublic(public_key.to_vec()), false);
+        Ok(())
+    }
+    /// The public key of the active signing key, if it is a hybrid key.
+    pub fn hybrid_public_key(&self) -> Option<&[u8]> {
+        match &self.keys[self.active?].1 {
+            Key::HybridSecret { public, .. } => Some(public),
+            _ => None,
+        }
+    }
     /// Parse a 64-hex-character Ed25519 public key.
     pub fn parse_public_key(hex: &str) -> Result<[u8; 32]> {
         from_hex(hex.trim())
@@ -202,14 +288,15 @@ impl Signer {
         Ok(())
     }
     fn push(&mut self, id: &str, key: Key, activate: bool) {
+        let active = self.active.map(|a| self.keys[a].0.clone());
         self.keys.retain(|(k, _)| k != id);
         self.keys.push((id.to_string(), key));
-        if activate {
-            self.active = Some(self.keys.len() - 1);
-        } else if let Some(a) = self.active {
-            // `retain` may have shifted indices; re-resolve the active key by position
-            self.active = Some(a.min(self.keys.len() - 1));
-        }
+        // removing a key shifts positions, so find the active key again by its id
+        self.active = if activate {
+            Some(self.keys.len() - 1)
+        } else {
+            active.and_then(|a| self.keys.iter().position(|(k, _)| *k == a))
+        };
     }
     /// The Ed25519 public key of the active signing key, if it is an Ed25519 key.
     pub fn public_key(&self) -> Option<[u8; 32]> {
@@ -227,7 +314,13 @@ impl Signer {
         let sig_hex = match key {
             Key::Hmac(k) => to_hex(&hmac_sha256(k, payload)),
             Key::Ed25519Secret { seed, .. } => to_hex(&ed25519::sign(seed, payload)),
-            Key::Ed25519Public(_) => {
+            Key::HybridSecret { ed, pq, .. } => {
+                let msg = hybrid_message(payload);
+                let mut sig = ed25519::sign(ed, &msg).to_vec();
+                sig.extend(mldsa::sign(Level::MlDsa65, pq, &msg, b"")?);
+                to_hex(&sig)
+            }
+            Key::Ed25519Public(_) | Key::HybridPublic(_) => {
                 return Err(DsmlError::security(
                     "the active key is a public key and cannot sign",
                 ))
@@ -261,6 +354,9 @@ impl Signer {
             .ok_or_else(|| DsmlError::security("signature is not valid hex"))?;
         let ok = match key {
             Key::Hmac(k) => constant_time_eq(&given, &hmac_sha256(k, payload)),
+            Key::HybridSecret { public, .. } | Key::HybridPublic(public) => {
+                hybrid_verify(public, payload, &given)
+            }
             Key::Ed25519Secret { public, .. } | Key::Ed25519Public(public) => {
                 let s: [u8; 64] = given
                     .try_into()
@@ -293,6 +389,9 @@ mod tests {
             "old signatures still verify after rotation"
         );
         assert_eq!(Signature::decode(&sig2.encode()).unwrap(), sig2);
+        // replacing an old key must not move the active one
+        s.add_ed25519_public("k1", &[1u8; 32]).unwrap();
+        assert_eq!(s.sign(b"x").unwrap().key_id, "k2");
         assert!(Signer::new("weak", b"short").is_err());
         assert!(Signer::new("bad:id", &[1u8; 32]).is_err());
         assert!(!format!("{s:?}").contains('7'));
@@ -337,5 +436,24 @@ mod tests {
         assert!(ring.verify(b"weights", &sig).is_ok());
         assert!(Signature::decode("ed25519:k:abcd").is_err());
         assert!(Signature::decode("rsa:k:00").is_err());
+    }
+
+    #[test]
+    fn hybrid_needs_both_halves() {
+        let s = Signer::hybrid("pq", &[5u8; 32]).unwrap();
+        let wire = s.sign(b"weights").unwrap().encode();
+        let v = Signer::hybrid_verifier("pq", s.hybrid_public_key().unwrap()).unwrap();
+        let sig = Signature::decode(&wire).unwrap();
+        v.verify(b"weights", &sig).unwrap();
+        assert!(v.verify(b"weightz", &sig).is_err() && v.sign(b"x").is_err());
+        let other = Signer::hybrid("pq", &[6u8; 32]).unwrap();
+        let theirs = other.sign(b"weights").unwrap();
+        // swap in one half of a signature by another key: the remaining good half is not enough
+        for (a, b) in [(&sig, &theirs), (&theirs, &sig)] {
+            let mut mixed = sig.clone();
+            mixed.sig_hex = a.sig_hex[..128].to_string() + &b.sig_hex[128..];
+            assert!(v.verify(b"weights", &mixed).is_err());
+        }
+        assert!(Signature::decode(&wire[..wire.len() - 2]).is_err());
     }
 }

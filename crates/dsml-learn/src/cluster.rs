@@ -1314,7 +1314,7 @@ impl Clusterer for Birch {
 }
 
 // ================================================================ Gaussian mixture
-/// Gaussian mixture model fitted by EM ("full" or "diag" covariances), with
+/// Gaussian mixture model fitted by EM ("full", "tied", "diag" or "spherical" covariances), with
 /// k-means initialisation, BIC/AIC and soft assignments.
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct GaussianMixture {
@@ -1387,10 +1387,25 @@ impl GaussianMixture {
                 "must be in [1, n_samples]",
             ));
         }
+        if !matches!(
+            self.covariance_type.as_str(),
+            "full" | "tied" | "diag" | "spherical"
+        ) {
+            return Err(DsmlError::param(
+                "covariance_type",
+                format!(
+                    "unknown '{}' (full, tied, diag, spherical)",
+                    self.covariance_type
+                ),
+            ));
+        }
         let mut km = KMeans::new(k);
         km.random_state = self.random_state;
-        km.n_init = 1;
+        // EM only climbs to the nearest optimum, so a poor start is never repaired. Several
+        // k-means starts are cheap on small data; on large data they would dominate the fit.
+        km.n_init = if n <= 20_000 { 10 } else { 1 };
         let lab = km.fit_predict(x)?;
+        let diagonal = matches!(self.covariance_type.as_str(), "diag" | "spherical");
         let mut resp = Matrix::from_fn(n, k, |i, c| if lab[i] as usize == c { 1.0 } else { 0.0 });
         let mut prev = f64::NEG_INFINITY;
         self.converged_ = false;
@@ -1414,7 +1429,7 @@ impl GaussianMixture {
                         for a in 0..d {
                             let da = x.get(i, a) - self.means_.get(c, a);
                             for b in a..d {
-                                if self.covariance_type == "diag" && a != b {
+                                if diagonal && a != b {
                                     continue;
                                 }
                                 let v =
@@ -1431,9 +1446,23 @@ impl GaussianMixture {
                             cov.set(b, a, v);
                         }
                     }
+                    if self.covariance_type == "spherical" {
+                        let v = cov.diag().iter().sum::<f64>() / d as f64;
+                        for a in 0..d {
+                            cov.set(a, a, v);
+                        }
+                    }
                     cov
                 })
                 .collect();
+            if self.covariance_type == "tied" {
+                let shared = Matrix::from_fn(d, d, |a, b| {
+                    (0..k)
+                        .map(|c| self.weights_[c] * self.covariances_[c].get(a, b))
+                        .sum()
+                });
+                self.covariances_ = vec![shared; k];
+            }
             self.prepare()?;
             // E step
             let lj = self.log_joint(x);
@@ -1476,10 +1505,11 @@ impl GaussianMixture {
     fn n_parameters(&self) -> f64 {
         let d = self.means_.ncols() as f64;
         let k = self.n_components as f64;
-        let cov = if self.covariance_type == "diag" {
-            k * d
-        } else {
-            k * d * (d + 1.0) / 2.0
+        let cov = match self.covariance_type.as_str() {
+            "diag" => k * d,
+            "spherical" => k,
+            "tied" => d * (d + 1.0) / 2.0,
+            _ => k * d * (d + 1.0) / 2.0,
         };
         cov + k * d + k - 1.0
     }
@@ -1680,6 +1710,34 @@ impl Clusterer for AffinityPropagation {
 mod tests {
     use super::*;
     use dsml_evaluation::clustering::adjusted_rand_score;
+
+    #[test]
+    fn gaussian_mixture_covariance_types() {
+        let mut rng = Rng::new(3);
+        let x = Matrix::from_fn(300, 3, |i, j| {
+            (i % 3) as f64 * 6.0 + rng.normal() * (j + 1) as f64
+        });
+        let fit = |kind: &str| {
+            let mut m = GaussianMixture::new(3);
+            m.covariance_type = kind.into();
+            m.fit(&x).map(|_| m)
+        };
+        let (full, tied) = (fit("full").unwrap(), fit("tied").unwrap());
+        let (diag, sph) = (fit("diag").unwrap(), fit("spherical").unwrap());
+        // the more freedom, the better the fit
+        assert!(full.lower_bound_ >= diag.lower_bound_ && full.lower_bound_ >= tied.lower_bound_);
+        assert!(diag.lower_bound_ > sph.lower_bound_);
+        assert!(tied.covariances_[0].approx_eq(&tied.covariances_[2], 0.0));
+        for c in &sph.covariances_ {
+            assert!(c.get(0, 0) == c.get(2, 2) && c.get(0, 1) == 0.0);
+        }
+        let n: Vec<f64> = [&full, &tied, &diag, &sph]
+            .iter()
+            .map(|m| m.n_parameters())
+            .collect();
+        assert_eq!(n, [29.0, 17.0, 20.0, 14.0]);
+        assert!(fit("round").is_err());
+    }
 
     #[test]
     fn hamerly_matches_lloyd() {

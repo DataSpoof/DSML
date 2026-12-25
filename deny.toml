@@ -1,0 +1,16 @@
+# cargo-deny settings for the optional workspaces (integrations, bindings). The main workspace has no
+# third-party crates. Every exception needs a reason and goes away with the next upgrade.
+
+[advisories]
+# report unmaintained crates only where DSML depends on them directly
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2025-0020", reason = "pyo3: dsml-python does not call PyString::from_object; fixed by pyo3 0.24.1" },
+    { id = "RUSTSEC-2026-0177", reason = "pyo3: dsml-python does not call PyCFunction::new_closure; fixed by pyo3 0.29" },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml through object_store: slow parsing if the storage service itself is hostile; waiting for object_store" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml through object_store: memory use if the storage service itself is hostile; waiting for object_store" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
