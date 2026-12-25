@@ -11,4 +11,4 @@ repository.workspace = true
 dsml.workspace = true
 dsml-core.workspace = true
 serde_json.workspace = true
-rdkafka = { version = "0.37", features = ["cmake-build", "ssl-vendored"] }
+rdkafka = { version = "0.40", features = ["cmake-build", "ssl-vendored"] }
