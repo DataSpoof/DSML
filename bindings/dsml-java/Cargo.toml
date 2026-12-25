@@ -17,7 +17,7 @@ crate-type = ["cdylib"]
 dsml = { path = "../../crates/dsml" }
 dsml-core = { path = "../../crates/dsml-core" }
 dsml-security = { path = "../../crates/dsml-security" }
-jni = "0.21"
+jni = "0.22"
 
 [profile.release]
 debug = false
