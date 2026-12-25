@@ -212,7 +212,7 @@ impl InstanceSegmenter {
         }
         let cent: Vec<Option<(f32, f32)>> = sum
             .iter()
-            .map(|&(y, x, c)| (c > 0).then(|| (y / c as f32, x / c as f32)))
+            .map(|&(y, x, c)| (c > 0).then_some((y / c as f32, x / c as f32)))
             .collect();
         let mut sem = vec![0usize; n * n];
         let mut heat = vec![0.0f32; n * n];

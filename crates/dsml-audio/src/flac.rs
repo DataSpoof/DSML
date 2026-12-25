@@ -153,6 +153,16 @@ fn subframe(br: &mut BitReader, block: usize, bps: u32) -> Result<Vec<i64>> {
     }
     let bps = bps - wasted;
     let mut s: Vec<i64> = Vec::with_capacity(block);
+    // Predicted samples of a valid stream fit in `bps` bits. A corrupt one can make them grow
+    // without bound, so stop well before the i64 arithmetic below could overflow.
+    let limit = 1i64 << (bps + 8);
+    let in_range = |v: i64| {
+        if v.abs() < limit {
+            Ok(v)
+        } else {
+            Err(bad("sample out of range"))
+        }
+    };
     match ty {
         0 => {
             let v = br.signed(bps)?;
@@ -182,7 +192,7 @@ fn subframe(br: &mut BitReader, block: usize, bps: u32) -> Result<Vec<i64>> {
                     3 => 3 * s[i - 1] - 3 * s[i - 2] + s[i - 3],
                     _ => 4 * s[i - 1] - 6 * s[i - 2] + 4 * s[i - 3] - s[i - 4],
                 };
-                s.push(pred + r);
+                s.push(in_range(pred + r)?);
             }
         }
         32..=63 => {
@@ -212,7 +222,7 @@ fn subframe(br: &mut BitReader, block: usize, bps: u32) -> Result<Vec<i64>> {
                 for (j, c) in coefs.iter().enumerate() {
                     acc = acc.wrapping_add(c.wrapping_mul(s[i - 1 - j]));
                 }
-                s.push((acc >> shift) + r);
+                s.push(in_range((acc >> shift) + r)?);
             }
         }
         _ => return Err(bad("reserved subframe type")),
@@ -682,6 +692,39 @@ pub fn write_flac(a: &Audio, bits_per_sample: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found by fuzzing: a corrupt subframe whose predictions grow without bound is an error,
+    /// not an arithmetic overflow.
+    #[test]
+    fn runaway_predictor_is_rejected() {
+        const BLOCK: usize = 4096;
+        // (type, bits after the warm-up samples): fixed order 4, and LPC order 1 with
+        // precision 15, shift 0 and the largest coefficient
+        for (ty, order) in [(12u64, 4usize), (32, 1)] {
+            let mut w = BitWriter::new();
+            w.put(0, 1);
+            w.put(ty, 6);
+            w.put(0, 1); // no wasted bits
+            for _ in 0..order {
+                w.put(32_767, 16);
+            }
+            if ty == 32 {
+                w.put(14, 4);
+                w.put(0, 5);
+                w.put(16_383, 15);
+            }
+            w.put(0, 2); // 4-bit Rice parameters
+            w.put(0, 4); // one partition
+            w.put(15, 4); // escape: raw residuals
+            w.put(31, 5);
+            for _ in order..BLOCK {
+                w.put((1 << 30) - 1, 31);
+            }
+            w.put(0, 7);
+            let err = subframe(&mut BitReader { d: &w.out, bit: 0 }, BLOCK, 16).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{err}");
+        }
+    }
 
     fn tone(sr: u32, ch: u16, n: usize) -> Audio {
         let mut r = dsml_core::Rng::new(3);

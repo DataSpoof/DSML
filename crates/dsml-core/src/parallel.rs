@@ -57,7 +57,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 /// workers are started once and wait for jobs.
 ///
 /// Jobs own their data (`'static`), so callers share inputs through `Arc` and get results
-/// back by value: no `unsafe` is needed.
+/// back by value, all in safe Rust.
 struct StaticPool {
     tx: std::sync::Mutex<std::sync::mpsc::Sender<Job>>,
     threads: usize,

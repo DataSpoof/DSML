@@ -9,11 +9,18 @@ fn reload<T: dsml::core::Stateful>(v: &T, ty: &str) -> T {
     let bytes = a.to_bytes();
     let back: T =
         load_stateful(&ModelArtifact::from_bytes(&bytes).expect("parse"), ty).expect("load");
+    // everything the file stores except its creation time, which differs when the clock ticks
+    // over between the two saves
+    let b = save_stateful(&back, ty).unwrap();
+    assert_eq!(b.model_type, a.model_type);
+    assert_eq!(b.schema_version, a.schema_version);
     assert_eq!(
-        save_stateful(&back, ty).unwrap().to_bytes(),
-        bytes,
-        "{ty}: not byte-stable"
+        b.metadata.to_string_compact(),
+        a.metadata.to_string_compact(),
+        "{ty}: metadata changed"
     );
+    assert!(b.tensors == a.tensors, "{ty}: tensors changed");
+    assert_eq!(b.strings, a.strings, "{ty}: strings changed");
     back
 }
 
