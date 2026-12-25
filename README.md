@@ -2,131 +2,98 @@
   <img src="docs/assets/logo.png" alt="DSML: Rust-native, secure machine learning" width="640">
 </p>
 
-# DSML — Rust Based Machine Learning
+<h3 align="center">A Rust-native, security-first machine-learning library:<br>scikit-learn's workflow, extended to every major AI domain</h3>
 
-**A Rust-native, security-first machine-learning library that replaces scikit-learn and extends it to every major AI domain.**
+<p align="center">
+  <a href="https://github.com/DataSpoof/DSML/actions/workflows/ci.yml"><img src="https://github.com/DataSpoof/DSML/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/DataSpoof/DSML/actions/workflows/fuzz.yml"><img src="https://github.com/DataSpoof/DSML/actions/workflows/fuzz.yml/badge.svg?branch=main" alt="Nightly fuzzing status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f97316" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/version-0.1_pre--release-64748b" alt="Version 0.1, pre-release">
+  <img src="https://img.shields.io/badge/core_dependencies-0-16a34a" alt="Zero third-party dependencies in the core">
+</p>
 
-* **Language and dependencies**: written in Rust with **zero third-party crates** in the main workspace, and `unsafe` is denied workspace-wide.
-* **Scope**: 24 crates in five layers:
-  * classical ML;
-  * deep learning with autograd;
-  * the domains: NLP, LLMs, vision, audio, generative models, reinforcement learning, time series, graphs,
-    probabilistic programming and multimodal learning;
-  * the systems side: distributed training, AutoML and model optimisation.
-* **Python integration**: a CLI and a Python package let **MLPilot** switch between the DSML and scikit-learn engines with one line of `mlpilot.yaml`.
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-1.75+-1e293b?logo=rust&logoColor=white" alt="Rust 1.75 or newer">
+  <img src="https://img.shields.io/badge/Python-3.9+-1e293b?logo=python&logoColor=white" alt="Python 3.9 or newer">
+  <img src="https://img.shields.io/badge/Node.js-bindings-1e293b?logo=nodedotjs&logoColor=white" alt="Node.js bindings">
+  <img src="https://img.shields.io/badge/Java-bindings-1e293b?logo=openjdk&logoColor=white" alt="Java bindings">
+  <img src="https://img.shields.io/badge/ONNX-import_and_export-1e293b?logo=onnx&logoColor=white" alt="ONNX import and export">
+  <img src="https://img.shields.io/badge/Docker-distroless-1e293b?logo=docker&logoColor=white" alt="Distroless Docker image">
+  <img src="https://img.shields.io/badge/Kubernetes-Helm_chart-1e293b?logo=kubernetes&logoColor=white" alt="Helm chart for Kubernetes">
+</p>
 
-> **Status: v0.1, pre-release.** Everything described here exists and is tested. Read
-> [ROADMAP.md](ROADMAP.md) for what is **not** built yet, such as shipped pretrained weights, MPI/NCCL,
-> device-resident GPU tensors and HDF5/ORC writers. Measured performance is in [BENCHMARKS.md](BENCHMARKS.md).
+<p align="center">
+  <a href="#-quick-start">Quick start</a> ·
+  <a href="#-whats-inside">What's inside</a> ·
+  <a href="#-performance">Performance</a> ·
+  <a href="#-python">Python</a> ·
+  <a href="#-serving-and-enterprise">Serving</a> ·
+  <a href="#-documentation">Documentation</a> ·
+  <a href="ROADMAP.md">Roadmap</a>
+</p>
 
-## Benefits
+---
 
-* **Safe model files.** Loading a scikit-learn pickle can run arbitrary code. DSML model files hold
-  only numbers and JSON, are validated on load and can be signed (Ed25519 or HMAC), so a tampered
-  file is rejected. PyTorch checkpoints load without ever running pickle code.
-* **Memory-safe and dependency-free.** Safe Rust with two reviewed `unsafe` blocks, and no
-  third-party crates in the core, so there is no supply chain to attack.
-* **Fast predictions.** One prediction takes microseconds instead of milliseconds, which suits
-  real-time services. The speed holds when DSML is called from Python.
-* **One library for every domain.** Classical ML, deep learning, NLP, LLMs, vision, audio, RL, time series, graphs,
-  probabilistic models, AutoML and distributed training share one API, instead of scikit-learn plus
-  PyTorch plus transformers plus several more.
-* **Security built in.** It includes:
-  * access control, rate limiting and tamper-evident audit logs;
-  * differential privacy and PII redaction;
-  * encrypted distributed training and SBOM generation.
-* **Works with existing tools.** It reads and writes ONNX, GGUF, safetensors, PyTorch checkpoints, Hugging Face
-  tokenizers, Parquet, Arrow and HDF5, and is tested against the reference Python libraries.
-* **Easy to deploy.** Models ship as one native binary with no Python runtime, on Windows, Linux and macOS.
-* **Drop-in for MLPilot.** One line in `mlpilot.yaml` switches between DSML and scikit-learn.
+DSML (DataSpoof Machine Learning) puts classical ML, deep learning, NLP, LLMs, vision, audio, reinforcement
+learning, time series, graphs and probabilistic models behind one API. It is written in Rust with **no
+third-party crates** in its core, and its model files **cannot run code when you load them**. Use it from Rust,
+Python, Node.js, Java or the command line.
 
-## Speed compared with scikit-learn
+> [!NOTE]
+> **Status: v0.1, pre-release.** Everything described here exists and is tested, but the packages are not yet on
+> crates.io or PyPI, so you build from source. [ROADMAP.md](ROADMAP.md) lists what is **not** built yet, such as
+> shipped pretrained weights, MPI/NCCL, device-resident GPU tensors and HDF5/ORC writers.
 
-The same data, the same hyper-parameters and the same machine were used for both libraries:
-* Data: 10,000 training rows, 2,000 test rows and 20 features; SVC uses 2,000 training rows.
-* Machine: Intel Core i7-10750H, 6 cores.
-* Versions: scikit-learn 1.10.0 and DSML 0.1.
+<details>
+<summary><b>Table of contents</b></summary>
 
-Both libraries use all cores. Each figure is the median of several runs, and run-to-run noise is about ±30%, so
-treat ratios under 1.5× as a tie. Accuracy is the same in both libraries, which shows the models are
-equivalent. Reproduce with `python scripts/bench_vs_sklearn.py`. Full numbers are in
-[BENCHMARKS.md](BENCHMARKS.md).
+- [Why DSML](#-why-dsml)
+- [Quick start](#-quick-start)
+- [What's inside](#-whats-inside)
+- [A tour in code](#-a-tour-in-code)
+- [Performance](#-performance)
+- [Python](#-python)
+- [Command line](#-command-line)
+- [Serving and enterprise](#-serving-and-enterprise)
+- [Security](#-security)
+- [Architecture](#-architecture)
+- [Build and test](#-build-and-test)
+- [Documentation](#-documentation)
+- [Contributing, citing and license](#-contributing-citing-and-license)
 
-| Model | Training | Predict 1 row | Predict 2,000 rows | Accuracy or R² (DSML / sklearn) |
-|---|---|---|---|---|
-| LogisticRegression | 1.6× slower | **351× faster** | 1.3× faster | 0.844 / 0.844 |
-| GaussianNB | 1.9× faster | **363× faster** | about equal | 0.839 / 0.839 |
-| KNeighborsClassifier | 1.9× faster | **12× faster** | 2.0× slower | 0.802 / 0.802 |
-| DecisionTreeClassifier | 1.3× faster | **over 1,000× faster** | **8.3× faster** | 0.768 / 0.763 |
-| RandomForestClassifier | 1.3× faster | **563× faster** | **8.6× faster** | 0.843 / 0.840 |
-| GradientBoostingClassifier | 1.1× faster | **172× faster** | about equal | 0.843 / 0.843 |
-| HistGradientBoostingClassifier | about equal | **562× faster** | 1.3× faster | 0.839 / 0.841 |
-| SVC (RBF) | 1.2× slower | **9× faster** | **4.4× faster** | 0.834 / 0.834 |
-| LinearRegression | 1.3× slower | **426× faster** | **3.7× faster** | 1.000 / 1.000 |
-| Ridge | 1.3× slower | **420× faster** | 1.8× faster | 1.000 / 1.000 |
-| RandomForestRegressor | 1.1× faster | **657× faster** | **2.0× faster** | 0.848 / 0.846 |
-| KMeans (k=8) | 3.1× slower* | – | – | – |
-| PCA (10 components) | 1.8× slower | – | – | – |
-| StandardScaler | 2.4× faster | – | – | – |
-| 512×512 matrix multiply | 2.0× slower | – | – | – |
+</details>
 
-\* Measured while the machine was compiling; the previous quiet run gave 1.7× slower.
+## ✨ Why DSML
 
-**What this means:**
-
-* **Faster: predicting one row at a time.** This is DSML's clear win. A prediction takes 0.1–25 µs in DSML and
-  120–9,700 µs in scikit-learn, where most of the time goes on Python-level input checks.
-  Called from Python through DSML's bindings, a single prediction still takes only 1–16 µs.
-* **Faster: tree models, SVMs and linear models.** These predict 2–9× faster on batches. Tree
-  ensembles also train 1.1–1.3× faster.
-* **Slower: some algorithms.**
-  * k-nearest neighbours now trains faster and predicts single rows 12× faster, but predicts large
-    batches 2× slower: distances use a blocked GEMM, but there is no ball tree above 16 features.
-  * At 10,000 rows, K-means, PCA and small matrix multiplies are slower than NumPy's BLAS. At 1M rows,
-    K-means is 1.7× faster and PCA is a tie (see below).
-  * Small linear-model training (a few milliseconds) is 1.3–1.6× slower; at that size it is a tie in practice.
-
-### At 1 million rows
-
-1,000,000 training rows × 20 features, with the same data and settings for both libraries. Full table, peak memory and
-method are in [BENCHMARKS.md](BENCHMARKS.md#large-datasets).
-
-| Model | DSML fit | scikit-learn fit | DSML is |
-|---|---|---|---|
-| DecisionTreeClassifier | 8.7 s | 45.4 s | **5.2× faster** |
-| RandomForestClassifier | 25.7 s | 70.8 s | **2.8× faster** |
-| RandomForestRegressor | 22.4 s | 96.5 s | **4.3× faster** |
-| HistGradientBoostingClassifier | 4.2 s | 7.7 s | **1.8× faster** (and faster than LightGBM / XGBoost) |
-| LogisticRegression | 0.24 s | 0.40 s | **1.7× faster** |
-| LinearRegression | 0.12 s | 0.54 s | **4.5× faster** |
-| LinearSVC | 0.29 s | 1.71 s | **5.9× faster** |
-| KMeans / MiniBatchKMeans | 1.8 s / 0.27 s | 3.1 s / 4.2 s | **1.7× / 15× faster** |
-
-Accuracy matches scikit-learn to the third decimal, and DSML uses less peak memory in nearly every job.
-Against the specialised boosting libraries, DSML's histogram gradient boosting trains 1.2–1.4× faster than
-LightGBM and XGBoost on this data (4.2 s vs 5.1–5.5 s for the classifier in the latest run; 7.9 s vs 11.0–15.4 s
-at 200 features), with the same accuracy and the
-least memory.
-For data larger than RAM, `HistGradientBoosting*::fit_stream` trains from CSV or Parquet chunks. For
-multiple machines, `fit_distributed` shards rows and all-reduces one histogram per tree node.
-
-## Why DSML
+- **Safe model files.** Loading a scikit-learn pickle can run arbitrary code. DSML files hold only typed numbers
+  and JSON, are validated on load, and can be signed so that a tampered file is rejected.
+- **Fast predictions.** A single prediction takes microseconds instead of milliseconds, including when called
+  from Python.
+- **Strong at scale.** On public datasets of 2 to 10 million rows, its gradient boosting trained faster than
+  LightGBM, XGBoost and scikit-learn.
+- **One library for every domain.** The same `fit` / `predict` / `score` style covers 15 areas of AI.
+- **Easy to ship.** Models deploy as one native binary on Windows, Linux and macOS, with no Python runtime.
 
 | | scikit-learn + pickle | DSML |
 |---|---|---|
-| Model files | pickle/joblib can **execute code on load** | DSMF: typed tensors and JSON only, validated on load, optional Ed25519 or HMAC signature. PyTorch checkpoints load through an allow-listed unpickler that never runs code |
-| Memory safety | C/C++/Cython extensions | Safe Rust; two audited `unsafe` sites (AVX2 kernels, tracking allocator) |
-| Supply chain | Large transitive dependency tree | No third-party crates in the core workspace |
-| Untrusted input | Varies by parser | Every parser has size limits and returns `Err`, never panics |
-| Scope | Classical ML | Classical ML plus deep learning, NLP, LLMs, vision, audio, RL, time series, graphs and probabilistic models |
-| Interop | ONNX via skl2onnx | ONNX export and import, GGUF, safetensors, PyTorch checkpoints, HF `tokenizer.json`, GPT-2 weights, Parquet, Arrow, ORC, HDF5, PNG, JPEG, FLAC, MP3, Ogg Vorbis; each is checked against the reference Python library |
+| **Model files** | Can execute code on load | Typed tensors and JSON only, with optional Ed25519 or HMAC signature |
+| **Memory safety** | C, C++ and Cython extensions | Safe Rust; `unsafe` is confined to two audited files |
+| **Supply chain** | NumPy, SciPy, joblib and others | No third-party crates in the core workspace |
+| **Untrusted input** | Varies by parser | Size limits on every parser; 27 fuzz targets run nightly |
+| **Scope** | Classical ML | Classical ML plus deep learning, NLP, LLMs, vision, audio, RL, time series, graphs and more |
 
-## Quick start (Rust)
+## 🚀 Quick start
+
+### 1. Add DSML to a Rust project
+
+You need Rust 1.75 or newer.
 
 ```toml
 [dependencies]
-dsml = { path = "crates/dsml" }   # not yet published to crates.io
+dsml = { git = "https://github.com/DataSpoof/DSML" }
 ```
+
+### 2. Train a model
 
 ```rust
 use dsml::learn::ensemble::RandomForestClassifier;
@@ -137,10 +104,13 @@ fn main() -> Result<()> {
     let (x, y) = dsml::data::datasets::make_classification(1000, 10, 6, 3, 1.2, 42);
     let split = train_test_split(&x, &y, 0.25, true, Some(0))?;
 
+    // scaler -> model; hyper-parameters are addressed as step__param
     let mut pipe = Pipeline::new(Box::new(RandomForestClassifier::default()))
         .step("scale", Box::new(StandardScaler::new()));
     pipe.set_params(&params! { "model__n_estimators" => 100usize })?;
+
     let cv = cross_val_score(&pipe, &split.x_train, &split.y_train, 5, "accuracy")?;
+    println!("cross-validation: {cv:.3?}");
 
     pipe.fit(&split.x_train, &split.y_train)?;
     println!("held-out accuracy: {:.3}", pipe.score(&split.x_test, &split.y_test)?);
@@ -148,54 +118,211 @@ fn main() -> Result<()> {
 }
 ```
 
-You can also create a model by name, the way MLPilot does:
+```text
+cross-validation: [0.847, 0.840, 0.813, 0.860, 0.893]
+held-out accuracy: 0.852
+```
+
+### 3. Try the examples
+
+```bash
+git clone https://github.com/DataSpoof/DSML && cd DSML
+cargo run --release -p dsml --example quickstart    # pipeline, cross-validation, signed model file
+cargo run --release -p dsml --example automl        # Bayesian-optimised model search
+cargo run --release -p dsml --example tiny_gpt      # train a tiny GPT, retrieval, guardrails
+cargo run --release -p dsml --example domains_tour  # one call into each AI domain
+```
+
+Prefer notebooks? [`notebooks/`](notebooks/README.md) has 19 of them, from a first tour to GPU training.
+
+## 🧩 What's inside
+
+| Area | Crate | Highlights |
+|---|---|---|
+| **Classical ML** | `dsml-learn` | 47 registered estimators, transformers, pipelines, clustering, decomposition, feature selection, CV and search |
+| **Gradient boosting** | `dsml-learn` | Histogram trees with native categories, monotonic and interaction constraints, ranking, sparse input, out-of-core and distributed training |
+| **Deep learning** | `dsml-deep`, `dsml-tensor` | Autograd tensors, Conv2d, LSTM, GRU, attention, Transformer blocks, optimisers and schedules |
+| **LLMs** | `dsml-llm` | GPT training, KV-cache generation, LoRA, GPTQ and AWQ quantisation, RAG, guardrails |
+| **NLP** | `dsml-nlp` | BPE and WordPiece, Word2Vec, BM25, LDA, tagging, sentiment, text classification |
+| **Vision** | `dsml-vision` | Filters, HOG, PNG and JPEG codecs, CNN, U-Net, YOLO-style and DETR-style detectors |
+| **Audio** | `dsml-audio` | WAV, FLAC, MP3 and Ogg Vorbis decoding, mel spectrograms, MFCC, CTC speech recognition |
+| **Generative** | `dsml-generative` | VAE, GAN, DDPM diffusion, n-gram language model |
+| **Reinforcement learning** | `dsml-rl` | DQN, PPO, A2C, SAC, REINFORCE, bandits, model-based RL, built-in environments |
+| **Time series** | `dsml-timeseries` | ARIMA and auto-ARIMA, Holt-Winters, decomposition, ADF, ACF, PACF, anomaly detection |
+| **Graphs** | `dsml-graph` | PageRank, shortest paths, centrality, Louvain, GCN |
+| **Probabilistic** | `dsml-probabilistic` | Gaussian processes, HMM, Kalman filter, conformal prediction, A/B testing |
+| **Multimodal** | `dsml-multimodal` | CLIP-style dual encoder |
+| **AutoML** | `dsml-automl` | GP and TPE optimisation, Hyperband, model search with a leaderboard |
+| **Scale and size** | `dsml-distributed`, `dsml-optimization` | Ring all-reduce, federated averaging, INT8 and INT4 quantisation, pruning, distillation |
+
+[ALGORITHMS.md](ALGORITHMS.md) lists every algorithm next to its scikit-learn, LightGBM, XGBoost and specialist
+equivalents.
+
+<details>
+<summary><b>File formats DSML reads and writes</b></summary>
+
+| Kind | Read and write | Read only |
+|---|---|---|
+| **Models** | DSMF (native), ONNX, safetensors, GPT-2 weights, GGUF | PyTorch checkpoints (never runs pickle code), Hugging Face `tokenizer.json` |
+| **Data** | CSV, JSONL, Parquet, Arrow IPC, `.npy` | ORC, HDF5 |
+| **Media** | PNG, JPEG, WAV, FLAC | MP3, Ogg Vorbis |
+
+Formats are cross-checked in CI against reference libraries, including pyarrow, Pillow, onnxruntime, gguf,
+tokenizers and PyTorch.
+
+</details>
+
+## 💡 A tour in code
+
+Create any estimator by name, here a small neural network:
 
 ```rust
-let mut model = dsml::make_estimator("GradientBoostingClassifier", &dsml::core::Params::new())?;
+let (x, y) = dsml::data::datasets::make_moons(600, 0.25, 7);
+let mut model = dsml::make_estimator("MLPClassifier", &params! { "hidden_layer_sizes" => "32,32" })?;
+model.fit(&x, &y)?;
+println!("accuracy: {:.3}", model.score(&x, &y)?);
 ```
 
-To list every registered estimator, run `cargo run -p dsml --bin dsml -- models`.
+<details>
+<summary><b>Time series: forecast with ARIMA</b></summary>
 
-### Examples
+```rust
+use dsml::timeseries::arima::Arima;
+
+let sales: Vec<f64> = (0..120).map(|t| 10.0 + 0.3 * t as f64 + (t as f64 * 0.5).sin()).collect();
+let model = Arima::fit(&sales, 1, 1, 0)?;
+println!("next 3: {:.2?}", model.forecast(3));
+```
+
+</details>
+
+<details>
+<summary><b>NLP: search documents with BM25</b></summary>
+
+```rust
+use dsml::nlp::retrieval::Bm25;
+
+let docs = ["rust is a memory safe language", "python is popular for data science", "safe machine learning in rust"];
+let index = Bm25::new(&docs.map(String::from));
+println!("best match: {:?}", index.search("safe rust ml", 1));   // (document index, score)
+```
+
+</details>
+
+<details>
+<summary><b>Graphs: communities and PageRank</b></summary>
+
+```rust
+use dsml::graph::{algo::pagerank, community::louvain, Graph};
+
+let edges = [(0, 1, 1.0), (1, 2, 1.0), (0, 2, 1.0), (3, 4, 1.0), (4, 5, 1.0), (3, 5, 1.0), (2, 3, 1.0)];
+let g = Graph::from_edges(6, false, &edges)?;
+println!("communities: {:?}", louvain(&g, 0));                  // [0, 0, 0, 1, 1, 1]
+println!("pagerank: {:.3?}", pagerank(&g, 0.85, 1e-10, 100));
+```
+
+</details>
+
+<details>
+<summary><b>Security: save a signed model and verify it on load</b></summary>
+
+```rust
+use dsml::security::Signer;
+
+let signer = Signer::new("team-key", b"use-a-random-key-of-32-bytes-or-more")?;
+model.save_signed(&path, &signer)?;                              // model: RandomForestClassifier
+let restored = RandomForestClassifier::load_verified(&path, &signer)?;   // error if tampered with
+```
+
+</details>
+
+## 📊 Performance
+
+All figures come from one laptop (Intel Core i7-10750H, 6 cores, 16 GB RAM), with the same data and matching
+settings for both sides. Treat ratios under 1.5× as a tie. [BENCHMARKS.md](BENCHMARKS.md) has the method, scores,
+memory use and caveats.
+
+| Compared with | Comparisons | Faster | About equal | Slower |
+|---|---|---|---|---|
+| Classical ML and data loading (mostly scikit-learn) | 86 | **59** | 10 | 17 |
+| Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 99 | **54** | 18 | 27 |
+
+### Gradient boosting on public datasets
+
+Training time in seconds for 100 trees with 31 leaves:
+
+| Dataset | Rows × features | DSML | LightGBM | XGBoost | scikit-learn |
+|---|---|---|---|---|---|
+| Higgs | 10.5M × 28 | **57.8** | 95.6 | 69.6 | 98.8 |
+| Airline (native categories) | 10M × 8 | **27.5** | 43.4 | – | 51.7 |
+| Criteo (sparse) | 2M × ~1M | **112.8** | 904.3 | 217.7 | – |
+| Epsilon | 100k × 2,000 | **59.0** | 70.0 | 116.3 | 77.7 |
+
+Accuracy is the same or better on Higgs and Criteo, and level on Airline. On Epsilon, DSML is fastest but has the
+lowest accuracy (0.828 against 0.832 for scikit-learn).
+
+### Classical models against scikit-learn
+
+| Model | Training, 1M rows × 20 | Predicting one row (10k-row model) |
+|---|---|---|
+| DecisionTreeClassifier | **5.2× faster** | **over 1,000× faster** |
+| RandomForestClassifier | **2.8× faster** | **563× faster** |
+| HistGradientBoostingClassifier | **1.8× faster** | **562× faster** |
+| LogisticRegression | **1.7× faster** | **351× faster** |
+| LinearRegression | **4.5× faster** | **426× faster** |
+| KMeans / MiniBatchKMeans | **1.7× / 15× faster** | – |
+
+Single-row gains are largest because scikit-learn spends most of each call on Python-level input checks.
+
+### Other domains
+
+| Domain | Compared with | Result |
+|---|---|---|
+| Time series | statsmodels | 🟢 2–163× faster |
+| Reinforcement learning | Stable-Baselines3 | 🟢 6–57× faster |
+| Graph algorithms | networkx | 🟢 1.8–51× faster |
+| Image filters and features | scikit-image | 🟢 2.8–34× faster |
+| Tokenizers | Hugging Face | 🟡 About equal |
+| Image and audio codecs | Pillow, soundfile | 🔴 Mostly 1.6–4× slower; reading WAV is faster |
+| Neural-network training | PyTorch (CPU) | 🔴 Up to 6.8× slower; a small VAE is level |
+| Dense linear algebra | NumPy (LAPACK) | 🔴 2.5–14× slower for solve, inverse, Cholesky and SVD; QR is level |
+
+**When to use something else:** for large neural networks, use PyTorch. For heavy dense linear algebra, use
+NumPy. Kernel SVMs (SVC, SVR) also still train 2–3× slower than in scikit-learn.
+
+## 🐍 Python
+
+### scikit-learn-compatible estimators
+
+Build the native extension from a clone of this repository:
 
 ```bash
-cargo run --release -p dsml --example quickstart    # pipeline, CV, signed artifact
-cargo run --release -p dsml --example automl        # Bayesian-optimised model search
-cargo run --release -p dsml --example tiny_gpt      # train a tiny GPT, guardrails
-cargo run --release -p dsml --example domains_tour  # one call into every AI domain
-cargo run --release -p dsml --example bench         # micro-benchmarks
+pip install maturin numpy
+cd bindings/dsml-python && maturin build --release --out dist && pip install dist/*.whl && cd ../..
+pip install ./python
 ```
 
-## Command-line interface
+```python
+from dsml import RandomForestClassifier, LogisticRegression
+from sklearn.model_selection import cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
-`dsml` prints JSON, which makes it easy to call from any language.
+clf = RandomForestClassifier(n_estimators=200, random_state=0).fit(X_train, y_train)
+clf.score(X_test, y_test)
+cross_val_score(make_pipeline(StandardScaler(), LogisticRegression()), X, y, cv=5)
 
-```bash
-cargo build --release -p dsml --bin dsml
-dsml info
-dsml models
-dsml validate-config --config mlpilot.yaml
-dsml train --config mlpilot.yaml
-dsml fit --model RandomForestClassifier --params '{"n_estimators":200}' \
-         --train train.csv --target churned --out model.dsmf [--sign]
-dsml predict --artifact model.dsmf --data new.csv [--proba] [--verify]
-dsml export-onnx --artifact model.dsmf --out model.onnx [--verify]
-dsml keygen --out publisher.seed          # Ed25519
-dsml sbom --lock Cargo.lock --format spdx
-dsml gym-serve --port 5000 [--token-env DSML_GYM_TOKEN]   # Gym-compatible env server
+clf.save("model.dsmf", key=signing_key)   # signed, code-free model file
 ```
 
-`--sign` and `--verify` take the key from the environment: `DSML_ED25519_SEED_FILE` (Ed25519 seed,
-signs and verifies), `DSML_ED25519_PUBLIC` (verify only) or `DSML_SIGNING_KEY` (shared HMAC key,
-at least 32 bytes).
+DSML estimators work inside scikit-learn pipelines and searches. The
+[migration guide](docs/migrating-from-sklearn.md) covers what stays the same and what differs.
 
-Multi-process all-reduce runs with `dsml-ring-worker` (one process per rank, key in `DSML_RING_KEY`);
-see `dsml_distributed::net`.
+### MLPilot
 
-## MLPilot integration (Python)
+Switch engines by changing one line of `mlpilot.yaml`:
 
 ```yaml
-# mlpilot.yaml: switch engines by changing one line
 project: churn-demo
 backend: dsml            # or: sklearn
 task: classification
@@ -208,111 +335,155 @@ output: { model_path: artifacts/model.dsmf, sign: false }
 ```
 
 ```bash
+cargo build --release -p dsml --bin dsml      # used when the native extension is not installed
 PYTHONPATH=python python -m dsml_mlpilot examples/mlpilot-churn/mlpilot.yaml
 ```
 
-```python
-from dsml_mlpilot import get_backend
-model = get_backend("dsml", "GradientBoostingClassifier", {"n_estimators": 200})
-print(model.evaluate(X, y, folds=5))  # per-fold CV scores; same MLBackend API for "sklearn"
-model.fit(X_train, y_train)
-preds = model.predict(X_test)
+### Other languages
+
+| Language | Location | Technology |
+|---|---|---|
+| Python | [`bindings/dsml-python`](bindings/dsml-python) | pyo3 |
+| Node.js | [`bindings/dsml-node`](bindings/dsml-node) | N-API, with TypeScript types |
+| Java | [`bindings/dsml-java`](bindings/dsml-java) | JNI |
+
+## 💻 Command line
+
+The `dsml` tool prints JSON, so any language can call it.
+
+```bash
+cargo build --release -p dsml --bin dsml      # binary: target/release/dsml
+
+dsml keygen --out publisher.seed              # Ed25519 signing key; keep it secret
+export DSML_ED25519_SEED_FILE=publisher.seed
+
+dsml fit --model RandomForestClassifier --params '{"n_estimators":200}' \
+         --train train.csv --target churned --out model.dsmf --sign
+dsml predict --artifact model.dsmf --data new.csv --verify
+dsml export-onnx --artifact model.dsmf --out model.onnx --verify
 ```
 
-`RustBackend` uses the in-process `dsml_native` extension when it is installed (see
-`bindings/dsml-python`, built with `maturin`). Otherwise it falls back to the `dsml` CLI. `SklearnBackend` saves
-models only through `skops`, never through pickle.
+<details>
+<summary><b>All commands and signing keys</b></summary>
 
-## scikit-learn-compatible Python API
+| Command | Purpose |
+|---|---|
+| `info`, `models` | Library details; every registered estimator |
+| `fit`, `predict`, `fit-predict` | Train and predict from CSV |
+| `fit-stream` | Train on data larger than memory |
+| `train`, `validate-config` | Run or check an `mlpilot.yaml` |
+| `export-onnx` | Convert a model to ONNX |
+| `explain` | Attribute one prediction to its features |
+| `data-card`, `model-card` | Generate documentation, including a PII scan and fairness by group |
+| `manifest`, `verify-manifest` | Record and check reproducibility |
+| `keygen`, `sbom` | Create a signing key; write an SBOM |
+| `gym-serve` | Serve environments over a Gym-compatible API |
 
-```python
-from dsml import RandomForestClassifier, LogisticRegression   # any DSML estimator
-from sklearn.model_selection import GridSearchCV, cross_val_score
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+`--sign` and `--verify` read the key from the environment:
 
-clf = RandomForestClassifier(n_estimators=200, random_state=0).fit(X_train, y_train)
-clf.predict(X_test); clf.predict_proba(X_test); clf.score(X_test, y_test)
-cross_val_score(make_pipeline(StandardScaler(), LogisticRegression()), X, y, cv=5)
-clf.save("model.dsmf", key=signing_key)        # signed, code-free model file (no pickle)
+| Variable | Use |
+|---|---|
+| `DSML_ED25519_SEED_FILE` | Ed25519 seed file; signs and verifies |
+| `DSML_ED25519_PUBLIC` | Ed25519 public key; verifies only |
+| `DSML_SIGNING_KEY` | Shared HMAC key of at least 32 bytes |
+
+</details>
+
+## 🏢 Serving and enterprise
+
+`dsml-serve` is a model registry and REST inference server in one binary. The person who registers a version
+cannot approve it.
+
+```bash
+cargo build --release -p dsml-serve           # binary: target/release/dsml-serve
+
+dsml-serve registry init     --root registry
+dsml-serve registry register --root registry --name churn --artifact model.dsmf --by alice
+dsml-serve registry approve  --root registry --name churn --version 1 --by bob
+dsml-serve registry promote  --root registry --name churn --version 1 --stage production --by bob
+
+export DSML_TOKEN=$(openssl rand -hex 24)
+dsml-serve serve --root registry --model churn --port 8080 --token-env DSML_TOKEN
 ```
 
-See [docs/migrating-from-sklearn.md](docs/migrating-from-sklearn.md). Java (`bindings/dsml-java`,
-JNI) and Node.js (`bindings/dsml-node`, N-API) bindings expose the same models.
-
-## Enterprise features
+```bash
+curl -X POST localhost:8080/v1/models/churn/predict \
+     -H "Authorization: Bearer $DSML_TOKEN" \
+     -d '{"instances": [[42.0, 130.5]], "proba": true}'
+# {"model":"churn","predictions":[1],"proba":[[0.06,0.94]],"version":1}
+```
 
 | Area | What you get |
 |---|---|
-| **Serving** | `dsml-serve`: a REST inference server with micro-batching, Prometheus `/metrics`, health and readiness probes, request limits, A/B splits, shadow deployments, hot reload, live drift monitoring and JSON access logs. gRPC (`dsml-grpc`) and Kafka (`dsml-kafka`) are available as integrations. |
-| **Governance** | A model registry with stages, required approvals with separation of duties, SHA-256 pinning, signature enforcement, rollback and an audit history. Also data cards (with a PII scan), model cards (with fairness by group), per-prediction explanations and reproducibility manifests. |
-| **Supply chain** | No third-party crates in the core. Ed25519-signed models and a signed model hub. Releases come with SBOMs, Sigstore signatures and SLSA provenance. 27 parsers are fuzzed nightly. |
-| **Deployment** | A distroless non-root container, Docker Compose with Prometheus, and a hardened Helm chart (HPA, PDB, NetworkPolicy, ServiceMonitor). |
-| **Security integrations** | OIDC SSO with role mapping, HashiCorp Vault (KV and Transit), and SIEM export (CEF, OCSF, syslog). |
-| **Data and MLOps** | S3, Azure and GCS storage; PostgreSQL, Snowflake and BigQuery; MLflow and W&B tracking; Airflow and Kubeflow templates; out-of-core training (`dsml fit-stream`). |
-| **Scale** | Streaming training over Parquet row groups, sharding, encrypted ring all-reduce, and GPU training (`dsml_gpu::train`). |
+| **Serving** | Micro-batching, Prometheus metrics, health probes, A/B splits, shadow deployments, hot reload, live drift monitoring |
+| **Governance** | Staged registry, required approvals, SHA-256 pinning, rollback, audit history, model and data cards |
+| **Deployment** | Distroless non-root container, Docker Compose with Prometheus, hardened Helm chart |
+| **Identity and secrets** | OIDC single sign-on with role mapping, HashiCorp Vault, SIEM export (CEF, OCSF, syslog) |
+| **Data and MLOps** | S3, Azure and GCS; PostgreSQL, Snowflake and BigQuery; MLflow and W&B; Airflow and Kubeflow; gRPC and Kafka |
+
+The connectors live in a separate workspace, [`integrations/`](integrations/README.md), so the core stays free of
+dependencies. See the [serving guide](docs/serving.md) for the full lifecycle.
+
+## 🔒 Security
+
+- **Code-free models:** loading a DSML model never runs pickle code. PyTorch checkpoints go through an
+  allow-listed reader that never runs code either.
+- **Signed models:** Ed25519 or HMAC signatures, plus a signed hub for sharing models between teams.
+- **Hardened parsers:** size limits throughout, guards against decompression bombs, and nightly fuzzing.
+- **Small `unsafe` surface:** only the SIMD kernels and the tracking allocator use it, and CI enforces the list.
+- **Privacy tools:** differential privacy, PII redaction, access control and tamper-evident audit logs.
+- **Verifiable releases:** the release workflow produces SBOMs, Sigstore signatures and SLSA provenance.
+
+Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+
+## 🏗 Architecture
+
+The workspace has 26 crates. Each layer depends only on itself and the layers below it.
+
+```mermaid
+flowchart TB
+    L5["<b>Systems</b><br>dsml · dsml-serve · automl · distributed · optimization"]
+    L4["<b>AI domains</b><br>deep · nlp · llm · vision · audio · generative<br>rl · timeseries · graph · probabilistic · multimodal"]
+    L3["<b>Learning</b><br>learn (scikit-learn style) · tensor (autograd)"]
+    L2["<b>Data and evaluation</b><br>data · evaluation"]
+    L1["<b>Foundation</b><br>core · derive · numerical · security · serialization · observability"]
+    L5 --> L4 --> L3 --> L2 --> L1
+```
+
+[docs/architecture.md](docs/architecture.md) describes what each crate contains.
+
+## 🛠 Build and test
 
 ```bash
-dsml-serve registry register --root registry --name churn --artifact model.dsmf --by alice --reference ref.csv
-dsml-serve registry approve  --root registry --name churn --version 1 --by bob
-dsml-serve registry promote  --root registry --name churn --version 1 --stage production --by bob
-dsml-serve serve --root registry --model churn --port 8080 --token-env DSML_TOKEN
-helm install churn deploy/helm/dsml-serve --set registry.existingClaim=dsml-registry
-```
-
-Read [docs/serving.md](docs/serving.md), [integrations/README.md](integrations/README.md),
-[docs/stability.md](docs/stability.md) and [docs/compliance.md](docs/compliance.md).
-
-## Example notebooks
-
-[`notebooks/`](notebooks/README.md) holds 19 Jupyter notebooks, from a first tour to classical ML,
-deep learning, NLP, LLMs, vision, audio, generative models, reinforcement learning, time series,
-graphs, probabilistic methods, multimodal models, distributed training, AutoML, interop and
-security, and the optional GPU backend. Rust code runs in `%%rust` cells (`%load_ext dsml_nb`);
-results come back to Python for plotting.
-
-## Architecture
-
-```
-Layer 5  Systems        dsml · dsml-automl · dsml-distributed · dsml-optimization
-Layer 4  AI domains     deep · nlp · llm · vision · audio · generative · rl
-                        timeseries · graph · probabilistic · multimodal
-Layer 3  Learning       dsml-learn (scikit-learn API) · dsml-tensor (autograd)
-Layer 2  Data & eval    dsml-data · dsml-evaluation
-Layer 1  Foundation     core · numerical · security · serialization · observability
-```
-
-See [docs/architecture.md](docs/architecture.md) for what each crate contains.
-
-## Building and testing
-
-```bash
-cargo build --workspace            # works offline: no third-party crates
-cargo test --workspace --release   # release mode keeps the RL/deep tests fast
+cargo build --workspace                    # works offline: no third-party crates
+cargo test --workspace --release           # release mode keeps the RL and deep-learning tests fast
 python -m unittest discover -s python/tests
 ```
 
-Cross-library checks (pyarrow, Pillow, soundfile, onnxruntime, gguf, tokenizers, torch,
-transformers) run in the CI `interop` job; see `scripts/interop.py` for running them locally.
+To reproduce the benchmarks:
 
-The minimum supported Rust version is 1.75.
-
-## Project documents
-
-| Document | Contents |
+| Script | Compares |
 |---|---|
-| [SECURITY.md](SECURITY.md) | Threat model, controls and how to report vulnerabilities |
-| [ROADMAP.md](ROADMAP.md) | What is implemented and what is **not** yet |
-| [BENCHMARKS.md](BENCHMARKS.md) | Measured timings and the machine they were measured on |
-| [TASKS.md](TASKS.md) | Work breakdown and status |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Ground rules and workflow |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes |
-| [RELEASING.md](RELEASING.md) | How release artifacts are built, signed and (optionally) published |
-| [docs/serving.md](docs/serving.md) | Registry, serving, deployment, model hub and audit evidence |
-| [docs/migrating-from-sklearn.md](docs/migrating-from-sklearn.md) | Moving scikit-learn code and models to DSML |
-| [docs/stability.md](docs/stability.md) | API stability, deprecation and support windows |
-| [docs/compliance.md](docs/compliance.md) | SOC 2, ISO 27001, EU AI Act, GDPR and HIPAA control mapping |
+| `scripts/bench_vs_sklearn.py` | Core estimators at 10,000 rows |
+| `scripts/bench_large.py` | Large datasets, with LightGBM and XGBoost |
+| `scripts/bench_algos.py` | 68 more classical algorithms |
+| `scripts/bench_domains.py` | 99 workloads against specialist libraries |
 
-## License
+## 📚 Documentation
 
-Licensed under the [MIT License](LICENSE).
+| Guide | Reference | Project |
+|---|---|---|
+| [Migrating from scikit-learn](docs/migrating-from-sklearn.md) | [Algorithms](ALGORITHMS.md) | [Roadmap](ROADMAP.md) |
+| [Serving models](docs/serving.md) | [Benchmarks](BENCHMARKS.md) | [Changelog](CHANGELOG.md) |
+| [Integrations](integrations/README.md) | [Architecture](docs/architecture.md) | [Tasks and status](TASKS.md) |
+| [Notebooks](notebooks/README.md) | [API stability](docs/stability.md) | [Releasing](RELEASING.md) |
+| [Security policy](SECURITY.md) | [Compliance mapping](docs/compliance.md) | [Contributing](CONTRIBUTING.md) |
+
+For the Rust API reference, run `cargo doc --workspace --no-deps --open`.
+
+## 🤝 Contributing, citing and license
+
+Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[Code of Conduct](CODE_OF_CONDUCT.md). If you use DSML in research, cite it with [CITATION.cff](CITATION.cff).
+
+DSML is released under the [MIT License](LICENSE).
