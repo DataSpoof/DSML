@@ -12,7 +12,7 @@ dsml.workspace = true
 dsml-core.workspace = true
 dsml-security.workspace = true
 dsml-serve.workspace = true
-tonic = "0.12"
+tonic = "0.14"
 prost = "0.13"
 tokio.workspace = true
 
