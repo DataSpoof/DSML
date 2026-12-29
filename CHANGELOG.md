@@ -55,6 +55,11 @@ Results are the same as before up to rounding, except where noted. Timings are i
   multi-class LogisticRegression (and with it self-training, one-vs-rest, stacking and grid search), attention with
   many queries (1.9×; it now copies its inputs for the length of the call), and CSV files of numbers, which are
   read and parsed piece by piece without holding the text in memory.
+* **Fifth round, small data:** at 10,000 rows KMeans (6×), HistGradientBoosting (2.3×; 16× for one row),
+  LinearRegression (2.8×), PCA (2×), medium matrix products, and batch predictions of GaussianNB and
+  GradientBoosting. LinearRegression now uses the normal equations from 2,048 rows instead of 16,384.
+* **CI:** the benchmark check never failed, because a pipe hid its exit code. It now fails on slowdowns of more than 2×
+  that show in three measurements in a row, and leaves out timings too short to compare.
 * **GPU:** `GpuMlp` keeps data, weights and optimizer state in GPU memory. `GpuTensor` and the `*_resident`
   operations let kernels be chained without copying results back.
 

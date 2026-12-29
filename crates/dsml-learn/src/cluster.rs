@@ -35,13 +35,13 @@ fn km_parallel(n: usize, k: usize, d: usize) -> bool {
 }
 
 /// `d2[i] = min(d2[i], ‖x_i − center‖²)`, in parallel blocks for large inputs.
-fn lower_d2(x: &Matrix, center: &[f64], d2: &mut [f64]) {
+fn lower_d2(x: &Matrix, center: &[f64], d2: &mut [f64], parallel: bool) {
     let upd = |b: usize, chunk: &mut [f64]| {
         for (j, v) in chunk.iter_mut().enumerate() {
             *v = v.min(simd::sq_dist(x.row(b * KM_BLOCK + j), center));
         }
     };
-    if km_parallel(x.nrows(), 1, x.ncols()) {
+    if parallel && km_parallel(x.nrows(), 1, x.ncols()) {
         par_chunks_mut(d2, KM_BLOCK, upd);
     } else {
         for (b, chunk) in d2.chunks_mut(KM_BLOCK).enumerate() {
@@ -54,12 +54,12 @@ fn lower_d2(x: &Matrix, center: &[f64], d2: &mut [f64]) {
 /// each new centre is the best of `2 + ⌊ln k⌋` candidates drawn ∝ D², the one that
 /// lowers the total squared distance most. Far less likely than single-draw
 /// k-means++ to put two seeds in one cluster. Distance passes run in parallel blocks.
-fn kmeans_pp(x: &Matrix, k: usize, rng: &mut Rng) -> Matrix {
+fn kmeans_pp(x: &Matrix, k: usize, rng: &mut Rng, parallel: bool) -> Matrix {
     let n = x.nrows();
     let mut c = Matrix::zeros(k, x.ncols());
     c.row_mut(0).copy_from_slice(x.row(rng.gen_range(n)));
     let mut d2 = vec![f64::INFINITY; n];
-    lower_d2(x, c.row(0), &mut d2);
+    lower_d2(x, c.row(0), &mut d2, parallel);
     let trials = 2 + (k as f64).ln().floor() as usize;
     let mut cand_d2 = vec![0.0; n];
     let mut best_d2 = vec![0.0; n];
@@ -73,7 +73,7 @@ fn kmeans_pp(x: &Matrix, k: usize, rng: &mut Rng) -> Matrix {
         let mut best = (f64::INFINITY, picks[0]);
         for &p in &picks {
             cand_d2.copy_from_slice(&d2);
-            lower_d2(x, x.row(p), &mut cand_d2);
+            lower_d2(x, x.row(p), &mut cand_d2, parallel);
             let pot: f64 = cand_d2.iter().sum();
             if pot < best.0 {
                 best = (pot, p);
@@ -114,17 +114,17 @@ fn two_nearest(c: &Matrix, row: &[f64]) -> (usize, f64, f64) {
 /// One run of exact k-means from `c`: Lloyd's algorithm, or Hamerly's, which keeps a
 /// pair of distance bounds per point and skips points whose assignment provably
 /// cannot change (most of them after the first few iterations). Both produce the
-/// same clustering. Returns (centres, iterations).
+/// same clustering, whatever the number of threads. Returns (centres, iterations).
 fn kmeans_run(
     x: &Matrix,
     mut c: Matrix,
     max_iter: usize,
     tol: f64,
     hamerly: bool,
+    threads: usize,
 ) -> (Matrix, usize) {
     let (n, d, k) = (x.nrows(), x.ncols(), c.nrows());
-    let par = km_parallel(n, k, d);
-    let threads = if par { default_threads() } else { 1 };
+    let par = threads > 1;
     let for_blocks = |pts: &mut [KmPoint], f: &(dyn Fn(usize, &mut KmPoint) + Sync)| {
         let body = |b: usize, chunk: &mut [KmPoint]| {
             for (j, p) in chunk.iter_mut().enumerate() {
@@ -283,7 +283,7 @@ impl SingleKMeans {
         SingleKMeans { mean, x: data, d }
     }
 
-    fn run(&self, mut c: Matrix, max_iter: usize, tol: f64) -> (Matrix, usize) {
+    fn run(&self, mut c: Matrix, max_iter: usize, tol: f64, threads: usize) -> (Matrix, usize) {
         use dsml_core::matrix::{PackedF32, View};
         let (d, k) = (self.d, c.nrows());
         let n = self.x.len() / d;
@@ -330,11 +330,6 @@ impl SingleKMeans {
                 });
             }
             (sums, counts, far)
-        };
-        let threads = if km_parallel(n, k, d) {
-            default_threads()
-        } else {
-            1
         };
         let mut iterations = 0;
         dsml_core::parallel::scoped_pool(threads, work, |pool| {
@@ -450,13 +445,21 @@ impl KMeans {
             1
         };
         let single = self.single_precision.then(|| SingleKMeans::new(x));
-        let mut best: Option<(Matrix, f64, usize)> = None;
-        for run in 0..self.n_init.max(1) {
+        let runs = self.n_init.max(1);
+        // With too few row blocks to occupy every thread, the restarts run side by side, each on
+        // one thread. They are independent, so the result is the same either way.
+        let side_by_side = threads > 1 && runs > 1 && x.nrows().div_ceil(KM_BLOCK) < threads;
+        let (outer, threads) = if side_by_side {
+            (threads, 1)
+        } else {
+            (1, threads)
+        };
+        let results = par_range(runs, outer, |run| {
             let mut rng = base.fork(run as u64);
-            let c0 = kmeans_pp(x, self.n_clusters, &mut rng);
+            let c0 = kmeans_pp(x, self.n_clusters, &mut rng, !side_by_side);
             let (c, it) = match &single {
-                Some(single) => single.run(c0, self.max_iter, tol),
-                None => kmeans_run(x, c0, self.max_iter, tol, hamerly),
+                Some(single) => single.run(c0, self.max_iter, tol, threads),
+                None => kmeans_run(x, c0, self.max_iter, tol, hamerly, threads),
             };
             let cr = &c;
             let inertia: f64 = par_range(x.nrows().div_ceil(KM_BLOCK), threads, |b| {
@@ -466,11 +469,13 @@ impl KMeans {
             })
             .into_iter()
             .sum();
-            if best.as_ref().map(|b| inertia < b.1).unwrap_or(true) {
-                best = Some((c, inertia, it));
-            }
-        }
-        let (c, i, it) = best.expect("n_init >= 1");
+            (c, inertia, it)
+        });
+        // the first of the runs with the lowest inertia
+        let (c, i, it) = results
+            .into_iter()
+            .reduce(|best, r| if r.1 < best.1 { r } else { best })
+            .expect("n_init >= 1");
         self.cluster_centers_ = c;
         self.inertia_ = i;
         self.n_iter_ = it;
@@ -541,7 +546,7 @@ impl MiniBatchKMeans {
                     "first batch must contain at least n_clusters samples",
                 ));
             }
-            self.cluster_centers_ = kmeans_pp(batch, self.n_clusters, &mut self.rng);
+            self.cluster_centers_ = kmeans_pp(batch, self.n_clusters, &mut self.rng, true);
             self.counts = vec![0.0; self.n_clusters];
         }
         for r in batch.rows_iter() {
@@ -2204,5 +2209,25 @@ mod tests {
         let (p, q) = (a.predict(&x).unwrap(), b.predict(&x).unwrap());
         let same = p.iter().zip(&q).filter(|(p, q)| p == q).count();
         assert!(same > 19_950, "{same}");
+    }
+
+    #[test]
+    fn restarts_side_by_side_give_the_same_clustering() {
+        let mut rng = Rng::new(1);
+        let x = Matrix::from_fn(9000, 8, |_, _| rng.normal());
+        for single_precision in [false, true] {
+            let fit = || {
+                let mut m = KMeans::new(7);
+                (m.n_init, m.max_iter, m.single_precision) = (4, 20, single_precision);
+                let labels = m.fit_predict(&x).unwrap();
+                (labels, m.cluster_centers_, m.inertia_, m.n_iter_)
+            };
+            let side_by_side = fit();
+            // other tests may run meanwhile: the thread count never changes a result
+            dsml_core::parallel::set_num_threads(1);
+            let one_by_one = fit();
+            dsml_core::parallel::set_num_threads(0);
+            assert_eq!(side_by_side, one_by_one);
+        }
     }
 }

@@ -84,6 +84,9 @@ impl Estimator for LinearRegression {
 /// order, so results do not depend on the thread count.
 const ROW_BLOCK: usize = 8192;
 
+/// Fewest rows for [`normal_equations`]; QR is fast enough below.
+const NORMAL_EQUATIONS_MIN: usize = 2048;
+
 /// Least squares through the normal equations `XᵀX w = Xᵀy` with a Cholesky solve,
 /// for tall, well-conditioned problems: one parallel pass over the data instead of
 /// a QR factorisation. Returns `None` (the caller falls back to QR) when the data is
@@ -91,35 +94,27 @@ const ROW_BLOCK: usize = 8192;
 /// condition number, so they are used only while `cond(XᵀX) < 1e8`.
 fn normal_equations(x: &Matrix, y: &[f64]) -> Option<Vec<f64>> {
     let (n, d) = x.shape();
-    if d == 0 || n < 4 * d || n < 2 * ROW_BLOCK {
+    if d == 0 || n < 4 * d || n < NORMAL_EQUATIONS_MIN {
         return None;
     }
-    let blocks = n.div_ceil(ROW_BLOCK);
-    let parts =
-        dsml_core::parallel::par_range(blocks, dsml_core::parallel::default_threads(), |b| {
-            let mut g = vec![0.0; d * d];
-            let mut v = vec![0.0; d];
-            for r in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
-                let row = x.row(r);
-                for i in 0..d {
-                    if row[i] != 0.0 {
-                        dsml_core::simd::axpy(row[i], &row[i..], &mut g[i * d + i..(i + 1) * d]);
-                    }
-                }
-                dsml_core::simd::axpy(y[r], row, &mut v);
-            }
-            (g, v)
-        });
-    let (mut g, mut v) = (vec![0.0; d * d], vec![0.0; d]);
-    for (pg, pv) in parts {
-        g.iter_mut().zip(&pg).for_each(|(a, b)| *a += b);
-        v.iter_mut().zip(&pv).for_each(|(a, b)| *a += b);
+    let gm = x.gram();
+    // starting threads must pay for itself
+    let threads = if n * d > 2_000_000 {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    let parts = dsml_core::parallel::par_range(n.div_ceil(ROW_BLOCK), threads, |b| {
+        let mut v = vec![0.0; d];
+        for r in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
+            dsml_core::simd::axpy(y[r], x.row(r), &mut v);
+        }
+        v
+    });
+    let mut v = vec![0.0; d];
+    for part in parts {
+        v.iter_mut().zip(&part).for_each(|(a, b)| *a += b);
     }
-    let gm = Matrix::from_fn(
-        d,
-        d,
-        |i, j| if i <= j { g[i * d + j] } else { g[j * d + i] },
-    );
     let l = dsml_numerical::linalg::cholesky(&gm).ok()?;
     let diag: Vec<f64> = (0..d).map(|i| l.get(i, i)).collect();
     let (lo, hi) = diag

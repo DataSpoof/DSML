@@ -99,7 +99,7 @@ Key: ✅ built in · ➖ not built in · – not applicable
 
 | Algorithm | DSML | scikit-learn | Measured |
 |---|---|---|---|
-| PCA | ✅ | ✅ | 0.19 s vs 0.18 s (about equal) |
+| PCA | ✅ | ✅ | 0.14 s vs 0.18 s (1.3× faster) |
 | IncrementalPCA, KernelPCA, TruncatedSVD | ✅ | ✅ | IncrementalPCA: **0.239 s vs 0.761 s (3.2× faster)**; KernelPCA: **6.11 s vs 8.51 s (1.4× faster)** at 5,000 rows; TruncatedSVD: **0.562 s vs 3.17 s (5.6× faster)** |
 | NMF, FastICA, FactorAnalysis | ✅ | ✅ | NMF: **0.766 s vs 4.08 s (5.3× faster)** at 200,000 rows; FastICA: **5.70 s vs 8.22 s (1.4× faster)** at 200,000 rows; FactorAnalysis: **0.045 s vs 22.3 s (500.5× faster)** at 200,000 rows |
 | t-SNE (exact, Barnes–Hut) | ✅ | ✅ | **4.85 s vs 10.7 s (2.2× faster)** at 3,000 rows (exact); Barnes–Hut on both sides: **22.0 s vs 93.2 s (4.2× faster)** at 20,000 rows |
@@ -185,7 +185,7 @@ equal. Scores match unless the benchmark notes explain a different definition.
   estimators, more than 50 transformers and meta-estimators, plus 11 clustering, 8 decomposition and 3 anomaly
   detection algorithms. It also has deep learning, reinforcement learning, LLM, time-series and probabilistic
   crates that scikit-learn does not.
-* **Speed:** of the 87 measured classical comparisons, DSML is faster in 78, about equal in 9 and slower
+* **Speed:** of the 87 measured classical comparisons, DSML is faster in 79, about equal in 8 and slower
   in none. See
   [BENCHMARKS.md](BENCHMARKS.md#every-other-classical-algorithm-2026-12-29). Of the 99 workloads in the other
   domains, DSML is faster in 73, about equal in 26 and slower in none. See

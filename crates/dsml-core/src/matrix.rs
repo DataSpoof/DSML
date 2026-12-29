@@ -315,29 +315,75 @@ impl Matrix {
             }
             return;
         }
-        let bp = pack_b(&other.data, m, k, m);
-        let parallel = big && n > 2 * simd::MR;
-        // Row block: at most MC rows, small enough to give every thread about one block.
-        let mc = if parallel {
-            n.div_ceil(threads)
-                .div_ceil(simd::MR)
-                .clamp(1, MC / simd::MR)
-                * simd::MR
-        } else {
-            MC
-        };
-        let block = |bi: usize, oblk: &mut [f64]| {
-            let r0 = bi * mc;
-            let rows = oblk.len() / m;
-            gemm_rows(&self.data[r0 * k..], k, &bp, k, m, rows, oblk, m);
-        };
-        if parallel {
-            parallel::par_chunks_mut(out, mc * m, block);
-        } else {
-            for (bi, oblk) in out.chunks_mut(mc * m).enumerate() {
-                block(bi, oblk);
-            }
+        // starting a thread must pay for itself
+        let threads = threads.min(n * k * m / WORK_PER_THREAD);
+        if big && n > 2 * simd::MR && threads > 1 {
+            self.matmul_shared(other, out, threads);
+            return;
         }
+        let bp = pack_b(&other.data, m, k, m);
+        for (bi, oblk) in out.chunks_mut(MC * m).enumerate() {
+            let rows = oblk.len() / m;
+            gemm_rows(&self.data[bi * MC * k..], k, &bp, k, m, rows, oblk, m);
+        }
+    }
+
+    /// [`Matrix::matmul_packed`] on `threads` threads, this one included. They share the packing
+    /// of B and then the row blocks of A, taking the next piece when they are free: a thread that
+    /// the system starts late, or interrupts, holds nobody up for long. The arithmetic is that of
+    /// the serial product, so the result is bit-identical.
+    fn matmul_shared(&self, other: &Matrix, out: &mut [f64], threads: usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (n, k, m) = (self.rows, self.cols, other.cols);
+        // B in groups of whole strips, each packed by the first thread to get there
+        let per_group = m.div_ceil(simd::NR).div_ceil(threads);
+        let width = per_group * simd::NR;
+        let groups: Vec<std::sync::OnceLock<Vec<f64>>> =
+            (0..m.div_ceil(width)).map(|_| Default::default()).collect();
+        let group = |g: usize| {
+            groups[g].get_or_init(|| {
+                let j0 = g * width;
+                pack_b(&other.data[j0..], m, k, width.min(m - j0))
+            })
+        };
+        let next_group = AtomicUsize::new(0);
+        // at most MC rows, and about two blocks per thread
+        let mc = n
+            .div_ceil(2 * threads)
+            .div_ceil(simd::MR)
+            .clamp(1, MC / simd::MR)
+            * simd::MR;
+        let blocks = std::sync::Mutex::new(out.chunks_mut(mc * m).enumerate());
+        let work = || {
+            loop {
+                let g = next_group.fetch_add(1, Relaxed);
+                if g >= groups.len() {
+                    break;
+                }
+                group(g);
+            }
+            let packed: Vec<&[f64]> = (0..groups.len()).map(|g| group(g).as_slice()).collect();
+            let strip = |s: usize| {
+                let at = s % per_group * k * simd::NR;
+                &packed[s / per_group][at..at + k * simd::NR]
+            };
+            loop {
+                // bound to a name first, so that the lock is free during the product
+                let next = blocks.lock().expect("no panic holds this lock").next();
+                let Some((bi, oblk)) = next else { return };
+                let rows = oblk.len() / m;
+                gemm_strips(&self.data[bi * mc * k..], k, strip, k, m, rows, oblk, m);
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                s.spawn(|| {
+                    parallel::mark_worker();
+                    work()
+                });
+            }
+            work()
+        });
     }
 
     /// `self * v` for a vector `v`.
@@ -366,22 +412,40 @@ impl Matrix {
     pub fn gram(&self) -> Matrix {
         const CHUNK: usize = 8192;
         let d = self.cols;
-        // Upper triangle of one chunk's XᵀX, accumulated row by row with SIMD axpy.
+        // Upper triangle of one chunk's XᵀX, in 6×8 tiles of the matrix-product kernel.
         let partial = |c: usize| {
+            use simd::{MR, NR};
             let mut g = vec![0.0; d * d];
-            for r in c * CHUNK..((c + 1) * CHUNK).min(self.rows) {
-                let row = self.row(r);
-                for i in 0..d {
-                    let a = row[i];
-                    if a != 0.0 {
-                        simd::axpy(a, &row[i..], &mut g[i * d + i..(i + 1) * d]);
+            let (panels, strips) = (d.div_ceil(MR), d.div_ceil(NR));
+            let mut left = vec![0.0; panels * MR * KC];
+            let mut right = vec![0.0; strips * NR * KC];
+            let end = ((c + 1) * CHUNK).min(self.rows);
+            for r0 in (c * CHUNK..end).step_by(KC) {
+                let kc = KC.min(end - r0);
+                let rows = &self.data[r0 * d..(r0 + kc) * d];
+                pack_columns::<MR>(rows, d, &mut left);
+                pack_columns::<NR>(rows, d, &mut right);
+                for s in 0..strips {
+                    let strip = &right[s * KC * NR..];
+                    let cols = s * NR..((s + 1) * NR).min(d);
+                    // panels that reach the upper triangle in these columns
+                    for q in 0..cols.end.div_ceil(MR) {
+                        let mut tile = [0.0; MR * NR];
+                        simd::kernel_6x8(kc, &left[q * KC * MR..], strip, &mut tile, NR);
+                        for i in q * MR..((q + 1) * MR).min(cols.end) {
+                            let from = cols.start.max(i);
+                            let tile = &tile[(i - q * MR) * NR + from - cols.start..];
+                            for (o, v) in g[i * d + from..i * d + cols.end].iter_mut().zip(tile) {
+                                *o += v;
+                            }
+                        }
                     }
                 }
             }
             g
         };
         let chunks = self.rows.div_ceil(CHUNK);
-        let threads = if self.rows * d * d > 4_000_000 {
+        let threads = if self.rows * d * d > 8_000_000 {
             parallel::default_threads()
         } else {
             1
@@ -650,6 +714,8 @@ pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
 const KC: usize = 256;
 /// Rows of A packed per block (MC×KC doubles ≈ 192 KB, sized for L2).
 const MC: usize = 96;
+/// Multiply-adds worth one more thread (about 0.2 ms of work).
+const WORK_PER_THREAD: usize = 3_000_000;
 /// Inner-dimension chunk for split-K products.
 const KSPLIT: usize = 4096;
 
@@ -702,6 +768,21 @@ impl PackedB {
     }
 }
 
+/// Copy rows of `d` values (at most [`KC`] of them) into panels of `W` columns, `KC * W` values
+/// each. Values of the last panel past column `d` are left as they are.
+fn pack_columns<const W: usize>(rows: &[f64], d: usize, out: &mut [f64]) {
+    for (q, panel) in out.chunks_exact_mut(KC * W).enumerate() {
+        let from = q * W;
+        for (row, to) in rows.chunks_exact(d).zip(panel.chunks_exact_mut(W)) {
+            match row.get(from..from + W) {
+                // `W` is known to the compiler: a few moves instead of a call per row
+                Some(v) => to.copy_from_slice(&v[..W]),
+                None => to.iter_mut().zip(&row[from..]).for_each(|(t, v)| *t = *v),
+            }
+        }
+    }
+}
+
 /// Pack the `k × m` matrix `B[p][j] = b[p * ldb + j]` into 8-column strips:
 /// `out[(s * k + p) * 8 + j] = B[p][s * 8 + j]`, zero-padded past column `m`.
 fn pack_b(b: &[f64], ldb: usize, k: usize, m: usize) -> Vec<f64> {
@@ -727,6 +808,23 @@ fn gemm_rows(
     a: &[f64],
     lda: usize,
     bp: &[f64],
+    k: usize,
+    m: usize,
+    rows: usize,
+    out: &mut [f64],
+    ldo: usize,
+) {
+    let len = k * simd::NR;
+    let strip = |s: usize| &bp[s * len..(s + 1) * len];
+    gemm_strips(a, lda, strip, k, m, rows, out, ldo);
+}
+
+/// [`gemm_rows`] with `strip(s)` giving the `s`-th packed 8-column strip of B.
+#[allow(clippy::too_many_arguments)]
+fn gemm_strips<'b>(
+    a: &[f64],
+    lda: usize,
+    strip: impl Fn(usize) -> &'b [f64],
     k: usize,
     m: usize,
     rows: usize,
@@ -760,7 +858,7 @@ fn gemm_rows(
         for s in 0..strips {
             let j0 = s * NR;
             let w = (m - j0).min(NR);
-            let panel = &bp[(s * k + p0) * NR..(s * k + p0 + kc) * NR];
+            let panel = &strip(s)[p0 * NR..(p0 + kc) * NR];
             for q in 0..panels {
                 let qr = (rows - q * MR).min(MR);
                 let apanel = &ap[q * kc * MR..(q + 1) * kc * MR];
@@ -1117,5 +1215,35 @@ mod tests {
         let a = Matrix::zeros(2, 3);
         let e = a.matmul(&Matrix::zeros(2, 2)).unwrap_err();
         assert!(e.to_string().contains("matmul"));
+    }
+
+    #[test]
+    fn shared_product_is_bit_identical_and_gram_handles_every_width() {
+        let mut rng = crate::random::Rng::new(3);
+        for (n, k, m) in [(97, 210, 341), (301, 199, 130), (640, 64, 200)] {
+            let a = Matrix::from_fn(n, k, |_, _| rng.normal());
+            let b = Matrix::from_fn(k, m, |_, _| rng.normal());
+            let serial = a.matmul_serial(&b).unwrap();
+            for threads in [2, 5, 12] {
+                let mut out = vec![0.0; n * m];
+                a.matmul_shared(&b, &mut out, threads);
+                assert_eq!(out, serial.as_slice(), "{n}x{k}x{m} on {threads}");
+            }
+        }
+        for (n, d) in [
+            (1, 1),
+            (5, 6),
+            (300, 7),
+            (257, 8),
+            (600, 13),
+            (520, 48),
+            (9000, 3),
+        ] {
+            let x = Matrix::from_fn(n, d, |_, _| rng.normal());
+            let naive = x.transpose().matmul_serial(&x).unwrap();
+            assert!(x.gram().approx_eq(&naive, 1e-9), "{n}x{d}");
+        }
+        assert_eq!(Matrix::zeros(4, 0).gram().shape(), (0, 0));
+        assert_eq!(Matrix::zeros(0, 3).gram(), Matrix::zeros(3, 3));
     }
 }

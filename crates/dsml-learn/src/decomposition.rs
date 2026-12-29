@@ -8,7 +8,15 @@ use dsml_core::{DsmlError, Matrix, Result, Rng, Transformer};
 use dsml_numerical::linalg;
 
 fn center(x: &Matrix, mean: &[f64]) -> Matrix {
-    Matrix::from_fn(x.nrows(), x.ncols(), |r, c| x.get(r, c) - mean[c])
+    let mut out = x.clone();
+    dsml_core::simd::vectorize(|| {
+        for row in out.as_mut_slice().chunks_exact_mut(mean.len().max(1)) {
+            for (v, m) in row.iter_mut().zip(mean) {
+                *v -= m;
+            }
+        }
+    });
+    out
 }
 
 fn check_fitted(c: &Matrix, x: &Matrix, name: &str) -> Result<()> {
@@ -55,11 +63,9 @@ impl PCA {
     }
 }
 hyper_params!(PCA, "PCA"; n_components: opt_usize, variance_ratio: opt_f64, whiten: bool);
-impl Transformer for PCA {
-    fn name(&self) -> &'static str {
-        "PCA"
-    }
-    fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
+impl PCA {
+    /// Fit and return the centred data.
+    fn fit_centred(&mut self, x: &Matrix) -> Result<Matrix> {
         dsml_core::validation::check_finite(x, "X")?;
         let (n, d) = x.shape();
         if n < 2 {
@@ -126,11 +132,11 @@ impl Transformer for PCA {
             .iter()
             .map(|v| (v * (n - 1) as f64).sqrt())
             .collect();
-        Ok(())
+        Ok(xc)
     }
-    fn transform(&self, x: &Matrix) -> Result<Matrix> {
-        check_fitted(&self.components_, x, "PCA")?;
-        let mut z = center(x, &self.mean_).matmul(&self.components_.transpose())?;
+    /// Project centred data onto the components.
+    fn project(&self, xc: &Matrix) -> Result<Matrix> {
+        let mut z = xc.matmul(&self.components_.transpose())?;
         if self.whiten {
             for r in 0..z.nrows() {
                 for (v, e) in z.row_mut(r).iter_mut().zip(&self.explained_variance_) {
@@ -139,6 +145,22 @@ impl Transformer for PCA {
             }
         }
         Ok(z)
+    }
+}
+impl Transformer for PCA {
+    fn name(&self) -> &'static str {
+        "PCA"
+    }
+    fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
+        self.fit_centred(x).map(|_| ())
+    }
+    fn transform(&self, x: &Matrix) -> Result<Matrix> {
+        check_fitted(&self.components_, x, "PCA")?;
+        self.project(&center(x, &self.mean_))
+    }
+    fn fit_transform(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<Matrix> {
+        let xc = self.fit_centred(x)?;
+        self.project(&xc)
     }
     fn inverse_transform(&self, z: &Matrix) -> Result<Matrix> {
         let mut z = z.clone();

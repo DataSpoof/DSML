@@ -15,6 +15,7 @@
 
 use crate::common::*;
 use dsml_core::parallel::{default_threads, par_range, scoped_pool, Pool};
+use dsml_core::simd;
 use dsml_core::{CsrMatrix, DsmlError, Estimator, Matrix, Result, Rng};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -64,6 +65,28 @@ pub struct HTree {
     pub nodes: Vec<HNode>,
 }
 impl HTree {
+    /// Prediction for one row of raw values, without a [`FlatForest`] (and with its decisions).
+    fn predict_raw(&self, binner: &Binner, row: &[f64]) -> f64 {
+        let mut n = &self.nodes[0];
+        while !n.leaf {
+            let (v, edges) = (row[n.feature], &binner.edges[n.feature]);
+            let left = if !n.cat_left.is_empty() {
+                if v >= 0.0 && v.fract() == 0.0 && v < (edges.len() + 1) as f64 {
+                    bit(&n.cat_left, v as u8)
+                } else {
+                    n.missing_left
+                }
+            } else if v.is_nan() {
+                n.missing_left
+            } else {
+                edges
+                    .get(n.bin_threshold as usize)
+                    .map_or(true, |edge| v <= *edge)
+            };
+            n = &self.nodes[if left { n.left } else { n.right }];
+        }
+        n.value
+    }
     #[cfg(test)]
     fn predict_binned(&self, bins: &[u8]) -> f64 {
         let mut i = 0;
@@ -96,6 +119,9 @@ impl HTree {
         }
     }
 }
+
+/// Below this many rows, flattening the trees costs more than it saves.
+const FLATTEN_MIN_ROWS: usize = 16;
 
 /// All trees of a model flattened into one node array with raw-value thresholds, for
 /// prediction without binning. A node with bin threshold `t` sends a value left iff
@@ -192,6 +218,8 @@ impl FlatForest {
 /// ([`MISSING`] = 255). Indexing by a raw `u8` bin therefore never needs a branch
 /// or a bounds check.
 const SLOTS: usize = 256;
+/// Fewest features in one part of a histogram ([`Ctx::part`]).
+const MIN_PART: usize = 4;
 /// Rows per histogram partial. Partials are summed in a fixed order, so results do
 /// not depend on the thread count.
 const HCHUNK: usize = 16_384;
@@ -200,37 +228,30 @@ const HCHUNK: usize = 16_384;
 const GOSS_TOP: f64 = 0.2;
 const GOSS_OTHER: f64 = 0.1;
 
-/// Per-leaf histogram: `[feature][slot] -> [sum g, sum h, count]`.
-#[derive(Clone)]
+/// Slots of consecutive features: `[feature][slot] -> [sum g, sum h, count]`.
+type HistPart = Vec<[f64; 3]>;
+
+/// Per-leaf histogram, cut into parts of [`Ctx::part`] features each so that the workers can take
+/// them, update them in place and hand them back without copying.
 struct Hist {
-    data: Vec<[f64; 3]>,
+    parts: Vec<HistPart>,
 }
 
 impl Hist {
-    fn zeros(d: usize) -> Self {
-        Hist {
-            data: vec![[0.0; 3]; d * SLOTS],
-        }
+    /// The histogram of a leaf that will not be split.
+    fn none() -> Self {
+        Hist { parts: vec![] }
     }
-    fn feature(&self, f: usize) -> &[[f64; 3]] {
-        &self.data[f * SLOTS..(f + 1) * SLOTS]
+    /// The slots of feature 0.
+    fn first_feature(&self) -> &[[f64; 3]] {
+        &self.parts[0][..SLOTS]
     }
-    fn add(&mut self, o: &Hist) {
-        for (a, b) in self.data.iter_mut().zip(&o.data) {
-            a[0] += b[0];
-            a[1] += b[1];
-            a[2] += b[2];
-        }
-    }
-    /// `self - o`, reusing `self`'s storage.
-    fn minus(mut self, o: &Hist) -> Hist {
-        for (a, b) in self.data.iter_mut().zip(&o.data) {
-            a[0] -= b[0];
-            a[1] -= b[1];
-            a[2] -= b[2];
-        }
-        self
-    }
+}
+
+thread_local! {
+    /// Buffers of [`hist_block`], kept between calls: a fit makes thousands of short ones.
+    static GH: std::cell::Cell<Vec<[[f32; 4]; SLOTS]>> = const { std::cell::Cell::new(Vec::new()) };
+    static GC: std::cell::Cell<Vec<[[f64; 2]; SLOTS]>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Rows ahead to prefetch in [`hist_block`].
@@ -272,7 +293,10 @@ fn hist_block(
             // [g, h, count, 0] in f32: one 128-bit add per update. A task covers at
             // most HCHUNK rows (about 64 per bin), so the f32 partial sums carry a
             // relative error near 1e-7 before they are merged in f64; counts are exact.
-            let mut gh = vec![[[0.0f32; 4]; SLOTS]; f1 - f0];
+            let mut buf = GH.with(std::cell::Cell::take);
+            buf.clear();
+            buf.resize(f1 - f0, [[0.0f32; 4]; SLOTS]);
+            let gh = &mut buf[..];
             for (j, r) in rows.iter().enumerate() {
                 if let Some(k) = ahead(j) {
                     prefetch(&rowbins[k * d + f0]);
@@ -289,17 +313,21 @@ fn hist_block(
                     }
                 }
             }
-            for (o, t) in out.chunks_exact_mut(SLOTS).zip(&gh) {
+            for (o, t) in out.chunks_exact_mut(SLOTS).zip(&*gh) {
                 for (o, e) in o.iter_mut().zip(t) {
                     o[0] += f64::from(e[0]);
                     o[1] += f64::from(e[1]);
                     o[2] += f64::from(e[2]);
                 }
             }
+            GH.with(|b| b.set(buf));
         }
         None => {
             // (g, count) pairs: one 128-bit add per update
-            let mut gc = vec![[[0.0f64; 2]; SLOTS]; f1 - f0];
+            let mut buf = GC.with(std::cell::Cell::take);
+            buf.clear();
+            buf.resize(f1 - f0, [[0.0f64; 2]; SLOTS]);
+            let gc = &mut buf[..];
             for (j, r) in rows.iter().enumerate() {
                 if let Some(k) = ahead(j) {
                     prefetch(&rowbins[k * d + f0]);
@@ -314,12 +342,13 @@ fn hist_block(
                     e[1] += 1.0;
                 }
             }
-            for (o, t) in out.chunks_exact_mut(SLOTS).zip(&gc) {
+            for (o, t) in out.chunks_exact_mut(SLOTS).zip(&*gc) {
                 for (o, e) in o.iter_mut().zip(t) {
                     o[0] += e[0];
                     o[2] += e[1];
                 }
             }
+            GC.with(|b| b.set(buf));
         }
     }
 }
@@ -401,9 +430,10 @@ struct NodeCons<'a> {
 /// Smoothing added to the hessian sum when ordering categories (LightGBM `cat_smooth`).
 const CAT_SMOOTH: f64 = 10.0;
 
+/// Best split of features `feats`, whose slots are `part`.
 #[allow(clippy::too_many_arguments)]
 fn best_split(
-    hist: &Hist,
+    part: &[[f64; 3]],
     nbins: &[usize],
     gt: f64,
     ht: f64,
@@ -414,7 +444,9 @@ fn best_split(
 ) -> Option<SplitInfo> {
     let mut best: Option<SplitInfo> = None;
     let mut scratch = Scan::default();
+    let f0 = feats.start;
     for f in feats {
+        let hist = &part[(f - f0) * SLOTS..(f - f0 + 1) * SLOTS];
         if cons.allowed.is_some_and(|a| !a[f]) {
             continue;
         }
@@ -422,7 +454,7 @@ fn best_split(
             let mono = p.monotonic.get(f).copied().unwrap_or(0);
             let is_cat = p.categorical.get(f).copied().unwrap_or(false);
             scan_feature(
-                hist.feature(f),
+                hist,
                 nbins[f],
                 f,
                 mono,
@@ -436,10 +468,11 @@ fn best_split(
             continue;
         };
         // bundle: rebuild each member's histogram (its default bin holds the rest)
-        let hb = hist.feature(f);
+        let hb = hist;
         for m in &bd.members[f] {
             let fh = &mut scratch.member;
-            fh.iter_mut().for_each(|e| *e = [0.0; 3]);
+            fh.clear();
+            fh.resize(SLOTS, [0.0; 3]);
             let mut rest = [gt, ht, n];
             for c in m.offset..m.offset + m.n_bins - 1 {
                 let e = hb[c];
@@ -490,14 +523,23 @@ fn best_split(
 /// Reusable buffers of [`best_split`].
 struct Scan {
     order: Vec<(f64, usize)>,
-    member: Vec<[f64; 3]>,
+    /// Histogram of one bundle member (bundled data only).
+    member: HistPart,
+    thresholds: Thresholds,
 }
 
 impl Default for Scan {
     fn default() -> Self {
         Scan {
             order: vec![],
-            member: vec![[0.0; 3]; SLOTS],
+            member: vec![],
+            thresholds: Thresholds {
+                g: [0.0; SLOTS],
+                h: [0.0; SLOTS],
+                c: [0.0; SLOTS],
+                gain: [0.0; SLOTS],
+                bin: [0; SLOTS],
+            },
         }
     }
 }
@@ -551,6 +593,36 @@ fn scan_feature(
     } else {
         nb.saturating_sub(1)
     };
+    if !is_cat && !bounded && mono == 0 {
+        for missing_left in [false, true] {
+            let found = simd::vectorize(|| {
+                scan_plain(
+                    &hf[..steps],
+                    missing_left.then_some(miss),
+                    [gt, ht, n],
+                    (p.l2, msl, parent),
+                    best.as_ref().map_or(1e-12, |s| s.gain),
+                    &mut scratch.thresholds,
+                )
+            });
+            if let Some((bin, gain, [gl, hl, nl])) = found {
+                *best = Some(SplitInfo {
+                    gain,
+                    feature: f,
+                    bin,
+                    missing_left,
+                    gl,
+                    hl,
+                    nl,
+                    cat: None,
+                });
+            }
+            if miss[2] == 0.0 {
+                break; // no missing values: direction irrelevant
+            }
+        }
+        return;
+    }
     for missing_left in [false, true] {
         let (mut gl, mut hl, mut nl) = if missing_left {
             (miss[0], miss[1], miss[2])
@@ -601,6 +673,72 @@ fn scan_feature(
             break; // no missing values: direction irrelevant
         }
     }
+}
+
+/// Sums of the bins up to each threshold of [`scan_plain`], and the gains.
+struct Thresholds {
+    g: [f64; SLOTS],
+    h: [f64; SLOTS],
+    c: [f64; SLOTS],
+    gain: [f64; SLOTS],
+    bin: [u8; SLOTS],
+}
+
+/// The scan of [`scan_feature`] for a numeric feature without constraints, in two loops without
+/// unpredictable branches: sums of the bins up to each threshold, then the gains, which the
+/// compiler vectorizes. Returns the first threshold with the largest gain above `floor`:
+/// (bin, gain, left sums).
+///
+/// Empty bins are left out: they give the partition of the bin before them, and after the
+/// subtraction from the parent their sums may hold a rounding error instead of zero.
+#[inline(always)]
+fn scan_plain(
+    hf: &[[f64; 3]],
+    missing: Option<[f64; 3]>,
+    [gt, ht, n]: [f64; 3],
+    (l2, min_leaf, parent): (f64, f64, f64),
+    floor: f64,
+    t: &mut Thresholds,
+) -> Option<(u8, f64, [f64; 3])> {
+    let mut acc = missing.unwrap_or([0.0; 3]);
+    let mut m = 0;
+    for (j, e) in hf.iter().enumerate() {
+        for (a, v) in acc.iter_mut().zip(e) {
+            *a += v;
+        }
+        if n - acc[2] < min_leaf {
+            break; // too few rows on the right from here on
+        }
+        // always written, kept only if the threshold counts (`m` never exceeds `j`)
+        let at = m % SLOTS;
+        (t.g[at], t.h[at], t.c[at], t.bin[at]) = (acc[0], acc[1], acc[2], j as u8);
+        // the first bin counts when missing values go left: it separates them from the rest
+        let counts = (e[2] != 0.0) | (missing.is_some() & (j == 0));
+        m += usize::from(counts & (acc[2] >= min_leaf));
+    }
+    let gain = &mut t.gain[..m];
+    for ((o, g), h) in gain.iter_mut().zip(&t.g[..m]).zip(&t.h[..m]) {
+        let (gr, hr) = (gt - g, ht - h);
+        *o = g * g / (h + l2) + gr * gr / (hr + l2) - parent;
+    }
+    // the largest gain first (vectorized), then where it is
+    let mut top = [floor; 4];
+    let fours = gain.chunks_exact(4);
+    let rest = fours.remainder();
+    for four in fours {
+        for (t, v) in top.iter_mut().zip(four) {
+            *t = if *v > *t { *v } else { *t };
+        }
+    }
+    let top = top
+        .iter()
+        .chain(rest)
+        .fold(floor, |a, &v| if v > a { v } else { a });
+    if top <= floor {
+        return None;
+    }
+    let j = gain.iter().position(|v| *v == top)?;
+    Some((t.bin[j], top, [t.g[j], t.h[j], t.c[j]]))
 }
 
 /// One feature inside an exclusive-feature bundle.
@@ -1243,15 +1381,8 @@ struct Shared {
 
 /// Units of parallel work, run by the fit's persistent [`scoped_pool`] workers.
 enum Task {
-    /// Best split of features `f0..f1` of a leaf's histogram.
-    Split {
-        hist: Arc<Hist>,
-        f0: usize,
-        f1: usize,
-        sums: [f64; 3],
-        bounds: (f64, f64),
-        allowed: Option<Arc<Vec<bool>>>,
-    },
+    /// One part of the histograms and split searches after a leaf has been split.
+    Grow(Box<Grow>),
     /// Quantize rows `r0..r1` of the gradients into `Shared::q` (stochastic rounding
     /// seeded by `seed`).
     Quantize { r0: usize, r1: usize, seed: u64 },
@@ -1305,9 +1436,40 @@ enum Task {
     },
 }
 
+/// The totals of a leaf and the constraints on splitting it.
+#[derive(Clone)]
+struct Node {
+    /// Sums of the gradients and hessians, and the number of rows.
+    sums: [f64; 3],
+    /// Monotonic-constraint bounds on the unscaled leaf value.
+    bounds: (f64, f64),
+    /// Features allowed by interaction constraints (`None` = all).
+    allowed: Option<Arc<Vec<bool>>>,
+}
+
+/// The histogram of the smaller child of a split.
+enum Small<T> {
+    Built(T),
+    /// To be built from `rows[buf][lo..hi]`: (buf, lo, hi).
+    Rows(usize, usize, usize),
+}
+
+/// Input of [`Task::Grow`]: the features from `f0` on that one histogram part holds.
+struct Grow {
+    f0: usize,
+    small: Small<HistPart>,
+    /// The part of the parent, turned into the larger child's by subtraction.
+    parent: Option<HistPart>,
+    /// The smaller and the larger child, if they may be split.
+    nodes: [Option<Node>; 2],
+}
+
+/// Output of [`Task::Grow`]: parts and best splits of the smaller and the larger child.
+type Grown = [(HistPart, Option<SplitInfo>); 2];
+
 enum Out {
-    Split(Option<SplitInfo>),
-    Hist(Vec<[f64; 3]>),
+    Grow(Box<Grown>),
+    Hist(HistPart),
     Count(usize),
     Done,
 }
@@ -1330,9 +1492,98 @@ struct Ctx<'a> {
     groups: &'a [usize],
     quantized: bool,
     gp: &'a GrowParams,
+    /// Features in one part of a histogram.
+    part: usize,
+    /// Histogram parts of finished leaves, for reuse.
+    spare: std::sync::Mutex<Vec<HistPart>>,
 }
 
 impl Ctx<'_> {
+    /// An empty part, with the storage of a finished one if there is any. All parts come from
+    /// here and return through [`Ctx::recycle`], so there are never more than one tree needs.
+    fn empty_part(&self) -> HistPart {
+        let spare = self.spare.lock().ok().and_then(|mut s| s.pop());
+        let mut part = spare.unwrap_or_default();
+        part.clear();
+        part
+    }
+    /// Cut the slots of all features into parts.
+    fn cut(&self, data: &[[f64; 3]]) -> Hist {
+        let parts = data.chunks(self.part * SLOTS).map(|slots| {
+            let mut part = self.empty_part();
+            part.extend_from_slice(slots);
+            part
+        });
+        Hist {
+            parts: parts.collect(),
+        }
+    }
+    /// Keep the parts of histograms that are no longer needed.
+    fn recycle(&self, parts: impl IntoIterator<Item = HistPart>) {
+        if let Ok(mut spare) = self.spare.lock() {
+            spare.extend(parts);
+        }
+    }
+
+    /// Histogram of `rows[buf][lo..hi]` for features `f0..f1`.
+    fn histogram(
+        &self,
+        (buf, lo, hi): (usize, usize, usize),
+        (f0, f1): (usize, usize),
+    ) -> HistPart {
+        let sh = self.shared;
+        let hs = (!self.const_hess).then_some(&sh.h[..]);
+        let mut out = self.empty_part();
+        out.resize((f1 - f0) * SLOTS, [0.0; 3]);
+        // the kernels' compact partial sums are exact or near-exact only up to
+        // HCHUNK rows: feed them sub-chunks and accumulate in f64
+        for a in (lo..hi).step_by(HCHUNK) {
+            let rows = &sh.rows[buf][a..(a + HCHUNK).min(hi)];
+            let d = self.binned.len();
+            if self.quantized {
+                let scale = (ld(&sh.qscale[0]), ld(&sh.qscale[1]));
+                hist_block_quantized(self.rowbins, d, (f0, f1), rows, &sh.q, scale, &mut out);
+            } else {
+                hist_block(self.rowbins, d, (f0, f1), rows, &sh.g, hs, &mut out);
+            }
+        }
+        out
+    }
+
+    fn grow(&self, t: Grow) -> Grown {
+        let f1 = (t.f0 + self.part).min(self.binned.len());
+        let small = match t.small {
+            Small::Built(part) => part,
+            Small::Rows(buf, lo, hi) => {
+                let mut part = self.histogram((buf, lo, hi), (t.f0, f1));
+                if self.const_hess {
+                    part.iter_mut().for_each(|e| e[1] = e[2]);
+                }
+                part
+            }
+        };
+        let mut large = t.parent.unwrap_or_default();
+        if t.nodes[1].is_some() {
+            for (a, b) in large.iter_mut().zip(&small) {
+                a[0] -= b[0];
+                a[1] -= b[1];
+                a[2] -= b[2];
+            }
+        }
+        let find = |part: &HistPart, node: &Option<Node>| {
+            let node = node.as_ref()?;
+            let cons = NodeCons {
+                lo: node.bounds.0,
+                hi: node.bounds.1,
+                allowed: node.allowed.as_deref().map(Vec::as_slice),
+            };
+            let [g, h, n] = node.sums;
+            best_split(part, self.nbins, g, h, n, self.gp, &cons, t.f0..f1)
+        };
+        let best = [find(&small, &t.nodes[0]), find(&large, &t.nodes[1])];
+        [(small, best[0]), (large, best[1])]
+    }
+
     fn work(&self, t: Task) -> Out {
         let sh = self.shared;
         match t {
@@ -1342,42 +1593,8 @@ impl Ctx<'_> {
                 hi,
                 f0,
                 f1,
-            } => {
-                let hs = if self.const_hess {
-                    None
-                } else {
-                    Some(&sh.h[..])
-                };
-                let mut out = vec![[0.0; 3]; (f1 - f0) * SLOTS];
-                // the kernels' compact partial sums are exact or near-exact only up to
-                // HCHUNK rows: feed them sub-chunks and accumulate in f64
-                for a in (lo..hi).step_by(HCHUNK) {
-                    let rows = &sh.rows[buf][a..(a + HCHUNK).min(hi)];
-                    if self.quantized {
-                        let scale = (ld(&sh.qscale[0]), ld(&sh.qscale[1]));
-                        hist_block_quantized(
-                            self.rowbins,
-                            self.binned.len(),
-                            (f0, f1),
-                            rows,
-                            &sh.q,
-                            scale,
-                            &mut out,
-                        );
-                    } else {
-                        hist_block(
-                            self.rowbins,
-                            self.binned.len(),
-                            (f0, f1),
-                            rows,
-                            &sh.g,
-                            hs,
-                            &mut out,
-                        );
-                    }
-                }
-                Out::Hist(out)
-            }
+            } => Out::Hist(self.histogram((buf, lo, hi), (f0, f1))),
+            Task::Grow(t) => Out::Grow(Box::new(self.grow(*t))),
             Task::Count { buf, lo, hi, split } => Out::Count(count_left(
                 &sh.rows[buf][lo..hi],
                 &self.binned[split.feature],
@@ -1438,30 +1655,6 @@ impl Ctx<'_> {
                     }
                 }
                 Out::Done
-            }
-            Task::Split {
-                hist,
-                f0,
-                f1,
-                sums,
-                bounds,
-                allowed,
-            } => {
-                let cons = NodeCons {
-                    lo: bounds.0,
-                    hi: bounds.1,
-                    allowed: allowed.as_deref().map(Vec::as_slice),
-                };
-                Out::Split(best_split(
-                    &hist,
-                    self.nbins,
-                    sums[0],
-                    sums[1],
-                    sums[2],
-                    self.gp,
-                    &cons,
-                    f0..f1,
-                ))
             }
             Task::Quantize { r0, r1, seed } => {
                 let (sg, sh_) = (ld(&sh.qscale[0]), ld(&sh.qscale[1]));
@@ -1526,6 +1719,17 @@ impl Ctx<'_> {
     }
 }
 
+/// How to share out the histogram of `n` rows: (row blocks, feature groups). Every row block
+/// yields a full histogram that is merged serially, so wide data is split by features first (groups
+/// of at least `FEATURES_PER_TASK`) and only then by rows; narrow data mostly by rows.
+fn hist_blocks(pool: &Pool<'_, Task, Out>, n: usize, d: usize) -> (usize, usize) {
+    const FEATURES_PER_TASK: usize = 16;
+    let tasks_wanted = (2 * pool.threads()).min((n * d / WORK_PER_TASK).max(1));
+    let groups = (d / FEATURES_PER_TASK).clamp(1, tasks_wanted);
+    let blocks = (tasks_wanted / groups).clamp(1, n.div_ceil(HCHUNK).max(1));
+    (blocks, groups)
+}
+
 /// Histogram updates worth one task: smaller tasks cost more in dispatch than they save.
 const WORK_PER_TASK: usize = 1 << 15;
 
@@ -1553,18 +1757,16 @@ fn build_hist(
         if let Some(sums) = be.call(|b| b.histogram(&rows)) {
             if sums.len() == d * SLOTS {
                 let (sg, sh) = (ld(&ctx.shared.qscale[0]), ld(&ctx.shared.qscale[1]));
-                let mut hist = Hist {
-                    data: sums
-                        .iter()
-                        .map(|e| [e[0] as f64 * sg, e[1] as f64 * sh, e[2] as f64])
-                        .collect(),
-                };
+                let mut hist: HistPart = sums
+                    .iter()
+                    .map(|e| [e[0] as f64 * sg, e[1] as f64 * sh, e[2] as f64])
+                    .collect();
                 if ctx.const_hess {
-                    for e in &mut hist.data {
+                    for e in &mut hist {
                         e[1] = e[2];
                     }
                 }
-                return hist;
+                return ctx.cut(&hist);
             }
             be.error = Some(format!(
                 "backend returned {} histogram entries, expected {}",
@@ -1574,13 +1776,7 @@ fn build_hist(
             be.dev = None;
         }
     }
-    // Tasks = row blocks × feature groups. Every row block yields a full histogram
-    // that is merged serially, so wide data is split by features first (groups of at
-    // least FEATURES_PER_TASK) and only then by rows; narrow data mostly by rows.
-    const FEATURES_PER_TASK: usize = 16;
-    let tasks_wanted = (2 * pool.threads()).min((n * d / WORK_PER_TASK).max(1));
-    let groups = (d / FEATURES_PER_TASK).clamp(1, tasks_wanted);
-    let n_blocks = (tasks_wanted / groups).clamp(1, n.div_ceil(HCHUNK).max(1));
+    let (n_blocks, groups) = hist_blocks(pool, n, d);
     let rows_per = n.div_ceil(n_blocks).max(1);
     let per = d.div_ceil(groups).max(1);
     let mut tasks = Vec::with_capacity(n_blocks * groups);
@@ -1601,7 +1797,7 @@ fn build_hist(
     }
     let n_groups = d.div_ceil(per);
     let mut outs = pool.run(tasks).into_iter();
-    let mut hist: Option<Hist> = None;
+    let mut hist: Option<HistPart> = None;
     for _ in 0..n_blocks {
         let mut data = Vec::with_capacity(d * SLOTS);
         for _ in 0..n_groups {
@@ -1610,27 +1806,32 @@ fn build_hist(
                 _ => unreachable!("histogram task returns a histogram"),
             }
         }
-        let part = Hist { data };
         match &mut hist {
-            None => hist = Some(part),
-            Some(acc) => acc.add(&part),
+            None => hist = Some(data),
+            Some(acc) => {
+                for (a, b) in acc.iter_mut().zip(&data) {
+                    a[0] += b[0];
+                    a[1] += b[1];
+                    a[2] += b[2];
+                }
+            }
         }
     }
-    let mut hist = hist.unwrap_or_else(|| Hist::zeros(d));
+    let mut hist = hist.unwrap_or_else(|| vec![[0.0; 3]; d * SLOTS]);
     if let Some(r) = red.as_deref_mut() {
         // data-parallel fit: sum this histogram over every worker's shard
-        let mut flat: Vec<f64> = hist.data.iter().flatten().copied().collect();
+        let mut flat: Vec<f64> = hist.iter().flatten().copied().collect();
         r.all_reduce_sum(&mut flat);
-        for (e, v) in hist.data.iter_mut().zip(flat.chunks_exact(3)) {
+        for (e, v) in hist.iter_mut().zip(flat.chunks_exact(3)) {
             e.copy_from_slice(v);
         }
     }
     if ctx.const_hess {
-        for e in &mut hist.data {
+        for e in &mut hist {
             e[1] = e[2];
         }
     }
-    hist
+    ctx.cut(&hist)
 }
 
 /// Rows per partition task; ranges below `2 * PART_BLOCK` are partitioned inline.
@@ -1714,7 +1915,7 @@ fn grow_tree(
         end: usize,
         /// Rows in the leaf over all workers (= `end - start` for a local fit).
         count: f64,
-        hist: Arc<Hist>,
+        hist: Hist,
         g: f64,
         h: f64,
         depth: usize,
@@ -1737,39 +1938,53 @@ fn grow_tree(
         }
         a
     };
-    // split search: inline for narrow data, on the pool by feature groups for wide
-    // data (results reduced in feature order, so ties resolve as in one pass)
-    let find = |l: &Leaf| {
-        let d = ctx.nbins.len();
-        if d < 64 || pool.threads() == 1 {
-            let cons = NodeCons {
-                lo: l.lo,
-                hi: l.hi,
-                allowed: l.allowed.as_deref().map(Vec::as_slice),
-            };
-            return best_split(&l.hist, ctx.nbins, l.g, l.h, l.count, p, &cons, 0..d);
-        }
-        let per = d.div_ceil(pool.threads()).max(16);
-        let tasks = (0..d)
-            .step_by(per)
-            .map(|f0| Task::Split {
-                hist: Arc::clone(&l.hist),
-                f0,
-                f1: (f0 + per).min(d),
-                sums: [l.g, l.h, l.count],
-                bounds: (l.lo, l.hi),
-                allowed: l.allowed.clone(),
+    let node_of = |l: &Leaf| Node {
+        sums: [l.g, l.h, l.count],
+        bounds: (l.lo, l.hi),
+        allowed: l.allowed.clone(),
+    };
+    // Histograms and best splits of two sibling leaves, one task per histogram part. The splits
+    // are reduced in feature order, so ties resolve as in one pass over the features.
+    let grow = |parent: Hist,
+                small: Small<Hist>,
+                nodes: [Option<Node>; 2]|
+     -> [(Hist, Option<SplitInfo>); 2] {
+        let mut parents = parent.parts.into_iter();
+        let mut small = match small {
+            Small::Built(h) => Small::Built(h.parts.into_iter()),
+            Small::Rows(buf, lo, hi) => Small::Rows(buf, lo, hi),
+        };
+        let tasks = (0..ctx.nbins.len())
+            .step_by(ctx.part)
+            .map(|f0| {
+                Task::Grow(Box::new(Grow {
+                    f0,
+                    small: match &mut small {
+                        Small::Built(parts) => {
+                            Small::Built(parts.next().expect("one part per task"))
+                        }
+                        Small::Rows(buf, lo, hi) => Small::Rows(*buf, *lo, *hi),
+                    },
+                    parent: parents.next(),
+                    nodes: nodes.clone(),
+                }))
             })
             .collect();
-        let mut best: Option<SplitInfo> = None;
+        let mut out = [(Hist::none(), None), (Hist::none(), None)];
         for o in pool.run(tasks) {
-            if let Out::Split(Some(s)) = o {
-                if best.as_ref().map_or(true, |b| s.gain > b.gain) {
-                    best = Some(s);
+            let Out::Grow(parts) = o else {
+                unreachable!("grow task returns histogram parts")
+            };
+            for ((hist, best), (part, split)) in out.iter_mut().zip(*parts) {
+                hist.parts.push(part);
+                if let Some(s) = split {
+                    if best.as_ref().map_or(true, |b: &SplitInfo| s.gain > b.gain) {
+                        *best = Some(s);
+                    }
                 }
             }
         }
-        best
+        out
     };
     let new_leaf = |value: f64| HNode {
         feature: 0,
@@ -1781,10 +1996,20 @@ fn grow_tree(
         leaf: true,
         cat_left: vec![],
     };
-    let hist = build_hist(pool, ctx, 0, 0, n_rows, red, be);
+    // histograms of many rows are shared out by rows first; so are those of other machines and
+    // devices
+    let whole = |n: usize, red: &Reducer<'_>, be: &Backend<'_>| {
+        red.is_some() || be.dev.is_some() || hist_blocks(pool, n, ctx.nbins.len()).0 > 1
+    };
+    let hist = if whole(n_rows, red, be) {
+        build_hist(pool, ctx, 0, 0, n_rows, red, be)
+    } else {
+        let [(hist, _), _] = grow(Hist::none(), Small::Rows(0, 0, n_rows), [None, None]);
+        hist
+    };
     // root sums from the first feature's histogram (every row lands in one slot)
     let (gt, ht, nt) = hist
-        .feature(0)
+        .first_feature()
         .iter()
         .fold((0.0, 0.0, 0.0), |(a, b, c), e| {
             (a + e[0], b + e[1], c + e[2])
@@ -1807,7 +2032,7 @@ fn grow_tree(
         start: 0,
         end: n_rows,
         count: nt,
-        hist: Arc::new(hist),
+        hist: Hist::none(),
         g: gt,
         h: ht,
         depth: 0,
@@ -1823,7 +2048,9 @@ fn grow_tree(
         root.active = Some(active);
     }
     if can_split(&root) {
-        root.split = find(&root);
+        let nodes = [Some(node_of(&root)), None];
+        let [(hist, split), _] = grow(Hist::none(), Small::Built(hist), nodes);
+        (root.hist, root.split) = (hist, split);
     }
     let mut leaves = vec![root];
     let mut n_leaves = 1;
@@ -1849,14 +2076,6 @@ fn grow_tree(
         // decided on global counts so every worker builds the same child's histogram
         let left_small = ln_count <= rn_count;
         let small = if left_small { lr } else { rr };
-        let small_hist = build_hist(pool, ctx, cbuf, small.0, small.1, red, be);
-        let parent = Arc::try_unwrap(leaf.hist).unwrap_or_else(|a| (*a).clone());
-        let large_hist = parent.minus(&small_hist);
-        let (lhist, rhist) = if left_small {
-            (small_hist, large_hist)
-        } else {
-            (large_hist, small_hist)
-        };
         // monotonic constraint: children's values stay on their side of the midpoint
         let ((llo, lhi), (rlo, rhi)) = match p.monotonic.get(s.feature).copied().unwrap_or(0) {
             m if m != 0 && s.cat.is_none() => {
@@ -1891,32 +2110,52 @@ fn grow_tree(
         nd.left = ln;
         nd.right = ln + 1;
         n_leaves += 1;
-        for (node, (start, end), count, hist, gg, hh, (lo, hi)) in [
-            (ln, lr, ln_count, lhist, lg, lh, (llo, lhi)),
-            (ln + 1, rr, rn_count, rhist, rg, rh, (rlo, rhi)),
-        ] {
-            let mut l = Leaf {
-                node,
-                buf: cbuf,
-                start,
-                end,
-                count,
-                hist: Arc::new(hist),
-                g: gg,
-                h: hh,
-                depth: leaf.depth + 1,
-                split: None,
-                lo,
-                hi,
-                active: child_active.clone(),
-                allowed: child_allowed.clone(),
-            };
-            if can_split(&l) {
-                l.split = find(&l);
-            }
-            leaves.push(l);
+        let child = |node, (start, end), count, g, h, (lo, hi)| Leaf {
+            node,
+            buf: cbuf,
+            start,
+            end,
+            count,
+            hist: Hist::none(),
+            g,
+            h,
+            depth: leaf.depth + 1,
+            split: None,
+            lo,
+            hi,
+            active: child_active.clone(),
+            allowed: child_allowed.clone(),
+        };
+        let mut children = [
+            child(ln, lr, ln_count, lg, lh, (llo, lhi)),
+            child(ln + 1, rr, rn_count, rg, rh, (rlo, rhi)),
+        ];
+        // the smaller child's histogram is built from its rows, the larger one's is the rest of
+        // the parent's; neither is needed for leaves that stay leaves
+        if !left_small {
+            children.swap(0, 1);
         }
+        let last = n_leaves >= p.max_leaf_nodes;
+        let nodes = [0, 1].map(|i| {
+            let l = &children[i];
+            (!last && can_split(l)).then(|| node_of(l))
+        });
+        if nodes.iter().any(Option::is_some) {
+            let small = if whole(small.1 - small.0, red, be) {
+                Small::Built(build_hist(pool, ctx, cbuf, small.0, small.1, red, be))
+            } else {
+                Small::Rows(cbuf, small.0, small.1)
+            };
+            for (l, (hist, split)) in children.iter_mut().zip(grow(leaf.hist, small, nodes)) {
+                (l.hist, l.split) = (hist, split);
+            }
+        }
+        if !left_small {
+            children.swap(0, 1);
+        }
+        leaves.extend(children);
     }
+    ctx.recycle(leaves.iter_mut().flat_map(|l| l.hist.parts.drain(..)));
     let ranges = leaves
         .iter()
         .map(|l| (l.node, l.buf, l.start, l.end, tree.nodes[l.node].value))
@@ -2345,7 +2584,7 @@ macro_rules! hgb {
                 if be.dev.is_some() {
                     be.call(|b| b.load_bins(&rowbins, n, d));
                 }
-                let ctx = Ctx { binned: &binned, rowbins: &rowbins, nbins: &nbins, shared: &shared, classifier: $classifier, const_hess, k, enc: &enc, y: &y, loss, groups: &groups, quantized, gp: &gp };
+                let ctx = Ctx { binned: &binned, rowbins: &rowbins, nbins: &nbins, shared: &shared, classifier: $classifier, const_hess, k, enc: &enc, y: &y, loss, groups: &groups, quantized, gp: &gp, part: d.div_ceil(default_threads()).max(MIN_PART), spare: Default::default() };
                 // ranking: gradient tasks over whole query groups, ~GBLOCK rows each
                 let mut rank_tasks = vec![];
                 if loss == Loss::LambdaRank {
@@ -2363,7 +2602,11 @@ macro_rules! hgb {
                 let blocks = |n: usize| (0..n).step_by(GBLOCK).map(move |r0| (r0, (r0 + GBLOCK).min(n)));
                 let (max_iter, n_iter_no_change, goss) = (self.max_iter, self.n_iter_no_change, self.goss);
                 let trees = &mut self.trees;
-                scoped_pool(default_threads(), |t| ctx.work(t), |pool| {
+                // One block of rows gives no work to more threads than there are histogram parts;
+                // any others would only compete for the tasks.
+                let one_block = n <= GBLOCK;
+                let threads = if one_block { default_threads().min(d.div_ceil(ctx.part)) } else { default_threads() };
+                scoped_pool(threads, |t| ctx.work(t), |pool| {
                     for _ in 0..max_iter {
                         if $classifier && k > 1 {
                             pool.run(blocks(n).map(|(r0, r1)| Task::Softmax { r0, r1 }).collect());
@@ -2463,7 +2706,13 @@ macro_rules! hgb {
                                         tasks.push(Task::AddLeaf { buf, lo, hi: (lo + GBLOCK).min(e), v, c });
                                     }
                                 }
-                                pool.run(tasks);
+                                if one_block {
+                                    for task in tasks {
+                                        ctx.work(task);
+                                    }
+                                } else {
+                                    pool.run(tasks);
+                                }
                                 t
                             };
                             if validating {
@@ -2664,6 +2913,15 @@ macro_rules! hgb {
             fn raw(&self, x: &Matrix) -> Matrix {
                 let b = self.binner.as_ref().expect("fitted");
                 let k = self.baseline.len();
+                if x.nrows() < FLATTEN_MIN_ROWS {
+                    let mut out = Matrix::from_fn(x.nrows(), k, |_, c| self.baseline[c]);
+                    for (r, row) in x.rows_iter().enumerate() {
+                        for (c, t) in self.trees.iter().flat_map(|it| it.iter().enumerate()) {
+                            out[(r, c)] += t.predict_raw(b, row);
+                        }
+                    }
+                    return out;
+                }
                 let forest = FlatForest::new(&self.trees, b);
                 // Row blocks in parallel; inside a block the trees are the outer loop, so a
                 // tree's nodes stay in cache across the block. Each row still adds the
@@ -3464,5 +3722,74 @@ mod tests {
             .map(|(p, q)| (p - q).abs())
             .fold(0.0, f64::max);
         assert!(diff < 1e-9, "fallback vs CPU quantized: {diff}");
+    }
+
+    #[test]
+    fn single_rows_predict_like_batches() {
+        let mut rng = Rng::new(9);
+        let mut x = Matrix::from_fn(800, 4, |_, j| {
+            if j == 3 {
+                rng.gen_range(6) as f64
+            } else {
+                rng.normal()
+            }
+        });
+        let y: Vec<f64> = (0..800)
+            .map(|i| f64::from(x.get(i, 0) > 0.0) + f64::from(x.get(i, 3) as u8 % 2))
+            .collect();
+        (0..800).step_by(7).for_each(|i| x.set(i, i % 4, f64::NAN));
+        let mut m = HistGradientBoostingClassifier::new(10, 0.2);
+        m.categorical_features = vec![3];
+        m.fit(&x, &y).unwrap();
+        // categories that training has not seen, and values outside its range
+        x.set(1, 3, 77.0);
+        x.set(2, 3, 2.5);
+        x.set(3, 0, 1e9);
+        let batch = m.predict_proba(&x).unwrap();
+        for (r, row) in x.rows_iter().enumerate() {
+            let one = m.predict_proba(&Matrix::row_vector(row)).unwrap();
+            assert_eq!(one.as_slice(), batch.row(r));
+        }
+    }
+
+    /// The two-loop scan finds the split of a plain loop over the thresholds.
+    #[test]
+    fn plain_scan_matches_a_simple_loop() {
+        let mut rng = Rng::new(2);
+        let mut buf = Scan::default().thresholds;
+        for case in 0..400 {
+            let bins = 1 + rng.gen_range(SLOTS - 1);
+            let hf: Vec<[f64; 3]> = (0..bins)
+                .map(|_| {
+                    // empty bins may hold a rounding error
+                    let c = rng.gen_range(4) as f64;
+                    let g = if c == 0.0 { 1e-17 } else { rng.normal() * c };
+                    [g, 0.25 * c, c]
+                })
+                .collect();
+            let missing = (case % 2 == 0).then(|| [rng.normal(), 0.5, 2.0]);
+            let mut total = missing.unwrap_or([0.3, 0.75, 3.0]);
+            for e in &hf {
+                (0..3).for_each(|i| total[i] += e[i]);
+            }
+            let (l2, min_leaf, parent) = (0.1, 1.0 + (case % 5) as f64, 0.01);
+            let score = |g: f64, h: f64| g * g / (h + l2);
+            let mut best: Option<(u8, f64, [f64; 3])> = None;
+            let mut acc = missing.unwrap_or([0.0; 3]);
+            for (j, e) in hf.iter().enumerate() {
+                (0..3).for_each(|i| acc[i] += e[i]);
+                let empty = e[2] == 0.0 && !(missing.is_some() && j == 0);
+                if empty || acc[2] < min_leaf || total[2] - acc[2] < min_leaf {
+                    continue;
+                }
+                let right = score(total[0] - acc[0], total[1] - acc[1]);
+                let gain = score(acc[0], acc[1]) + right - parent;
+                if gain > best.map_or(1e-12, |b| b.1) {
+                    best = Some((j as u8, gain, acc));
+                }
+            }
+            let found = scan_plain(&hf, missing, total, (l2, min_leaf, parent), 1e-12, &mut buf);
+            assert_eq!(found, best, "case {case}");
+        }
     }
 }

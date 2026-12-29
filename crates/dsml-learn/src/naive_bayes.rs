@@ -72,16 +72,32 @@ impl GaussianNB {
     }
     fn jll(&self, x: &Matrix) -> Matrix {
         let total: f64 = self.class_count_.iter().sum();
-        let k = self.classes.len();
-        Matrix::from_fn(x.nrows(), k, |r, c| {
-            let prior = (self.class_count_[c] / total).max(1e-300).ln();
-            let mut s = prior;
-            for (j, v) in x.row(r).iter().enumerate() {
-                let var = self.var_.get(c, j) + self.epsilon;
-                s += -0.5 * (2.0 * std::f64::consts::PI * var).ln()
-                    - (v - self.theta_.get(c, j)).powi(2) / (2.0 * var);
+        let prior = |c: usize| (self.class_count_[c] / total).max(1e-300).ln();
+        // mean, 2 × variance and log normaliser of a feature in a class
+        let feature = |c: usize, j: usize| {
+            let var = self.var_.get(c, j) + self.epsilon;
+            let norm = -0.5 * (2.0 * std::f64::consts::PI * var).ln();
+            [self.theta_.get(c, j), 2.0 * var, norm]
+        };
+        let add = |sum: f64, v: f64, [mean, var2, norm]: [f64; 3]| {
+            sum + (norm - (v - mean).powi(2) / var2)
+        };
+        let (k, d) = (self.classes.len(), x.ncols());
+        if x.nrows() < 4 {
+            // too few rows for a table to pay off
+            return Matrix::from_fn(x.nrows(), k, |r, c| {
+                let row = x.row(r).iter().enumerate();
+                row.fold(prior(c), |s, (j, v)| add(s, *v, feature(c, j)))
+            });
+        }
+        let table: Vec<(f64, Vec<[f64; 3]>)> = (0..k)
+            .map(|c| (prior(c), (0..d).map(|j| feature(c, j)).collect()))
+            .collect();
+        Matrix::from_row_fn(x.nrows(), k, |r, out| {
+            for (o, (prior, features)) in out.iter_mut().zip(&table) {
+                let row = x.row(r).iter().zip(features);
+                *o = row.fold(*prior, |s, (v, f)| add(s, *v, *f));
             }
-            s
         })
     }
 }
@@ -425,5 +441,18 @@ mod tests {
         // scikit-learn 1.10: ComplementNB().fit(x, y).predict_proba(q)
         assert!((p.get(0, 0) - 0.837_209_302).abs() < 1e-8);
         assert!((p.get(1, 0) - 0.055_746_730_9).abs() < 1e-8);
+    }
+
+    #[test]
+    fn gaussian_nb_predicts_single_rows_like_batches() {
+        let mut rng = dsml_core::Rng::new(4);
+        let x = Matrix::from_fn(60, 5, |_, _| rng.normal());
+        let y: Vec<f64> = (0..60).map(|i| (i % 3) as f64).collect();
+        let mut m = GaussianNB::default();
+        m.fit(&x, &y).unwrap();
+        let batch = m.jll(&x);
+        for (r, row) in x.rows_iter().enumerate() {
+            assert_eq!(m.jll(&Matrix::row_vector(row)).as_slice(), batch.row(r));
+        }
     }
 }

@@ -247,7 +247,7 @@ memory use and caveats.
 
 | Compared with | Comparisons | Faster | About equal | Slower |
 |---|---|---|---|---|
-| Classical ML and data loading (mostly scikit-learn) | 87 | **78** | 9 | 0 |
+| Classical ML and data loading (mostly scikit-learn) | 87 | **79** | 8 | 0 |
 | Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 99 | **73** | 26 | 0 |
 
 ### Gradient boosting on public datasets
@@ -269,10 +269,10 @@ lowest accuracy (0.828 against 0.832 for scikit-learn).
 | Model | Training, 1M rows × 20 | Predicting one row (10k-row model) |
 |---|---|---|
 | DecisionTreeClassifier | **5.2× faster** | **over 1,000× faster** |
-| RandomForestClassifier | **2.8× faster** | **563× faster** |
-| HistGradientBoostingClassifier | **1.8× faster** | **562× faster** |
-| LogisticRegression | **1.7× faster** | **351× faster** |
-| LinearRegression | **4.5× faster** | **426× faster** |
+| RandomForestClassifier | **2.8× faster** | **573× faster** |
+| HistGradientBoostingClassifier | **1.8× faster** | **350× faster** |
+| LogisticRegression | **1.7× faster** | **326× faster** |
+| LinearRegression | **4.5× faster** | **422× faster** |
 | KMeans / MiniBatchKMeans | **1.7× / 15× faster** | – |
 
 Single-row gains are largest because scikit-learn spends most of each call on Python-level input checks.

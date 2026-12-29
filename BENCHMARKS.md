@@ -19,7 +19,7 @@ Both report medians: 3 fits, 5 batch predictions, and 201 single-row predictions
 | OS | Windows 11 Home (10.0.26200) |
 | Toolchain | rustc 1.97.0, `--release` (opt-level 3), no `target-cpu=native` |
 | Python side | scikit-learn 1.10.0, NumPy 2.5.4, Python 3.13.14 |
-| Date | 2026-12-15 (after the KNN GEMM, AVX2 matmul, parallel HGB predict and QR least-squares changes; the machine was also running builds, so KMeans and matmul timings are pessimistic) |
+| Date | 2026-12-29 for the comparison with scikit-learn below; 2026-12-15 for the tables "from Python" and "DSML alone" |
 
 ## DSML compared with scikit-learn
 
@@ -36,24 +36,31 @@ Times are in milliseconds (ms) or microseconds (µs), and the score is accuracy 
 
 | task | DSML fit (ms) | sklearn fit (ms) | DSML fit is | DSML 1-row predict (µs) | sklearn 1-row predict (µs) | DSML 1-row predict is | DSML batch predict (ms) | sklearn batch predict (ms) | DSML batch predict is | score DSML / sklearn |
 |---|---|---|---|---|---|---|---|---|---|---|
-| LogisticRegression | 18.1 | 11.6 | 1.6× slower | 0.50 | 175 | **350.6× faster** | 0.22 | 0.29 | **1.3× faster** | 0.844 / 0.844 |
-| GaussianNB | 2.1 | 4.0 | **1.9× faster** | 0.50 | 182 | **363.4× faster** | 0.68 | 0.71 | **1.1× faster** | 0.839 / 0.839 |
-| KNeighborsClassifier | 0.83 | 1.6 | **1.9× faster** | 85.0 | 995 | **11.7× faster** | 61.3 | 30.2 | 2.0× slower | 0.802 / 0.802 |
-| DecisionTreeClassifier | 198 | 256 | **1.3× faster** | 0.10 | 235 | **2351.0× faster** | 0.17 | 1.4 | **8.3× faster** | 0.768 / 0.763 |
-| RandomForestClassifier | 579 | 780 | **1.3× faster** | 13.3 | 7489 | **563.1× faster** | 4.5 | 38.2 | **8.6× faster** | 0.843 / 0.840 |
-| GradientBoostingClassifier | 5241 | 5762 | **1.1× faster** | 1.7 | 293 | **172.4× faster** | 3.1 | 2.8 | 1.1× slower | 0.843 / 0.843 |
-| HistGradientBoostingClassifier | 493 | 448 | 1.1× slower | 3.7 | 2081 | **562.3× faster** | 3.3 | 4.4 | **1.3× faster** | 0.839 / 0.841 |
-| SVC | 103 | 87.6 | 1.2× slower | 27.3 | 257 | **9.4× faster** | 13.2 | 58.6 | **4.4× faster** | 0.834 / 0.834 |
-| LinearRegression | 5.1 | 3.8 | 1.3× slower | 0.20 | 85.2 | **426.0× faster** | 0.04 | 0.15 | **3.7× faster** | 1.000 / 1.000 |
-| Ridge | 2.8 | 2.1 | 1.3× slower | 0.20 | 84.0 | **420.0× faster** | 0.07 | 0.13 | **1.8× faster** | 1.000 / 1.000 |
-| RandomForestRegressor | 1922 | 2022 | **1.1× faster** | 13.1 | 8600 | **656.5× faster** | 18.8 | 38.4 | **2.0× faster** | 0.848 / 0.846 |
-| KMeans | 1924 | 628 | 3.1× slower | – | – | – | – | – | – | – |
-| PCA | 4.6 | 2.6 | 1.8× slower | – | – | – | – | – | – | – |
-| StandardScaler | 1.9 | 4.5 | **2.4× faster** | – | – | – | – | – | – | – |
-| matmul 512x512 | 5.0 | 2.5 | 2.0× slower | – | – | – | – | – | – | – |
+| LogisticRegression | 4.2 | 10.7 | **2.5× faster** | 0.50 | 163 | **326.2× faster** | 0.19 | 0.23 | **1.2× faster** | 0.844 / 0.844 |
+| GaussianNB | 1.9 | 2.9 | **1.5× faster** | 0.50 | 151 | **302.0× faster** | 0.10 | 0.52 | **5.2× faster** | 0.839 / 0.839 |
+| KNeighborsClassifier | 0.59 | 0.89 | **1.5× faster** | 54.1 | 717 | **13.3× faster** | 9.6 | 28.3 | **2.9× faster** | 0.802 / 0.802 |
+| DecisionTreeClassifier | 60.7 | 212 | **3.5× faster** | 0.10 | 113 | **1129.0× faster** | 0.19 | 0.55 | **2.9× faster** | 0.779 / 0.763 |
+| RandomForestClassifier | 222 | 670 | **3.0× faster** | 11.2 | 6413 | **572.6× faster** | 5.3 | 26.6 | **5.1× faster** | 0.841 / 0.840 |
+| GradientBoostingClassifier | 334 | 4810 | **14.4× faster** | 1.6 | 252 | **157.6× faster** | 1.1 | 2.7 | **2.4× faster** | 0.843 / 0.843 |
+| HistGradientBoostingClassifier | 146 | 317 | **2.2× faster** | 4.9 | 1714 | **349.9× faster** | 1.8 | 3.7 | **2.1× faster** | 0.839 / 0.841 |
+| SVC | 48.2 | 74.5 | **1.5× faster** | 13.0 | 244 | **18.8× faster** | 1.7 | 48.8 | **28.5× faster** | 0.834 / 0.834 |
+| LinearRegression | 1.2 | 4.1 | **3.5× faster** | 0.20 | 84.3 | **421.5× faster** | 0.03 | 0.13 | **4.4× faster** | 1.000 / 1.000 |
+| Ridge | 1.1 | 2.1 | **2.0× faster** | 0.20 | 85.3 | **426.5× faster** | 0.03 | 0.14 | **4.5× faster** | 1.000 / 1.000 |
+| RandomForestRegressor | 958 | 1845 | **1.9× faster** | 12.6 | 6929 | **549.9× faster** | 8.2 | 37.1 | **4.5× faster** | 0.849 / 0.846 |
+| KMeans | 139 | 400 | **2.9× faster** | – | – | – | – | – | – | – |
+| PCA | 1.5 | 1.9 | **1.2× faster** | – | – | – | – | – | – | – |
+| StandardScaler | 1.3 | 3.0 | **2.4× faster** | – | – | – | – | – | – | – |
+| matmul 512x512 | 2.4 | 2.3 | about equal | – | – | – | – | – | – | – |
+
+Each value is the fastest of four runs of the script. The machine was in normal use (15–35% load from other
+programs), so treat ratios under 1.5× as a tie: PCA ranged from 1.51 to 2.88 ms (scikit-learn 1.89 to 2.84), and the
+512 × 512 product from 2.4 to 4.2 ms (NumPy 2.35 to 2.53).
+
+In the first version of this table (2026-12-15) eight fits were slower than scikit-learn. Work on large datasets had
+already fixed LogisticRegression, SVC and Ridge. The [fifth round](#fifth-optimisation-round-2026-12-29) fixed the rest.
 
 DSML called **from Python** through `dsml_native` (`predict_buffer` on one NumPy row) takes the following time per
-single-row prediction, compared with scikit-learn's time per row from the table above:
+single-row prediction, compared with scikit-learn's time per row (both measured on 2026-12-15):
 
 | model | DSML from Python (µs) | scikit-learn (µs) |
 |---|---|---|
@@ -382,6 +389,30 @@ alone, on a busy machine.
 
 The scores did not change. Tests check that KNNImputer, WordPiece vocabularies, BPE encoding and CSV parsing give
 exactly the results of the previous procedures.
+
+### Fifth optimisation round (2026-12-29)
+
+This round took on small data: the 10,000-row table [above](#dsml-compared-with-scikit-learn). Old and new programs
+ran on the same machine on the same day; the table shows the fastest run of each.
+
+| workload, 10,000 rows × 20 | DSML before (ms) | DSML now (ms) | speed-up | cause and fix |
+|---|---|---|---|---|
+| KMeans fit (10 restarts) | 867 | 139 | 6.2× | started threads at every iteration for two blocks of rows; the restarts now run side by side |
+| HistGradientBoostingClassifier fit | 329 | 146 | 2.3× | one thread did nearly all the work; each thread now builds, subtracts and scans the histograms of its own features, in reused buffers |
+| HistGradientBoostingClassifier, one row | 0.077 | 0.0049 | 16× | flattened all trees at every call; few rows now walk the trees directly |
+| LinearRegression fit | 3.4 | 1.2 | 2.8× | QR below 16,384 rows; now normal equations from 2,048 rows, still with QR for ill-conditioned data |
+| PCA fit + transform | 3.1 | 1.5 | 2.0× | centred the data twice; Gram matrix now in tiles of the matrix-product kernel |
+| Matrix product 512 × 512 | 3.1 | 2.4 | 1.3× | one thread packed the right-hand matrix; the threads now share the packing |
+| GaussianNB, 2,000 predictions | 0.54 | 0.10 | 5× | took a logarithm per value; now once per class and feature |
+| GradientBoostingClassifier, 2,000 predictions | 2.9 | 1.1 | 2.6× | branch-free trees, rows in parallel |
+
+The results of the matrix product, KMeans, GaussianNB and both kinds of boosting are bit-identical to those of the
+previous version. For boosting and KMeans that was checked on 93 models with missing values, categories, constraints, row
+sampling and up to 100 features. PCA, LinearRegression and other methods that use `Matrix::gram` differ in the last digits,
+from summing in a different order.
+
+At 1,000,000 rows, old and new programs were compared on six models: PCA went from 0.18 to 0.10 s, and
+HistGradientBoosting (both kinds), KMeans, LinearRegression and GaussianNB trained as fast as before or slightly faster.
 
 ### Every other classical algorithm (2026-12-29)
 
@@ -780,13 +811,9 @@ a row the median was about 8 ms for DSML and 8.4 ms for PyTorch, whose best call
 * **Clear weak spots**:
   * `KNeighborsClassifier`: DSML builds a KD-tree only for Euclidean data with **≤ 16 features**. With 20
     features it falls back to parallel brute force. A ball tree is not implemented.
-  * `LinearRegression` solves least squares through an SVD pseudo-inverse. That is robust to collinear features,
-    but slower than scikit-learn and than DSML's own `Ridge`.
-  * `matmul` and PCA on small inputs: DSML's packed, cache-blocked 6×8 kernel (AVX2/NEON) reaches about
-    140 GFLOP/s on large products on this machine, but OpenBLAS/MKL is still ahead on small matrices,
-    where packing overhead dominates.
-  * The table above was measured before the large-dataset work (histogram trees, the HGB rewrite, Hamerly
-    KMeans). See [Large datasets](#large-datasets) for current numbers.
+  * `matmul` on small inputs: DSML starts threads for each product, while OpenBLAS keeps its own running. At
+    512 × 512 the two are level at best and NumPy's fastest calls are faster (1.4 ms against 2.1 ms over 101 calls);
+    at 128 × 128 and 256 × 256 NumPy is 2–3× faster. At 1024 × 1024 they are level.
 
 To reproduce, run:
 

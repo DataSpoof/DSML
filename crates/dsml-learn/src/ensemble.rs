@@ -667,6 +667,55 @@ impl Estimator for AdaBoostRegressor {
 }
 
 // ================================================================ Gradient boosting
+/// Below this many rows, flattening the trees costs more than it saves.
+const FLATTEN_MIN_ROWS: usize = 16;
+
+/// A tree with one output, packed for predicting many rows: every row takes as many steps as the
+/// tree is deep (leaves lead to themselves), so there are no branches to mispredict.
+struct FlatTree {
+    nodes: Vec<FlatStep>,
+    values: Vec<f64>,
+    depth: usize,
+}
+
+struct FlatStep {
+    threshold: f64,
+    feature: u32,
+    /// Where `x <= threshold` or NaN goes, then where `x > threshold` goes.
+    next: [u32; 2],
+}
+
+impl FlatTree {
+    fn new(t: &Tree) -> Self {
+        let step = |(i, n): (usize, &crate::tree::Node)| {
+            let leaf = n.is_leaf();
+            FlatStep {
+                threshold: n.threshold,
+                feature: if leaf { 0 } else { n.feature as u32 },
+                next: if leaf {
+                    [i as u32; 2]
+                } else {
+                    [n.left as u32, n.right as u32]
+                },
+            }
+        };
+        FlatTree {
+            nodes: t.nodes.iter().enumerate().map(step).collect(),
+            values: t.nodes.iter().map(|n| n.value[0]).collect(),
+            depth: t.depth(),
+        }
+    }
+    #[inline]
+    fn predict(&self, x: &[f64]) -> f64 {
+        let mut i = 0;
+        for _ in 0..self.depth {
+            let n = &self.nodes[i];
+            i = n.next[usize::from(x[n.feature as usize] > n.threshold)] as usize;
+        }
+        self.values[i]
+    }
+}
+
 macro_rules! gbm {
     ($ty:ident, $name:expr, $classifier:expr, $loss:expr) => {
         /// Gradient boosted regression trees (Friedman), with optional subsampling
@@ -729,15 +778,33 @@ macro_rules! gbm {
             /// Raw additive scores F(x) (one column per tree-per-stage).
             pub fn raw_predict(&self, x: &Matrix) -> Matrix {
                 let k = self.init_.len();
-                let mut f = Matrix::from_fn(x.nrows(), k, |_, c| self.init_[c]);
-                for st in &self.stages {
-                    for (c, t) in st.iter().enumerate() {
+                let n = x.nrows();
+                if n < FLATTEN_MIN_ROWS {
+                    let mut f = Matrix::from_fn(n, k, |_, c| self.init_[c]);
+                    for (c, t) in self.stages.iter().flat_map(|st| st.iter().enumerate()) {
                         for (r, row) in x.rows_iter().enumerate() {
-                            f.set(r, c, f.get(r, c) + self.learning_rate * t.predict_row(row)[0]);
+                            f[(r, c)] += self.learning_rate * t.predict_row(row)[0];
                         }
                     }
+                    return f;
                 }
-                f
+                // blocks of rows in parallel; every row adds the trees in order
+                const BLOCK: usize = 256;
+                let trees: Vec<(usize, FlatTree)> = self.stages.iter().flat_map(|st| st.iter().map(FlatTree::new).enumerate()).collect();
+                let block = |b: usize| {
+                    let rows = b * BLOCK..((b + 1) * BLOCK).min(n);
+                    let mut f: Vec<f64> = rows.clone().flat_map(|_| self.init_.iter().copied()).collect();
+                    for (c, t) in &trees {
+                        for (r, f) in rows.clone().zip(f.chunks_exact_mut(k)) {
+                            f[*c] += self.learning_rate * t.predict(x.row(r));
+                        }
+                    }
+                    f
+                };
+                // starting a thread must pay for itself
+                let threads = dsml_core::parallel::default_threads().min(n * trees.len() / 100_000);
+                let blocks = dsml_core::parallel::par_range(n.div_ceil(BLOCK), threads, block);
+                Matrix::from_vec(n, k, blocks.concat()).expect("one value per row and output")
             }
             /// Predictions after each boosting stage (`staged_predict`).
             pub fn n_stages(&self) -> usize {
@@ -1409,5 +1476,23 @@ mod tests {
         gb.tree_method = "hist".into();
         gb.fit(&xtr, ytr).unwrap();
         assert!(gb.score(&xte, yte).unwrap() > 0.85);
+    }
+
+    #[test]
+    fn gradient_boosting_predicts_single_rows_like_batches() {
+        let mut rng = Rng::new(5);
+        let mut x = Matrix::from_fn(700, 4, |_, _| rng.normal());
+        let y: Vec<f64> = (0..700)
+            .map(|i| f64::from(x.get(i, 0) + x.get(i, 1) > 0.0) + f64::from(x.get(i, 2) > 1.0))
+            .collect();
+        (0..700).step_by(9).for_each(|i| x.set(i, i % 4, f64::NAN));
+        let mut m = GradientBoostingClassifier::new(12, 0.2);
+        m.fit(&x, &y).unwrap();
+        let batch = m.raw_predict(&x);
+        assert_eq!(batch.shape(), (700, 3));
+        for (r, row) in x.rows_iter().enumerate() {
+            let one = m.raw_predict(&Matrix::row_vector(row));
+            assert_eq!(one.as_slice(), batch.row(r));
+        }
     }
 }
