@@ -8,5 +8,10 @@ authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# 512-bit kernels for processors with AVX-512F (chosen at run time). Needs Rust 1.89. Off by
+# default: tested only in emulation (the Miri job in CI), never benchmarked on such a processor.
+avx512 = []
+
 [lints]
 workspace = true

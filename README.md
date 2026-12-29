@@ -42,7 +42,7 @@ Python, Node.js, Java or the command line.
 > [!NOTE]
 > **Status: v0.1, pre-release.** Everything described here exists and is tested, but the packages are not yet on
 > crates.io or PyPI, so you build from source. [ROADMAP.md](ROADMAP.md) lists what is **not** built yet, such as
-> shipped pretrained weights, MPI/NCCL, device-resident GPU tensors and HDF5/ORC writers.
+> shipped pretrained weights, MPI/NCCL, general autograd on the GPU and HDF5/ORC writers.
 
 <details>
 <summary><b>Table of contents</b></summary>
@@ -247,8 +247,8 @@ memory use and caveats.
 
 | Compared with | Comparisons | Faster | About equal | Slower |
 |---|---|---|---|---|
-| Classical ML and data loading (mostly scikit-learn) | 86 | **59** | 10 | 17 |
-| Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 99 | **54** | 18 | 27 |
+| Classical ML and data loading (mostly scikit-learn) | 87 | **74** | 9 | 4 |
+| Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 99 | **68** | 28 | 3 |
 
 ### Gradient boosting on public datasets
 
@@ -281,17 +281,18 @@ Single-row gains are largest because scikit-learn spends most of each call on Py
 
 | Domain | Compared with | Result |
 |---|---|---|
-| Time series | statsmodels | 🟢 2–163× faster |
-| Reinforcement learning | Stable-Baselines3 | 🟢 6–57× faster |
-| Graph algorithms | networkx | 🟢 1.8–51× faster |
-| Image filters and features | scikit-image | 🟢 2.8–34× faster |
+| Time series | statsmodels | 🟢 Up to 129× faster; seasonal decomposition is level |
+| Reinforcement learning | Stable-Baselines3 | 🟢 8–51× faster |
+| Graph algorithms | networkx | 🟢 2.4–33× faster |
+| Image filters and features | scikit-image | 🟢 2.9–36× faster |
 | Tokenizers | Hugging Face | 🟡 About equal |
-| Image and audio codecs | Pillow, soundfile | 🔴 Mostly 1.6–4× slower; reading WAV is faster |
-| Neural-network training | PyTorch (CPU) | 🔴 Up to 6.8× slower; a small VAE is level |
-| Dense linear algebra | NumPy (LAPACK) | 🔴 2.5–14× slower for solve, inverse, Cholesky and SVD; QR is level |
+| Image and audio codecs | Pillow, soundfile | 🟡 About equal; decoding JPEG and reading WAV are faster |
+| Neural-network training | PyTorch (CPU) | 🟢 Level or faster on seven small networks |
+| Dense linear algebra | NumPy (LAPACK) | 🟢 Level, or up to 2.7× faster |
 
-**When to use something else:** for large neural networks, use PyTorch. For heavy dense linear algebra, use
-NumPy. Kernel SVMs (SVC, SVR) also still train 2–3× slower than in scikit-learn.
+**When to use something else:** for large neural networks, use PyTorch: its attention kernel is still about twice as
+fast, and it trains any model on a GPU, while DSML trains only multi-layer perceptrons there. Reading CSV files is
+faster with pyarrow.
 
 ## 🐍 Python
 

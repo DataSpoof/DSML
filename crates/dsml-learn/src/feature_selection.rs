@@ -11,24 +11,52 @@ use dsml_numerical::stats;
 pub fn f_classif(x: &Matrix, y: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
     dsml_core::validation::check_xy(x, y)?;
     let classes = dsml_core::validation::unique_labels(y);
+    let labels = dsml_core::validation::encode_labels(y, &classes)?;
+    let d = x.ncols();
+    let mut counts = vec![0.0; classes.len()];
+    labels.iter().for_each(|&c| counts[c] += 1.0);
+    // for every class and feature the sum of `(value - offset)^power`, over row blocks in parallel
+    let class_sums = |offset: &[f64], squared: bool| {
+        const ROWS: usize = 8192;
+        let threads = if x.len() > 100_000 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        let parts = dsml_core::parallel::par_range(x.nrows().div_ceil(ROWS), threads, |b| {
+            let mut sums = vec![0.0; classes.len() * d];
+            for (i, &c) in labels.iter().enumerate().skip(b * ROWS).take(ROWS) {
+                let at = c * d..(c + 1) * d;
+                let sums = sums[at.clone()].iter_mut();
+                for ((s, v), m) in sums.zip(x.row(i)).zip(&offset[at]) {
+                    let v = v - m;
+                    *s += if squared { v * v } else { v };
+                }
+            }
+            sums
+        });
+        let mut total = vec![0.0; classes.len() * d];
+        for part in parts {
+            total.iter_mut().zip(part).for_each(|(a, b)| *a += b);
+        }
+        total
+    };
+    let sums = class_sums(&vec![0.0; classes.len() * d], false);
+    let mut means = sums.clone();
+    for (row, count) in means.chunks_mut(d.max(1)).zip(&counts) {
+        row.iter_mut().for_each(|v| *v /= count);
+    }
+    let within = class_sums(&means, true);
     let (n, k) = (x.nrows() as f64, classes.len() as f64);
     let mut f = vec![];
     let mut p = vec![];
-    for j in 0..x.ncols() {
-        let col = x.col(j);
-        let gm = stats::mean(&col);
-        let (mut ssb, mut ssw) = (0.0, 0.0);
-        for c in &classes {
-            let g: Vec<f64> = col
-                .iter()
-                .zip(y)
-                .filter(|(_, t)| *t == c)
-                .map(|(v, _)| *v)
-                .collect();
-            let m = stats::mean(&g);
-            ssb += g.len() as f64 * (m - gm).powi(2);
-            ssw += g.iter().map(|v| (v - m).powi(2)).sum::<f64>();
-        }
+    for j in 0..d {
+        let column = |m: &[f64]| -> f64 { m.iter().skip(j).step_by(d).sum() };
+        let gm = column(&sums) / n;
+        let ssw = column(&within);
+        let ssb: f64 = (0..classes.len())
+            .map(|c| counts[c] * (means[c * d + j] - gm).powi(2))
+            .sum();
         let (d1, d2) = (k - 1.0, n - k);
         let fv = if ssw > 0.0 {
             (ssb / d1) / (ssw / d2)
@@ -650,5 +678,34 @@ mod tests {
             xc.set(r, 5, 1.0);
         }
         assert_eq!(vt.fit_transform(&xc, None).unwrap().ncols(), 5);
+    }
+
+    #[test]
+    fn f_classif_matches_the_definition() {
+        let mut rng = dsml_core::Rng::new(3);
+        let (n, d) = (20_000, 7);
+        let y: Vec<f64> = (0..n).map(|i| (i * i % 3) as f64 * 2.0 - 1.0).collect();
+        let x = Matrix::from_fn(n, d, |i, j| 50.0 + rng.normal() + y[i] * j as f64 * 0.02);
+        let (f, p) = f_classif(&x, &y).unwrap();
+        for j in 0..d {
+            let col = x.col(j);
+            let gm = stats::mean(&col);
+            let (mut between, mut within) = (0.0, 0.0);
+            let mut k = 0.0;
+            for c in dsml_core::validation::unique_labels(&y) {
+                let group: Vec<f64> = (0..n).filter(|&i| y[i] == c).map(|i| col[i]).collect();
+                let m = stats::mean(&group);
+                between += group.len() as f64 * (m - gm).powi(2);
+                within += group.iter().map(|v| (v - m).powi(2)).sum::<f64>();
+                k += 1.0;
+            }
+            let want = (between / (k - 1.0)) / (within / (n as f64 - k));
+            assert!(
+                (f[j] - want).abs() < 1e-8 * want.max(1.0),
+                "{} {want}",
+                f[j]
+            );
+            assert!((0.0..=1.0).contains(&p[j]));
+        }
     }
 }

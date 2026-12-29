@@ -41,17 +41,43 @@ fn crc8(data: &[u8]) -> u8 {
     c
 }
 
+/// `CRC16[k][b]`: the CRC of byte `b` followed by `k` zero bytes.
+const CRC16: [[u16; 256]; 8] = {
+    let mut t = [[0u16; 256]; 8];
+    let mut b = 0;
+    while b < 256 {
+        let (mut c, mut k) = ((b as u16) << 8, 0);
+        while k < 8 {
+            let mut bit = 0;
+            while bit < 8 {
+                c = if c & 0x8000 != 0 {
+                    (c << 1) ^ 0x8005
+                } else {
+                    c << 1
+                };
+                bit += 1;
+            }
+            t[k][b] = c;
+            k += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
 fn crc16(data: &[u8]) -> u16 {
     let mut c = 0u16;
-    for &b in data {
-        c ^= (b as u16) << 8;
-        for _ in 0..8 {
-            c = if c & 0x8000 != 0 {
-                (c << 1) ^ 0x8005
-            } else {
-                c << 1
-            };
+    let chunks = data.chunks_exact(8);
+    let tail = chunks.remainder();
+    for b in chunks {
+        let first = [b[0] ^ (c >> 8) as u8, b[1] ^ c as u8];
+        c = CRC16[7][first[0] as usize] ^ CRC16[6][first[1] as usize];
+        for (k, b) in b[2..].iter().enumerate() {
+            c ^= CRC16[5 - k][*b as usize];
         }
+    }
+    for b in tail {
+        c = (c << 8) ^ CRC16[0][((c >> 8) as u8 ^ b) as usize];
     }
     c
 }
@@ -62,19 +88,33 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    /// The next bits, first one highest: at least 57, with zeros after the end of the data.
+    #[inline(always)]
+    fn peek(&self) -> u64 {
+        let at = self.bit / 8;
+        let word = match self.d.get(at..at + 8) {
+            Some(b) => u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            None => {
+                let mut w = [0u8; 8];
+                let rest = self.d.get(at..).unwrap_or(&[]);
+                w[..rest.len()].copy_from_slice(rest);
+                u64::from_be_bytes(w)
+            }
+        };
+        word << (self.bit % 8)
+    }
+    /// The next `n ≤ 57` bits.
+    #[inline(always)]
     fn read(&mut self, n: u32) -> Result<u64> {
+        debug_assert!(n <= 57);
         if n == 0 {
             return Ok(0);
         }
         if self.bit + n as usize > self.d.len() * 8 {
             return Err(bad("unexpected end of frame"));
         }
-        let mut v = 0u64;
-        for _ in 0..n {
-            let b = (self.d[self.bit / 8] >> (7 - self.bit % 8)) & 1;
-            v = (v << 1) | b as u64;
-            self.bit += 1;
-        }
+        let v = self.peek() >> (64 - n);
+        self.bit += n as usize;
         Ok(v)
     }
     fn signed(&mut self, n: u32) -> Result<i64> {
@@ -84,13 +124,28 @@ impl<'a> BitReader<'a> {
         let v = self.read(n)?;
         Ok(((v << (64 - n)) as i64) >> (64 - n))
     }
+    /// The number of zeros before the next one, which is consumed too.
+    #[inline(always)]
     fn unary(&mut self) -> Result<u32> {
         let mut q = 0u32;
-        while self.read(1)? == 0 {
-            q += 1;
+        loop {
+            let zeros = self.peek().leading_zeros().min(56);
+            if zeros < 56 {
+                self.bit += zeros as usize + 1;
+                q += zeros;
+                break;
+            }
+            self.bit += 56;
+            q += 56;
             if q > 1 << 20 {
                 return Err(bad("unary run too long"));
             }
+            if self.bit > self.d.len() * 8 {
+                return Err(bad("unexpected end of frame"));
+            }
+        }
+        if q > 1 << 20 {
+            return Err(bad("unary run too long"));
         }
         Ok(q)
     }
@@ -216,12 +271,13 @@ fn subframe(br: &mut BitReader, block: usize, bps: u32) -> Result<Vec<i64>> {
                 .collect::<Result<_>>()?;
             let mut res = Vec::with_capacity(block);
             residual(br, &mut res, block, order)?;
+            // oldest sample first
+            let coefs: Vec<i64> = coefs.into_iter().rev().collect();
             for r in res {
-                let i = s.len();
-                let mut acc: i64 = 0;
-                for (j, c) in coefs.iter().enumerate() {
-                    acc = acc.wrapping_add(c.wrapping_mul(s[i - 1 - j]));
-                }
+                let acc = coefs
+                    .iter()
+                    .zip(&s[s.len() - order..])
+                    .fold(0i64, |acc, (c, v)| acc.wrapping_add(c.wrapping_mul(*v)));
                 s.push(in_range((acc >> shift) + r)?);
             }
         }

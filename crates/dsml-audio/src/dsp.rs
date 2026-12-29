@@ -5,66 +5,89 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || x.is_empty() {
         return x.to_vec();
     }
-    let src: Vec<f32> = if to < from {
-        lowpass(x, 0.5 * to as f32 / from as f32 * 0.9, 31)
-    } else {
-        x.to_vec()
+    let filter = (to < from).then(|| LowPass::new(0.5 * to as f32 / from as f32 * 0.9, 31));
+    let src = |i: usize| match &filter {
+        Some(f) => f.at(x, i),
+        None => x[i],
     };
     let ratio = from as f64 / to as f64;
     let n_out = ((x.len() as f64) / ratio).floor() as usize;
-    (0..n_out)
-        .map(|i| {
-            let t = i as f64 * ratio;
-            let k = t.floor() as usize;
-            let f = (t - k as f64) as f32;
-            let a = src[k.min(src.len() - 1)];
-            let b = src[(k + 1).min(src.len() - 1)];
-            a + (b - a) * f
-        })
-        .collect()
+    // the low-pass is computed only where a sample is taken
+    parallel_samples(n_out, 31, |i| {
+        let t = i as f64 * ratio;
+        let k = t.floor() as usize;
+        let f = (t - k as f64) as f32;
+        let a = src(k.min(x.len() - 1));
+        if f == 0.0 {
+            return a;
+        }
+        let b = src((k + 1).min(x.len() - 1));
+        a + (b - a) * f
+    })
+}
+
+/// `f(0), f(1), …`, computed in parallel blocks if that is much work.
+fn parallel_samples(n: usize, cost: usize, f: impl Fn(usize) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0.0f32; n];
+    let threads = dsml_core::parallel::default_threads();
+    let block = if n * cost >= 1 << 21 {
+        n.div_ceil(threads)
+    } else {
+        n.max(1)
+    };
+    dsml_core::parallel::par_chunks_mut(&mut out, block, |b, o| {
+        for (i, v) in o.iter_mut().enumerate() {
+            *v = f(b * block + i);
+        }
+    });
+    out
 }
 
 /// Windowed-sinc FIR low-pass (cutoff as a fraction of the sample rate, < 0.5).
 pub fn lowpass(x: &[f32], cutoff: f32, taps: usize) -> Vec<f32> {
-    let m = taps | 1;
-    let h: Vec<f32> = (0..m)
-        .map(|i| {
-            let n = i as f32 - (m / 2) as f32;
-            let sinc = if n == 0.0 {
-                2.0 * cutoff
-            } else {
-                (2.0 * std::f32::consts::PI * cutoff * n).sin() / (std::f32::consts::PI * n)
-            };
-            sinc * (0.54 - 0.46 * (2.0 * std::f32::consts::PI * i as f32 / (m - 1) as f32).cos())
-        })
-        .collect();
-    let s: f32 = h.iter().sum();
-    let tap = |i: usize| -> f32 {
-        (0..m)
-            .map(|j| {
-                let k = i as isize + j as isize - (m / 2) as isize;
-                if k >= 0 && (k as usize) < x.len() {
-                    x[k as usize] * h[j]
+    let filter = LowPass::new(cutoff, taps);
+    parallel_samples(x.len(), taps | 1, |i| filter.at(x, i))
+}
+
+struct LowPass {
+    h: Vec<f32>,
+    sum: f32,
+}
+impl LowPass {
+    fn new(cutoff: f32, taps: usize) -> Self {
+        let m = taps | 1;
+        let h: Vec<f32> = (0..m)
+            .map(|i| {
+                let n = i as f32 - (m / 2) as f32;
+                let sinc = if n == 0.0 {
+                    2.0 * cutoff
                 } else {
-                    0.0
-                }
+                    (2.0 * std::f32::consts::PI * cutoff * n).sin() / (std::f32::consts::PI * n)
+                };
+                let angle = 2.0 * std::f32::consts::PI * i as f32 / (m - 1) as f32;
+                sinc * (0.54 - 0.46 * angle.cos())
             })
-            .sum::<f32>()
-            / s
-    };
-    // output samples are independent: long signals are filtered in parallel blocks
-    let mut out = vec![0.0f32; x.len()];
-    let block = if x.len() * m >= 1 << 20 {
-        16_384
-    } else {
-        x.len().max(1)
-    };
-    dsml_core::parallel::par_chunks_mut(&mut out, block, |b, o| {
-        for (i, v) in o.iter_mut().enumerate() {
-            *v = tap(b * block + i);
+            .collect();
+        LowPass {
+            sum: h.iter().sum(),
+            h,
         }
-    });
-    out
+    }
+    /// The filtered signal at `i`; the signal is zero outside of `x`.
+    fn at(&self, x: &[f32], i: usize) -> f32 {
+        let half = self.h.len() / 2;
+        let skip = half.saturating_sub(i);
+        let h = &self.h[skip..];
+        let x = &x[i + skip - half..];
+        // eight running sums, so that the compiler can use vector instructions
+        let mut s = [0.0f32; 8];
+        for (h, x) in h.chunks(8).zip(x.chunks(8)) {
+            for ((s, h), x) in s.iter_mut().zip(h).zip(x) {
+                *s += h * x;
+            }
+        }
+        s.iter().sum::<f32>() / self.sum
+    }
 }
 
 pub fn pre_emphasis(x: &[f32], coef: f32) -> Vec<f32> {

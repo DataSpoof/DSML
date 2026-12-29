@@ -55,6 +55,20 @@ pub fn label_spreading() -> LabelPropagation {
     }
 }
 
+/// Fill the rows of a matrix in parallel.
+fn par_rows(m: &mut Matrix, f: impl Fn(usize, &mut [f64]) + Sync) {
+    let (n, d) = m.shape();
+    // whole blocks of rows per task
+    let rows = n
+        .div_ceil(4 * dsml_core::parallel::default_threads())
+        .max(1);
+    dsml_core::parallel::par_chunks_mut(m.as_mut_slice(), (rows * d).max(1), |b, out| {
+        for (i, row) in out.chunks_mut(d.max(1)).enumerate() {
+            f(b * rows + i, row);
+        }
+    });
+}
+
 impl LabelPropagation {
     fn affinity(&self, a: &Matrix, b: &Matrix) -> Result<Matrix> {
         if self.kernel == "knn" {
@@ -69,15 +83,14 @@ impl LabelPropagation {
             }
             Ok(w)
         } else {
-            Ok(Matrix::from_fn(a.nrows(), b.nrows(), |i, j| {
-                let d: f64 = a
-                    .row(i)
-                    .iter()
-                    .zip(b.row(j))
-                    .map(|(x, y)| (x - y).powi(2))
-                    .sum();
-                (-self.gamma * d).exp()
-            }))
+            let mut w = Matrix::zeros(a.nrows(), b.nrows());
+            par_rows(&mut w, |i, row| {
+                for (o, b) in row.iter_mut().zip(b.rows_iter()) {
+                    *o = -self.gamma * dsml_core::matrix::sq_euclidean(a.row(i), b);
+                }
+                dsml_core::vmath::exp_slice_f64(row);
+            });
+            Ok(w)
         }
     }
 }
@@ -111,15 +124,27 @@ impl Estimator for LabelPropagation {
             .map(|i| w.row(i).iter().sum::<f64>().max(1e-12))
             .collect();
         // transition matrix: row-normalised (propagation) or symmetric-normalised (spreading)
-        let s = if self.alpha > 0.0 {
-            Matrix::from_fn(n, n, |i, j| w.get(i, j) / (deg[i] * deg[j]).sqrt())
-        } else {
-            Matrix::from_fn(n, n, |i, j| w.get(i, j) / deg[i])
-        };
+        let spreading = self.alpha > 0.0;
+        par_rows(&mut w, |i, row| {
+            for (v, dj) in row.iter_mut().zip(&deg) {
+                *v /= if spreading {
+                    (deg[i] * dj).sqrt()
+                } else {
+                    deg[i]
+                };
+            }
+        });
+        let s = w;
         let y0 = Matrix::from_fn(n, k, |i, c| f64::from(u8::from(y[i] == self.classes_[c])));
         let mut f = y0.clone();
         for _ in 0..self.max_iter {
-            let sf = s.matmul(&f)?;
+            let ft = f.transpose();
+            let mut sf = Matrix::zeros(n, k);
+            par_rows(&mut sf, |i, row| {
+                for (o, f) in row.iter_mut().zip(ft.rows_iter()) {
+                    *o = dsml_core::simd::dot(s.row(i), f);
+                }
+            });
             let new = if self.alpha > 0.0 {
                 Matrix::from_fn(n, k, |i, c| {
                     self.alpha * sf.get(i, c) + (1.0 - self.alpha) * y0.get(i, c)

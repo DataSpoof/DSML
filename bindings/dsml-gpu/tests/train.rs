@@ -68,6 +68,37 @@ fn mlp_learns_circles_on_the_device_and_agrees_with_cpu() {
     assert!(net.predict(&dev, &Matrix::zeros(2, 3)).is_err());
 }
 
+/// The training step on the device is the same computation as on the CPU: after a few epochs,
+/// including one with a smaller last batch, losses and predictions still agree closely.
+#[test]
+fn device_training_follows_the_cpu() {
+    let (x, y) = circles(1000);
+    for task in [Task::Classification, Task::Regression] {
+        let cfg = MlpConfig {
+            hidden: vec![40, 24],
+            task,
+            epochs: 4,
+            batch_size: 96,
+            weight_decay: 1e-3,
+            ..Default::default()
+        };
+        let (mut a, mut b) = (GpuMlp::new(cfg.clone()), GpuMlp::new(cfg));
+        let ra = a.fit(&device(), &x, &y).unwrap();
+        let rb = b.fit(&Device::Cpu, &x, &y).unwrap();
+        for (u, v) in ra.epoch_loss.iter().zip(&rb.epoch_loss) {
+            assert!((u - v).abs() < 1e-3 * v.abs(), "{task:?}: {u} vs {v}");
+        }
+        let (pa, pb) = (
+            a.predict_raw(&Device::Cpu, &x).unwrap(),
+            b.predict_raw(&Device::Cpu, &x).unwrap(),
+        );
+        for i in 0..x.nrows() {
+            let (u, v) = (pa.get(i, 0), pb.get(i, 0));
+            assert!((u - v).abs() < 5e-3, "{task:?} row {i}: {u} vs {v}");
+        }
+    }
+}
+
 #[test]
 fn mlp_regression_fits_a_curve() {
     let n = 600;

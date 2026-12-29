@@ -13,22 +13,41 @@
 //! order for the backward pass. A `Tape` is single-threaded and lives for one step;
 //! model parameters live outside as plain [`Tensor`]s (see `ParamStore` in dsml-deep).
 
+use crate::fused::Activation;
 use crate::tensor::{broadcast_shape, Tensor};
-use dsml_core::Rng;
+use dsml_core::matrix::{sgemm_view, View};
+use dsml_core::scratch::{self, Scratch};
+use dsml_core::simd::vectorize;
+use dsml_core::{vmath, Rng};
 use std::cell::RefCell;
 
-type GradFn = Box<dyn Fn(&Tensor, &[&Tensor], &Tensor) -> Vec<Tensor>>;
+/// (gradient of the output, inputs, output) → gradient of every input that needs one.
+pub(crate) type GradFn = Box<dyn Fn(Tensor, &[&Tensor], &Tensor) -> Vec<Option<Tensor>>>;
 
 struct Node {
     value: Tensor,
     parents: Vec<usize>,
     grad_fn: Option<GradFn>,
+    /// Whether a leaf that wants a gradient feeds into this value.
+    needs_grad: bool,
+}
+
+pub(crate) fn recycle(t: Tensor) {
+    scratch::give(t.data);
 }
 
 /// Records operations for differentiation.
 #[derive(Default)]
 pub struct Tape {
     nodes: RefCell<Vec<Node>>,
+}
+
+impl Drop for Tape {
+    fn drop(&mut self) {
+        for n in self.nodes.get_mut().drain(..) {
+            recycle(n.value);
+        }
+    }
 }
 
 /// A handle to a value on a tape.
@@ -41,6 +60,11 @@ pub struct Var<'t> {
 /// Gradients produced by [`Tape::backward`].
 pub struct Grads {
     grads: Vec<Option<Tensor>>,
+}
+impl Drop for Grads {
+    fn drop(&mut self) {
+        self.grads.drain(..).flatten().for_each(recycle);
+    }
 }
 impl Grads {
     pub fn get(&self, v: Var) -> Option<&Tensor> {
@@ -61,12 +85,19 @@ impl Tape {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn push(&self, value: Tensor, parents: Vec<usize>, grad_fn: Option<GradFn>) -> Var<'_> {
+    fn push(
+        &self,
+        value: Tensor,
+        parents: Vec<usize>,
+        grad_fn: Option<GradFn>,
+        needs_grad: bool,
+    ) -> Var<'_> {
         let mut n = self.nodes.borrow_mut();
         n.push(Node {
             value,
             parents,
             grad_fn,
+            needs_grad,
         });
         Var {
             id: n.len() - 1,
@@ -75,43 +106,79 @@ impl Tape {
     }
     /// A leaf (input or parameter). Gradients are available for every leaf.
     pub fn leaf(&self, t: Tensor) -> Var<'_> {
-        self.push(t, vec![], None)
+        self.push(t, vec![], None, true)
     }
-    /// A constant: like a leaf, but conventionally never optimised.
+    /// A constant: no gradient is computed for it, nor for anything that depends on constants only.
     pub fn constant(&self, t: Tensor) -> Var<'_> {
-        self.leaf(t)
+        self.push(t, vec![], None, false)
     }
     pub fn value(&self, v: Var) -> Tensor {
-        self.nodes.borrow()[v.id].value.clone()
+        self.nodes.borrow()[v.id].value.copy()
     }
-    fn op<'t>(&'t self, parents: &[Var<'t>], value: Tensor, f: GradFn) -> Var<'t> {
-        self.push(value, parents.iter().map(|p| p.id).collect(), Some(f))
+    pub(crate) fn op<'t>(&'t self, parents: &[Var<'t>], value: Tensor, f: GradFn) -> Var<'t> {
+        let needs = parents.iter().any(|p| p.needs_grad());
+        let ids = parents.iter().map(|p| p.id).collect();
+        self.push(value, ids, needs.then_some(f), needs)
     }
-    /// Reverse pass from a scalar (or any tensor, seeded with ones).
+    /// Reverse pass from a scalar (or any tensor, seeded with ones). The result holds the
+    /// gradients of the leaves; those of intermediate values are freed on the way (see
+    /// [`Tape::backward_retain`]).
     pub fn backward(&self, root: Var) -> Grads {
+        self.run_backward(root, false)
+    }
+    /// [`Tape::backward`] that keeps the gradient of every intermediate value as well.
+    pub fn backward_retain(&self, root: Var) -> Grads {
+        self.run_backward(root, true)
+    }
+    fn run_backward(&self, root: Var, retain: bool) -> Grads {
         let nodes = self.nodes.borrow();
         let mut grads: Vec<Option<Tensor>> = (0..nodes.len()).map(|_| None).collect();
         grads[root.id] = Some(Tensor::ones(&nodes[root.id].value.shape));
         for id in (0..=root.id).rev() {
-            let g = match grads[id].take() {
-                Some(g) => g,
-                None => continue,
-            };
             let node = &nodes[id];
-            if let Some(f) = &node.grad_fn {
-                let pv: Vec<&Tensor> = node.parents.iter().map(|&p| &nodes[p].value).collect();
-                let pg = f(&g, &pv, &node.value);
-                for (p, gp) in node.parents.iter().zip(pg) {
-                    match &mut grads[*p] {
-                        Some(acc) => acc.data.iter_mut().zip(&gp.data).for_each(|(a, b)| *a += b),
-                        slot @ None => *slot = Some(gp),
+            let Some(f) = &node.grad_fn else { continue };
+            let Some(g) = grads[id].take() else { continue };
+            if retain {
+                grads[id] = Some(g.copy());
+            }
+            let pv: Vec<&Tensor> = node.parents.iter().map(|&p| &nodes[p].value).collect();
+            let pg = f(g, &pv, &node.value);
+            for (&p, gp) in node.parents.iter().zip(pg) {
+                let Some(gp) = gp else { continue };
+                if !nodes[p].needs_grad {
+                    recycle(gp);
+                    continue;
+                }
+                match &mut grads[p] {
+                    Some(acc) => {
+                        add_into(&mut acc.data, &gp.data);
+                        recycle(gp);
                     }
+                    slot @ None => *slot = Some(gp),
                 }
             }
-            grads[id] = Some(g);
         }
         Grads { grads }
     }
+}
+
+pub(crate) fn add_into(acc: &mut [f32], v: &[f32]) {
+    vectorize(|| acc.iter_mut().zip(v).for_each(|(a, b)| *a += b));
+}
+
+/// Gradient of an operation with one input.
+fn one(t: Tensor) -> Vec<Option<Tensor>> {
+    vec![Some(t)]
+}
+
+/// Bring a broadcast gradient back to `shape`.
+fn reduce_owned(g: Tensor, shape: &[usize]) -> Tensor {
+    if g.shape == shape {
+        return g;
+    }
+    let r = g.reduce_to(shape);
+    recycle(g);
+    r
 }
 
 fn unary<'t>(x: Var<'t>, value: Tensor, d: impl Fn(f32, f32) -> f32 + 'static) -> Var<'t> {
@@ -119,17 +186,39 @@ fn unary<'t>(x: Var<'t>, value: Tensor, d: impl Fn(f32, f32) -> f32 + 'static) -
     x.tape.op(
         &[x],
         value,
-        Box::new(move |g, p, out| {
-            vec![Tensor {
-                shape: g.shape.clone(),
-                data: g
-                    .data
-                    .iter()
-                    .zip(&p[0].data)
-                    .zip(&out.data)
-                    .map(|((g, i), o)| g * d(*i, *o))
-                    .collect(),
-            }]
+        Box::new(move |mut g, p, out| {
+            vectorize(|| {
+                for ((g, i), o) in g.data.iter_mut().zip(&p[0].data).zip(&out.data) {
+                    *g *= d(*i, *o);
+                }
+            });
+            one(g)
+        }),
+    )
+}
+
+/// An elementwise function that yields its value and derivative together.
+fn unary_with<'t>(x: Var<'t>, f: impl Fn(f32) -> (f32, f32)) -> Var<'t> {
+    let (value, slope) = x.val(|a| {
+        let mut y = scratch::take(a.data.len());
+        let mut d = Scratch(scratch::take(a.data.len()));
+        vectorize(|| {
+            for ((x, y), d) in a.data.iter().zip(&mut y).zip(&mut d.0) {
+                (*y, *d) = f(*x);
+            }
+        });
+        let value = Tensor {
+            shape: a.shape.clone(),
+            data: y,
+        };
+        (value, d)
+    });
+    x.tape.op(
+        &[x],
+        value,
+        Box::new(move |mut g, _, _| {
+            vectorize(|| g.data.iter_mut().zip(&slope.0).for_each(|(g, d)| *g *= d));
+            one(g)
         }),
     )
 }
@@ -223,7 +312,7 @@ impl<'t> Var<'t> {
                             .for_each(|(o, b)| *o += v * b);
                     }
                 }
-                vec![gx]
+                one(gx)
             }),
         )
     }
@@ -236,15 +325,18 @@ impl<'t> Var<'t> {
     pub fn shape(&self) -> Vec<usize> {
         self.tape.nodes.borrow()[self.id].value.shape.clone()
     }
+    pub(crate) fn needs_grad(&self) -> bool {
+        self.tape.nodes.borrow()[self.id].needs_grad
+    }
     pub fn item(&self) -> f32 {
         self.tape.nodes.borrow()[self.id].value.data[0]
     }
-    fn val<R>(&self, f: impl FnOnce(&Tensor) -> R) -> R {
+    pub(crate) fn val<R>(&self, f: impl FnOnce(&Tensor) -> R) -> R {
         f(&self.tape.nodes.borrow()[self.id].value)
     }
     /// Stop gradients.
     pub fn detach(&self) -> Var<'t> {
-        self.tape.leaf(self.value())
+        self.tape.constant(self.value())
     }
 
     // ------------------------------------------------ elementwise binary (broadcast)
@@ -255,7 +347,14 @@ impl<'t> Var<'t> {
         self.tape.op(
             &[self, o],
             v,
-            Box::new(|g, p, _| vec![g.reduce_to(&p[0].shape), g.reduce_to(&p[1].shape)]),
+            Box::new(|g, p, _| {
+                let ga = if g.shape == p[0].shape {
+                    g.copy()
+                } else {
+                    g.reduce_to(&p[0].shape)
+                };
+                vec![Some(ga), Some(reduce_owned(g, &p[1].shape))]
+            }),
         )
     }
     pub fn sub(self, o: Var<'t>) -> Var<'t> {
@@ -266,10 +365,8 @@ impl<'t> Var<'t> {
             &[self, o],
             v,
             Box::new(|g, p, _| {
-                vec![
-                    g.reduce_to(&p[0].shape),
-                    g.scale(-1.0).reduce_to(&p[1].shape),
-                ]
+                let gb = reduce_owned(g.scale(-1.0), &p[1].shape);
+                vec![Some(reduce_owned(g, &p[0].shape)), Some(gb)]
             }),
         )
     }
@@ -277,12 +374,17 @@ impl<'t> Var<'t> {
         let v = self
             .val(|a| o.val(|b| a.mul(b)))
             .expect("mul: shapes must broadcast");
+        let (na, nb) = (self.needs_grad(), o.needs_grad());
         self.tape.op(
             &[self, o],
             v,
-            Box::new(|g, p, _| {
-                let ga = g.mul(p[1]).expect("bcast").reduce_to(&p[0].shape);
-                let gb = g.mul(p[0]).expect("bcast").reduce_to(&p[1].shape);
+            Box::new(move |g, p, _| {
+                let part = |other: &Tensor, shape: &[usize]| {
+                    reduce_owned(g.mul(other).expect("bcast"), shape)
+                };
+                let ga = na.then(|| part(p[1], &p[0].shape));
+                let gb = nb.then(|| part(p[0], &p[1].shape));
+                recycle(g);
                 vec![ga, gb]
             }),
         )
@@ -306,7 +408,7 @@ impl<'t> Var<'t> {
                     data: g.data.iter().zip(&a_b.data).map(|(x, y)| x * y).collect(),
                 }
                 .reduce_to(&p[1].shape);
-                vec![ga, gb]
+                vec![Some(ga), Some(gb)]
             }),
         )
     }
@@ -327,7 +429,7 @@ impl<'t> Var<'t> {
     }
     // ------------------------------------------------ elementwise unary
     pub fn exp(self) -> Var<'t> {
-        let v = self.val(|a| a.map(f32::exp));
+        let v = self.val(|a| a.map(vmath::exp));
         unary(self, v, |_, o| o)
     }
     pub fn log(self) -> Var<'t> {
@@ -351,30 +453,22 @@ impl<'t> Var<'t> {
         unary(self, v, move |i, _| if i > 0.0 { 1.0 } else { slope })
     }
     pub fn sigmoid(self) -> Var<'t> {
-        let v = self.val(|a| a.map(|x| 1.0 / (1.0 + (-x).exp())));
+        let v = self.val(|a| a.map(vmath::sigmoid));
         unary(self, v, |_, o| o * (1.0 - o))
     }
     pub fn tanh(self) -> Var<'t> {
-        let v = self.val(|a| a.map(f32::tanh));
+        let v = self.val(|a| a.map(vmath::tanh));
         unary(self, v, |_, o| 1.0 - o * o)
     }
     /// GELU (tanh approximation, as in GPT-2 / BERT).
     pub fn gelu(self) -> Var<'t> {
-        const C: f32 = 0.797_884_6; // sqrt(2/pi)
-        let f = |x: f32| 0.5 * x * (1.0 + (C * (x + 0.044715 * x * x * x)).tanh());
-        let v = self.val(|a| a.map(f));
-        unary(self, v, |x, _| {
-            let u = C * (x + 0.044715 * x * x * x);
-            let t = u.tanh();
-            0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * C * (1.0 + 3.0 * 0.044715 * x * x)
-        })
+        unary_with(self, crate::fused::gelu)
     }
     /// SiLU / swish: x·σ(x).
     pub fn silu(self) -> Var<'t> {
-        let v = self.val(|a| a.map(|x| x / (1.0 + (-x).exp())));
-        unary(self, v, |x, _| {
-            let s = 1.0 / (1.0 + (-x).exp());
-            s * (1.0 + x * (1.0 - s))
+        unary_with(self, |x| {
+            let s = vmath::sigmoid(x);
+            (x * s, s * (1.0 + x * (1.0 - s)))
         })
     }
     // ------------------------------------------------ reductions
@@ -383,7 +477,7 @@ impl<'t> Var<'t> {
         self.tape.op(
             &[self],
             v,
-            Box::new(|g, p, _| vec![Tensor::full(&p[0].shape, g.data[0])]),
+            Box::new(|g, p, _| one(Tensor::full(&p[0].shape, g.data[0]))),
         )
     }
     pub fn mean(self) -> Var<'t> {
@@ -406,7 +500,7 @@ impl<'t> Var<'t> {
                         gx.data[base..base + inner].copy_from_slice(src);
                     }
                 }
-                vec![gx]
+                one(gx)
             }),
         )
     }
@@ -417,16 +511,16 @@ impl<'t> Var<'t> {
     // ------------------------------------------------ shape
     pub fn reshape(self, shape: &[usize]) -> Var<'t> {
         let v = self
-            .val(|a| a.reshape(shape))
+            .val(|a| Tensor::new(shape, scratch::copy_of(&a.data)))
             .expect("reshape: element count must match");
         self.tape.op(
             &[self],
             v,
             Box::new(|g, p, _| {
-                vec![Tensor {
+                one(Tensor {
                     shape: p[0].shape.clone(),
-                    data: g.data.clone(),
-                }]
+                    data: g.data,
+                })
             }),
         )
     }
@@ -439,7 +533,11 @@ impl<'t> Var<'t> {
         self.tape.op(
             &[self],
             v,
-            Box::new(move |g, _, _| vec![g.permute(&inv).expect("permute")]),
+            Box::new(move |g, _, _| {
+                let r = g.permute(&inv).expect("permute");
+                recycle(g);
+                one(r)
+            }),
         )
     }
     /// Swap the last two axes.
@@ -450,16 +548,28 @@ impl<'t> Var<'t> {
         self.permute(&p)
     }
     pub fn matmul(self, o: Var<'t>) -> Var<'t> {
+        if o.val(|w| w.ndim() == 2) && self.val(|x| x.ndim() >= 2) {
+            return self.dense(o, None, Activation::Identity);
+        }
         let v = self.val(|a| o.val(|b| a.matmul(b))).expect("matmul shapes");
+        let (na, nb) = (self.needs_grad(), o.needs_grad());
         self.tape.op(
             &[self, o],
             v,
-            Box::new(|g, p, _| {
-                let ga = g.matmul(&p[1].t().expect("t")).expect("mm");
-                let gb = p[0].t().expect("t").matmul(g).expect("mm");
-                vec![reduce_batch(ga, &p[0].shape), reduce_batch(gb, &p[1].shape)]
+            Box::new(move |g, p, _| {
+                let ga = na.then(|| {
+                    let ga = g.matmul_t(p[1], false, true).expect("mm");
+                    reduce_batch(ga, &p[0].shape)
+                });
+                let gb = nb.then(|| weight_grad(p[0], &g, p[1]));
+                recycle(g);
+                vec![ga, gb]
             }),
         )
+    }
+    /// `self · w + b`, a dense layer: `self` is `[.., k]`, `w` is `[k, n]` and `b` is `[n]`.
+    pub fn linear(self, w: Var<'t>, b: Option<Var<'t>>) -> Var<'t> {
+        self.dense(w, b, Activation::Identity)
     }
     pub fn narrow(self, axis: usize, start: usize, len: usize) -> Var<'t> {
         let v = self.val(|a| a.narrow(axis, start, len)).expect("narrow");
@@ -476,17 +586,20 @@ impl<'t> Var<'t> {
                         out.data[dst..dst + inner].copy_from_slice(&g.data[src..src + inner]);
                     }
                 }
-                vec![out]
+                recycle(g);
+                one(out)
             }),
         )
     }
     /// Concatenate several vars along `axis`.
     pub fn cat(vars: &[Var<'t>], axis: usize) -> Var<'t> {
         let tape = vars[0].tape;
-        let vals: Vec<Tensor> = vars.iter().map(|v| v.value()).collect();
-        let refs: Vec<&Tensor> = vals.iter().collect();
-        let v = Tensor::cat(&refs, axis).expect("cat");
-        let sizes: Vec<usize> = vals.iter().map(|t| t.shape[axis]).collect();
+        let (v, sizes) = {
+            let nodes = tape.nodes.borrow();
+            let refs: Vec<&Tensor> = vars.iter().map(|v| &nodes[v.id].value).collect();
+            let sizes: Vec<usize> = refs.iter().map(|t| t.shape[axis]).collect();
+            (Tensor::cat(&refs, axis).expect("cat"), sizes)
+        };
         tape.op(
             vars,
             v,
@@ -497,7 +610,7 @@ impl<'t> Var<'t> {
                     .map(|&s| {
                         let r = g.narrow(axis, off, s).expect("narrow");
                         off += s;
-                        r
+                        Some(r)
                     })
                     .collect()
             }),
@@ -510,21 +623,15 @@ impl<'t> Var<'t> {
         self.tape.op(
             &[self],
             v,
-            Box::new(|g, _, out| {
+            Box::new(|mut g, _, out| {
                 let d = *out.shape.last().expect("dim");
-                let mut gi = Tensor::zeros(&out.shape);
-                for ((gr, sr), o) in g
-                    .data
-                    .chunks(d)
-                    .zip(out.data.chunks(d))
-                    .zip(gi.data.chunks_mut(d))
-                {
-                    let dot: f32 = gr.iter().zip(sr).map(|(a, b)| a * b).sum();
-                    for k in 0..d {
-                        o[k] = sr[k] * (gr[k] - dot);
+                vectorize(|| {
+                    for (gr, sr) in g.data.chunks_mut(d).zip(out.data.chunks(d)) {
+                        let dot = vmath::dot_f32(gr, sr);
+                        gr.iter_mut().zip(sr).for_each(|(g, s)| *g = s * (*g - dot));
                     }
-                }
-                vec![gi]
+                });
+                one(g)
             }),
         )
     }
@@ -532,62 +639,68 @@ impl<'t> Var<'t> {
     pub fn log_softmax(self) -> Var<'t> {
         let v = self.val(|a| {
             let d = *a.shape.last().expect("dim");
-            let mut out = a.clone();
-            for r in out.data.chunks_mut(d) {
-                let mx = r.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let lse = mx + r.iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
-                r.iter_mut().for_each(|v| *v -= lse);
-            }
+            let mut out = a.copy();
+            let mut e = vec![0.0; d];
+            vectorize(|| {
+                for r in out.data.chunks_mut(d) {
+                    e[..r.len()].copy_from_slice(r);
+                    let lse = vmath::softmax_row(&mut e[..r.len()]);
+                    r.iter_mut().for_each(|v| *v -= lse);
+                }
+            });
             out
         });
         self.tape.op(
             &[self],
             v,
-            Box::new(|g, _, out| {
+            Box::new(|mut g, _, out| {
                 let d = *out.shape.last().expect("dim");
-                let mut gi = Tensor::zeros(&out.shape);
-                for ((gr, lr), o) in g
-                    .data
-                    .chunks(d)
-                    .zip(out.data.chunks(d))
-                    .zip(gi.data.chunks_mut(d))
-                {
-                    let s: f32 = gr.iter().sum();
-                    for k in 0..d {
-                        o[k] = gr[k] - lr[k].exp() * s;
+                vectorize(|| {
+                    for (gr, lr) in g.data.chunks_mut(d).zip(out.data.chunks(d)) {
+                        let s = vmath::sum_slice(gr);
+                        for (g, l) in gr.iter_mut().zip(lr) {
+                            *g -= vmath::exp(*l) * s;
+                        }
                     }
-                }
-                vec![gi]
+                });
+                one(g)
             }),
         )
     }
     /// Mean cross-entropy of logits `[n, c]` against class indices; `ignore` skips a label (e.g. padding).
     pub fn cross_entropy(self, targets: &[usize], ignore: Option<usize>) -> Var<'t> {
-        let ls = self.log_softmax();
-        let shape = ls.shape();
-        let c = *shape.last().expect("dim");
-        let n = targets.len();
-        let valid: Vec<bool> = targets.iter().map(|t| Some(*t) != ignore).collect();
-        let cnt = valid.iter().filter(|v| **v).count().max(1) as f32;
-        let tg = targets.to_vec();
-        let loss = ls.val(|l| {
-            -(0..n)
-                .filter(|&i| valid[i])
-                .map(|i| l.data[i * c + tg[i]])
-                .sum::<f32>()
-                / cnt
+        let valid = targets.iter().filter(|t| Some(**t) != ignore).count();
+        let cnt = valid.max(1) as f32;
+        // the probabilities minus the one-hot targets: the gradient, up to a factor
+        let (loss, slope) = self.val(|x| {
+            let c = *x.shape.last().expect("dim");
+            assert_eq!(x.data.len(), targets.len() * c, "cross_entropy: rows");
+            let mut p = Scratch(scratch::copy_of(&x.data));
+            let mut loss = 0.0f32;
+            vectorize(|| {
+                for ((row, &t), x) in p.chunks_mut(c).zip(targets).zip(x.data.chunks(c)) {
+                    if Some(t) == ignore {
+                        row.fill(0.0);
+                        continue;
+                    }
+                    let lse = vmath::softmax_row(row);
+                    loss -= x[t] - lse;
+                    row[t] -= 1.0;
+                }
+            });
+            (loss / cnt, p)
         });
         self.tape.op(
-            &[ls],
+            &[self],
             Tensor::scalar(loss),
             Box::new(move |g, p, _| {
-                let mut gi = Tensor::zeros(&p[0].shape);
-                for i in 0..n {
-                    if valid[i] {
-                        gi.data[i * c + tg[i]] = -g.data[0] / cnt;
-                    }
-                }
-                vec![gi]
+                let s = g.data[0] / cnt;
+                let mut data = scratch::take(slope.len());
+                vectorize(|| data.iter_mut().zip(&*slope).for_each(|(o, d)| *o = d * s));
+                one(Tensor {
+                    shape: p[0].shape.clone(),
+                    data,
+                })
             }),
         )
     }
@@ -613,7 +726,7 @@ impl<'t> Var<'t> {
             &[self],
             Tensor::scalar(loss),
             Box::new(move |g, p, _| {
-                vec![Tensor {
+                one(Tensor {
                     shape: p[0].shape.clone(),
                     data: p[0]
                         .data
@@ -621,7 +734,7 @@ impl<'t> Var<'t> {
                         .zip(&tgt.data)
                         .map(|(z, y)| g.data[0] * (1.0 / (1.0 + (-z).exp()) - y) / n)
                         .collect(),
-                }]
+                })
             }),
         )
     }
@@ -630,12 +743,15 @@ impl<'t> Var<'t> {
         let (v, d) = self.val(|w| (w.shape[0], w.shape[1]));
         assert!(ids.iter().all(|&i| i < v), "embedding id out of range");
         let ids = ids.to_vec();
-        let out = self.val(|w| Tensor {
-            shape: vec![ids.len(), d],
-            data: ids
-                .iter()
-                .flat_map(|&i| w.data[i * d..(i + 1) * d].to_vec())
-                .collect(),
+        let out = self.val(|w| {
+            let mut data = scratch::take(ids.len() * d);
+            for (o, &i) in data.chunks_mut(d.max(1)).zip(&ids) {
+                o.copy_from_slice(&w.data[i * d..(i + 1) * d]);
+            }
+            Tensor {
+                shape: vec![ids.len(), d],
+                data,
+            }
         });
         self.tape.op(
             &[self],
@@ -643,11 +759,12 @@ impl<'t> Var<'t> {
             Box::new(move |g, p, _| {
                 let mut gw = Tensor::zeros(&p[0].shape);
                 for (r, &i) in ids.iter().enumerate() {
-                    for k in 0..d {
-                        gw.data[i * d + k] += g.data[r * d + k];
-                    }
+                    add_into(
+                        &mut gw.data[i * d..(i + 1) * d],
+                        &g.data[r * d..(r + 1) * d],
+                    );
                 }
-                vec![gw]
+                one(gw)
             }),
         )
     }
@@ -673,13 +790,9 @@ impl<'t> Var<'t> {
         let m = self.tape.constant(mask);
         self.mul(m)
     }
-    /// Layer normalisation over the last axis (no affine; compose with mul/add for γ, β).
+    /// Layer normalisation over the last axis (no affine; see [`Var::layer_norm_affine`]).
     pub fn layer_norm(self, eps: f32) -> Var<'t> {
-        let n = self.shape().len();
-        let mu = self.mean_axis(n - 1, true);
-        let xc = self.sub(mu);
-        let var = xc.mul(xc).mean_axis(n - 1, true);
-        xc.div(var.add_scalar(eps).sqrt())
+        self.layer_norm_with(None, eps)
     }
     /// RMS normalisation over the last axis (LLaMA-style).
     pub fn rms_norm(self, eps: f32) -> Var<'t> {
@@ -689,6 +802,16 @@ impl<'t> Var<'t> {
     }
     /// 2-D convolution: input `[N, C, H, W]`, weight `[O, C, KH, KW]` → `[N, O, OH, OW]`.
     pub fn conv2d(self, weight: Var<'t>, stride: usize, padding: usize) -> Var<'t> {
+        self.conv2d_bias(weight, None, stride, padding)
+    }
+    /// [`Var::conv2d`] plus a bias `[O]` for every output channel.
+    pub fn conv2d_bias(
+        self,
+        weight: Var<'t>,
+        bias: Option<Var<'t>>,
+        stride: usize,
+        padding: usize,
+    ) -> Var<'t> {
         let (xs, ws) = (self.shape(), weight.shape());
         let (n, c, h, w) = (xs[0], xs[1], xs[2], xs[3]);
         let (o, c2, kh, kw) = (ws[0], ws[1], ws[2], ws[3]);
@@ -706,81 +829,110 @@ impl<'t> Var<'t> {
             oh,
             ow,
         };
-        let out = self.val(|x| {
-            weight.val(|wt| {
-                let mut out = Tensor::zeros(&[n, o, oh, ow]);
-                let wm = Tensor {
-                    shape: vec![o, c * kh * kw],
-                    data: wt.data.clone(),
-                };
-                // samples are independent and each product is small: groups of samples run
-                // on the process-wide pool (inputs shared through Arc, outputs returned)
-                let per = c * h * w;
-                let group = n
-                    .div_ceil(dsml_core::parallel::default_threads().max(1))
-                    .max(1);
-                let (xa, wa) = (std::sync::Arc::new(x.data.clone()), std::sync::Arc::new(wm));
-                let starts: Vec<usize> = (0..n).step_by(group).collect();
-                let parts = dsml_core::parallel::pool_map(starts, move |b0| {
-                    let mut o_blk = Vec::with_capacity(group * o * oh * ow);
-                    for b in b0..(b0 + group).min(n) {
-                        let cols = geom.im2col(&xa[b * per..(b + 1) * per]);
-                        o_blk.extend_from_slice(&wa.matmul(&cols).expect("mm").data);
+        // Samples are independent and each product is small, so groups of samples run on the
+        // process-wide pool. The group size is fixed: the sums over a group must not depend on the
+        // number of threads.
+        const GROUP: usize = 4;
+        let (per, per_out, ckk) = (c * h * w, o * oh * ow, c * kh * kw);
+        let shared = |d: &[f32]| std::sync::Arc::new(Scratch(scratch::copy_of(d)));
+        let mut out = Tensor {
+            shape: vec![n, o, oh, ow],
+            data: scratch::take(n * per_out),
+        };
+        let (xa, wa) = (
+            self.val(|x| shared(&x.data)),
+            weight.val(|w| shared(&w.data)),
+        );
+        let jobs: Vec<(usize, Vec<f32>)> = (0..n)
+            .step_by(GROUP)
+            .map(|b0| (b0, scratch::zeroed(GROUP.min(n - b0) * per_out)))
+            .collect();
+        let (xj, wj) = (std::sync::Arc::clone(&xa), std::sync::Arc::clone(&wa));
+        let bj = bias.map(|b| b.val(|b| b.data.clone()));
+        assert!(bj.as_ref().map_or(true, |b| b.len() == o), "conv2d: bias");
+        let parts = dsml_core::parallel::pool_map(jobs, move |(b0, mut out)| {
+            let mut cols = Scratch(scratch::take(ckk * oh * ow));
+            for (b, out) in (b0..).zip(out.chunks_mut(per_out)) {
+                geom.im2col(&xj[b * per..(b + 1) * per], &mut cols);
+                let (w, cols) = (View::rows(&wj, ckk), View::rows(&cols, oh * ow));
+                sgemm_view(w, cols, out, oh * ow, (o, ckk, oh * ow));
+                if let Some(b) = &bj {
+                    for (ch, b) in out.chunks_mut(oh * ow).zip(b) {
+                        vectorize(|| ch.iter_mut().for_each(|v| *v += b));
                     }
-                    o_blk
-                });
-                for (dst, src) in out.data.chunks_mut(group * o * oh * ow).zip(parts) {
-                    dst.copy_from_slice(&src);
                 }
-                out
-            })
+            }
+            out
         });
+        for (dst, src) in out.data.chunks_mut(GROUP * per_out).zip(parts) {
+            dst.copy_from_slice(&src);
+            scratch::give(src);
+        }
+        let (nx, nw) = (self.needs_grad(), weight.needs_grad());
+        let has_bias = bias.is_some();
+        let parents: Vec<Var> = [Some(self), Some(weight), bias]
+            .into_iter()
+            .flatten()
+            .collect();
         self.tape.op(
-            &[self, weight],
+            &parents,
             out,
             Box::new(move |g, p, _| {
-                let (x, wt) = (p[0], p[1]);
-                let mut gx = Tensor::zeros(&x.shape);
-                let mut gw = Tensor::zeros(&wt.shape);
-                let wm = Tensor {
-                    shape: vec![o, c * kh * kw],
-                    data: wt.data.clone(),
-                };
-                let wmt = wm.t().expect("t");
-                // per-sample gradients on the pool; the weight gradients are summed in sample
-                // order afterwards, so the result does not depend on the thread count
-                let per = c * h * w;
-                let group = n
-                    .div_ceil(dsml_core::parallel::default_threads().max(1))
-                    .max(1);
-                let (xa, ga, wa) = (
-                    std::sync::Arc::new(x.data.clone()),
-                    std::sync::Arc::new(g.data.clone()),
-                    std::sync::Arc::new(wmt),
-                );
-                let starts: Vec<usize> = (0..n).step_by(group).collect();
-                let parts = dsml_core::parallel::pool_map(starts, move |b0| {
-                    let b1 = (b0 + group).min(n);
-                    let mut gx_blk = vec![0.0f32; (b1 - b0) * per];
-                    let mut dws = Vec::with_capacity(b1 - b0);
-                    for (b, gxs) in (b0..b1).zip(gx_blk.chunks_mut(per)) {
-                        let cols = geom.im2col(&xa[b * per..(b + 1) * per]);
-                        let gb = Tensor {
-                            shape: vec![o, oh * ow],
-                            data: ga[b * o * oh * ow..(b + 1) * o * oh * ow].to_vec(),
-                        };
-                        dws.push(gb.matmul(&cols.t().expect("t")).expect("mm").data);
-                        geom.col2im(&wa.matmul(&gb).expect("mm").data, gxs);
+                let gb = has_bias.then(|| {
+                    let mut gb = Tensor::zeros(&[o]);
+                    for (i, ch) in g.data.chunks_exact(oh * ow).enumerate() {
+                        gb.data[i % o] += vectorize(|| vmath::sum_slice(ch));
                     }
-                    (gx_blk, dws)
+                    gb
                 });
-                for ((gx_blk, dws), dst) in parts.into_iter().zip(gx.data.chunks_mut(group * per)) {
-                    dst.copy_from_slice(&gx_blk);
-                    for dw in &dws {
-                        gw.data.iter_mut().zip(dw).for_each(|(a, b)| *a += b);
+                let ga = std::sync::Arc::new(Scratch(g.data));
+                let (xa, wa) = (std::sync::Arc::clone(&xa), std::sync::Arc::clone(&wa));
+                let jobs: Vec<(usize, Vec<f32>)> = (0..n)
+                    .step_by(GROUP)
+                    .map(|b0| {
+                        let len = if nx { GROUP.min(n - b0) * per } else { 0 };
+                        (b0, scratch::zeroed(len))
+                    })
+                    .collect();
+                let parts = dsml_core::parallel::pool_map(jobs, move |(b0, mut gx)| {
+                    let l = oh * ow;
+                    let mut cols = Scratch(scratch::take(ckk * l));
+                    let mut dw = vec![0.0f32; if nw { o * ckk } else { 0 }];
+                    for b in b0..(b0 + GROUP).min(n) {
+                        let gb = View::rows(&ga[b * per_out..(b + 1) * per_out], l);
+                        if nw {
+                            geom.im2col(&xa[b * per..(b + 1) * per], &mut cols);
+                            let ct = View::transposed(&cols, l);
+                            sgemm_view(gb, ct, &mut dw, ckk, (o, l, ckk));
+                        }
+                        if nx {
+                            cols.fill(0.0);
+                            sgemm_view(View::transposed(&wa, ckk), gb, &mut cols, l, (ckk, o, l));
+                            geom.col2im(&cols, &mut gx[(b - b0) * per..(b - b0 + 1) * per]);
+                        }
+                    }
+                    (gx, dw)
+                });
+                let mut gx = nx.then(|| Tensor {
+                    shape: p[0].shape.clone(),
+                    data: scratch::take(n * per),
+                });
+                let mut gw = nw.then(|| Tensor::zeros(&p[1].shape));
+                for (i, (part, dw)) in parts.into_iter().enumerate() {
+                    if let Some(gx) = &mut gx {
+                        let at = i * GROUP * per;
+                        gx.data[at..at + part.len()].copy_from_slice(&part);
+                        scratch::give(part);
+                    }
+                    if let Some(gw) = &mut gw {
+                        add_into(&mut gw.data, &dw);
                     }
                 }
-                vec![gx, gw]
+                let mut all = vec![gx, gw];
+                if has_bias {
+                    all.push(gb);
+                }
+                all
             }),
         )
     }
@@ -791,22 +943,40 @@ impl<'t> Var<'t> {
         let (oh, ow) = ((h - k) / s + 1, (w - k) / s + 1);
         let mut arg = vec![0usize; n * c * oh * ow];
         let out = self.val(|x| {
-            let mut out = Tensor::zeros(&[n, c, oh, ow]);
+            let mut out = Tensor {
+                shape: vec![n, c, oh, ow],
+                data: scratch::take(n * c * oh * ow),
+            };
             for nc in 0..n * c {
                 for i in 0..oh {
-                    for j in 0..ow {
+                    let row = nc * h * w + i * s * w;
+                    let at = (nc * oh + i) * ow;
+                    let outs = out.data[at..at + ow].iter_mut().zip(&mut arg[at..at + ow]);
+                    if k == 2 {
+                        // no branches: which of the four is largest is unpredictable
+                        let (r0, r1) = (&x.data[row..row + w], &x.data[row + w..row + 2 * w]);
+                        for (j, (o, a)) in outs.enumerate() {
+                            let j = j * s;
+                            let (p, q) = (r0[j], r0[j + 1]);
+                            let (top, ti) = if q > p { (q, j + 1) } else { (p, j) };
+                            let (p, q) = (r1[j], r1[j + 1]);
+                            let (low, li) = if q > p { (q, j + 1) } else { (p, j) };
+                            let (v, i) = if low > top { (low, li + w) } else { (top, ti) };
+                            (*o, *a) = (v, row + i);
+                        }
+                        continue;
+                    }
+                    for (j, (o, a)) in outs.enumerate() {
                         let mut best = (0, f32::NEG_INFINITY);
                         for di in 0..k {
-                            for dj in 0..k {
-                                let idx = nc * h * w + (i * s + di) * w + j * s + dj;
-                                if x.data[idx] > best.1 {
-                                    best = (idx, x.data[idx]);
+                            let from = row + di * w + j * s;
+                            for (dj, v) in x.data[from..from + k].iter().enumerate() {
+                                if *v > best.1 {
+                                    best = (from + dj, *v);
                                 }
                             }
                         }
-                        let o = nc * oh * ow + i * ow + j;
-                        out.data[o] = best.1;
-                        arg[o] = best.0;
+                        (*a, *o) = best;
                     }
                 }
             }
@@ -820,7 +990,8 @@ impl<'t> Var<'t> {
                 for (o, &i) in arg.iter().enumerate() {
                     gx.data[i] += g.data[o];
                 }
-                vec![gx]
+                recycle(g);
+                one(gx)
             }),
         )
     }
@@ -844,33 +1015,42 @@ struct ConvGeom {
     ow: usize,
 }
 impl ConvGeom {
-    fn im2col(&self, x: &[f32]) -> Tensor {
-        let rows = self.c * self.kh * self.kw;
+    /// Output columns `j0..j1` whose input column `j * stride + kj - padding` exists, and that
+    /// input column for `j0`.
+    fn span(&self, kj: usize) -> (usize, usize, usize) {
+        let j0 = self.padding.saturating_sub(kj).div_ceil(self.stride);
+        let end = (self.w + self.padding).saturating_sub(kj);
+        let j1 = end.div_ceil(self.stride).min(self.ow);
+        (
+            j0,
+            j1.max(j0),
+            j0 * self.stride + kj - self.padding.min(j0 * self.stride + kj),
+        )
+    }
+    fn im2col(&self, x: &[f32], out: &mut [f32]) {
         let cols = self.oh * self.ow;
-        let mut out = vec![0.0; rows * cols];
+        out.fill(0.0);
         for ci in 0..self.c {
             for ki in 0..self.kh {
                 for kj in 0..self.kw {
                     let r = (ci * self.kh + ki) * self.kw + kj;
+                    let (j0, j1, x0) = self.span(kj);
                     for i in 0..self.oh {
-                        let y = (i * self.stride + ki) as isize - self.padding as isize;
-                        if y < 0 || y >= self.h as isize {
+                        let y = (i * self.stride + ki).wrapping_sub(self.padding);
+                        if y >= self.h || j0 == j1 {
                             continue;
                         }
-                        for j in 0..self.ow {
-                            let xx = (j * self.stride + kj) as isize - self.padding as isize;
-                            if xx >= 0 && xx < self.w as isize {
-                                out[r * cols + i * self.ow + j] =
-                                    x[ci * self.h * self.w + y as usize * self.w + xx as usize];
-                            }
+                        let dst = &mut out[r * cols + i * self.ow..][j0..j1];
+                        let src = &x[(ci * self.h + y) * self.w..][x0..self.w];
+                        if self.stride == 1 {
+                            dst.copy_from_slice(&src[..j1 - j0]);
+                        } else {
+                            let src = src.iter().step_by(self.stride);
+                            dst.iter_mut().zip(src).for_each(|(o, v)| *o = *v);
                         }
                     }
                 }
             }
-        }
-        Tensor {
-            shape: vec![rows, cols],
-            data: out,
         }
     }
     fn col2im(&self, cols_data: &[f32], gx: &mut [f32]) {
@@ -879,23 +1059,44 @@ impl ConvGeom {
             for ki in 0..self.kh {
                 for kj in 0..self.kw {
                     let r = (ci * self.kh + ki) * self.kw + kj;
+                    let (j0, j1, x0) = self.span(kj);
                     for i in 0..self.oh {
-                        let y = (i * self.stride + ki) as isize - self.padding as isize;
-                        if y < 0 || y >= self.h as isize {
+                        let y = (i * self.stride + ki).wrapping_sub(self.padding);
+                        if y >= self.h || j0 == j1 {
                             continue;
                         }
-                        for j in 0..self.ow {
-                            let xx = (j * self.stride + kj) as isize - self.padding as isize;
-                            if xx >= 0 && xx < self.w as isize {
-                                gx[ci * self.h * self.w + y as usize * self.w + xx as usize] +=
-                                    cols_data[r * cols + i * self.ow + j];
-                            }
+                        let src = &cols_data[r * cols + i * self.ow..][j0..j1];
+                        let dst = &mut gx[(ci * self.h + y) * self.w..][x0..self.w];
+                        if self.stride == 1 {
+                            add_into(&mut dst[..j1 - j0], src);
+                        } else {
+                            let dst = dst.iter_mut().step_by(self.stride);
+                            dst.zip(src).for_each(|(o, v)| *o += v);
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Gradient of `w` in `x · w`, where `g` is the gradient of the product.
+pub(crate) fn weight_grad(x: &Tensor, g: &Tensor, w: &Tensor) -> Tensor {
+    if w.ndim() == 2 {
+        // one weight for all batches: a single product instead of one per batch and a sum
+        let (k, n) = (w.shape[0], w.shape[1]);
+        let rows = g.data.len().checked_div(n).unwrap_or(0);
+        if rows * k == x.data.len() {
+            let mut data = scratch::zeroed(k * n);
+            let (xt, gv) = (View::transposed(&x.data, k), View::rows(&g.data, n));
+            sgemm_view(xt, gv, &mut data, n, (k, rows, n));
+            return Tensor {
+                shape: w.shape.clone(),
+                data,
+            };
+        }
+    }
+    reduce_batch(x.matmul_t(g, true, false).expect("mm"), &w.shape)
 }
 
 /// Sum leading batch dims of a matmul gradient down to the operand's shape.

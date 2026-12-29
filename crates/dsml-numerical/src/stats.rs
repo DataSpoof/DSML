@@ -40,8 +40,20 @@ pub fn sorted(x: &[f64]) -> Vec<f64> {
 
 /// Quantile with linear interpolation (NumPy's default "linear" method). `q` in `[0, 1]`.
 pub fn quantile(x: &[f64], q: f64) -> f64 {
-    let v = sorted(x);
-    quantile_sorted(&v, q)
+    // selecting the two values around the quantile is much cheaper than sorting
+    let mut v: Vec<f64> = x.iter().copied().filter(|v| !v.is_nan()).collect();
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    let pos = q.clamp(0.0, 1.0) * (v.len() - 1) as f64;
+    let (_, lo, above) = v.select_nth_unstable_by(pos.floor() as usize, f64::total_cmp);
+    let lo = *lo;
+    let hi = if pos.fract() > 0.0 {
+        above.iter().copied().fold(f64::INFINITY, f64::min)
+    } else {
+        lo
+    };
+    lo + (hi - lo) * pos.fract()
 }
 
 /// Quantile of already-sorted data.

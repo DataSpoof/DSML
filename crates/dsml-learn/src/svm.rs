@@ -1,13 +1,10 @@
 //! Kernel support vector machines: C-SVC (one-vs-one multi-class, Platt-scaled
 //! probabilities), ε-SVR and One-Class SVM, all solved by a LIBSVM-style SMO solver
-//! with second-order working-set selection and a bounded kernel-row cache.
+//! with second-order working-set selection, shrinking and a bounded kernel-row cache.
 
 use crate::common::*;
+use crate::smo::{solve, Problem};
 use dsml_core::{DsmlError, Estimator, Matrix, Result};
-use std::collections::{HashMap, VecDeque};
-
-/// Kernel rows at least this long are computed on all cores.
-const PAR_ROW_MIN: usize = 4096;
 
 /// Kernel specification.
 #[derive(Clone, Debug, PartialEq, dsml_derive::State)]
@@ -26,7 +23,29 @@ impl Kernel {
             "laplacian" => {
                 (-self.gamma * a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>()).exp()
             }
-            _ => (-self.gamma * dsml_core::matrix::sq_euclidean(a, b)).exp(),
+            _ => dsml_core::vmath::exp_f64(-self.gamma * dsml_core::matrix::sq_euclidean(a, b)),
+        }
+    }
+    /// `out[i] = eval(a, rows[i])`.
+    pub(crate) fn eval_rows<'m>(
+        &self,
+        a: &[f64],
+        rows: impl Iterator<Item = &'m [f64]>,
+        out: &mut [f64],
+    ) {
+        let g = self.gamma;
+        match self.kind.as_str() {
+            "linear" | "poly" | "sigmoid" | "laplacian" => {
+                for (o, r) in out.iter_mut().zip(rows) {
+                    *o = self.eval(a, r);
+                }
+            }
+            _ => {
+                for (o, r) in out.iter_mut().zip(rows) {
+                    *o = -g * dsml_core::matrix::sq_euclidean(a, r);
+                }
+                dsml_core::vmath::exp_slice_f64(out);
+            }
         }
     }
 }
@@ -45,226 +64,6 @@ fn resolve_gamma(spec: &str, x: &Matrix) -> Result<f64> {
     }
 }
 
-struct QMatrix<'a> {
-    x: &'a Matrix,
-    // for SVR the 2l problem maps index t -> sample t % l
-    l: usize,
-    y: &'a [f64],
-    kernel: &'a Kernel,
-    cache: HashMap<usize, Vec<f64>>,
-    cache_cap: usize,
-    order: VecDeque<usize>,
-}
-impl<'a> QMatrix<'a> {
-    fn row(&mut self, i: usize) -> &[f64] {
-        if !self.cache.contains_key(&i) {
-            if self.cache.len() >= self.cache_cap {
-                if let Some(old) = self.order.pop_front() {
-                    self.cache.remove(&old);
-                }
-            }
-            let n = self.y.len();
-            let (x, l, y, kernel) = (self.x, self.l, self.y, self.kernel);
-            let xi = x.row(i % l);
-            let yi = y[i];
-            let fill = |start: usize, out: &mut [f64]| {
-                for (k, v) in out.iter_mut().enumerate() {
-                    let t = start + k;
-                    *v = yi * y[t] * kernel.eval(xi, x.row(t % l));
-                }
-            };
-            let mut row = vec![0.0; n];
-            if n >= PAR_ROW_MIN {
-                let chunk = n.div_ceil(dsml_core::parallel::default_threads().max(1));
-                dsml_core::parallel::par_chunks_mut(&mut row, chunk, |c, out| fill(c * chunk, out));
-            } else {
-                fill(0, &mut row);
-            }
-            self.cache.insert(i, row);
-            self.order.push_back(i);
-        }
-        &self.cache[&i]
-    }
-}
-
-/// Solve min ½αᵀQα + pᵀα s.t. yᵀα = const, 0 ≤ α ≤ C. Returns (α, ρ).
-fn smo(
-    x: &Matrix,
-    l: usize,
-    y: &[f64],
-    p: &[f64],
-    c: &[f64],
-    kernel: &Kernel,
-    mut alpha: Vec<f64>,
-    eps: f64,
-    max_iter: usize,
-) -> (Vec<f64>, f64) {
-    let n = y.len();
-    let qd: Vec<f64> = (0..n)
-        .map(|i| kernel.eval(x.row(i % l), x.row(i % l)))
-        .collect();
-    let cache_cap = (200_000_000 / (8 * n.max(1))).clamp(2, n.max(2));
-    let mut q = QMatrix {
-        x,
-        l,
-        y,
-        kernel,
-        cache: HashMap::new(),
-        cache_cap,
-        order: VecDeque::new(),
-    };
-    let mut g = p.to_vec();
-    for i in 0..n {
-        if alpha[i] != 0.0 {
-            let a = alpha[i];
-            let qi = q.row(i).to_vec();
-            for t in 0..n {
-                g[t] += a * qi[t];
-            }
-        }
-    }
-    const TAU: f64 = 1e-12;
-    let upper = |a: &[f64], i: usize| a[i] >= c[i];
-    let lower = |a: &[f64], i: usize| a[i] <= 0.0;
-    for _ in 0..max_iter {
-        // select i
-        let mut gmax = f64::NEG_INFINITY;
-        let mut gmax2 = f64::NEG_INFINITY;
-        let mut ii = usize::MAX;
-        for t in 0..n {
-            if y[t] > 0.0 {
-                if !upper(&alpha, t) && -g[t] >= gmax {
-                    gmax = -g[t];
-                    ii = t;
-                }
-            } else if !lower(&alpha, t) && g[t] >= gmax {
-                gmax = g[t];
-                ii = t;
-            }
-        }
-        if ii == usize::MAX {
-            break;
-        }
-        let qi = q.row(ii).to_vec();
-        let mut jj = usize::MAX;
-        let mut obj_min = f64::INFINITY;
-        for t in 0..n {
-            if y[t] > 0.0 {
-                if !lower(&alpha, t) {
-                    let gd = gmax + g[t];
-                    gmax2 = gmax2.max(g[t]);
-                    if gd > 0.0 {
-                        let quad = qd[ii] + qd[t] - 2.0 * y[ii] * qi[t];
-                        let od = -(gd * gd) / if quad > 0.0 { quad } else { TAU };
-                        if od <= obj_min {
-                            jj = t;
-                            obj_min = od;
-                        }
-                    }
-                }
-            } else if !upper(&alpha, t) {
-                let gd = gmax - g[t];
-                gmax2 = gmax2.max(-g[t]);
-                if gd > 0.0 {
-                    let quad = qd[ii] + qd[t] + 2.0 * y[ii] * qi[t];
-                    let od = -(gd * gd) / if quad > 0.0 { quad } else { TAU };
-                    if od <= obj_min {
-                        jj = t;
-                        obj_min = od;
-                    }
-                }
-            }
-        }
-        if gmax + gmax2 < eps || jj == usize::MAX {
-            break;
-        }
-        let (i, j) = (ii, jj);
-        let qj = q.row(j).to_vec();
-        let (ci, cj) = (c[i], c[j]);
-        let (oi, oj) = (alpha[i], alpha[j]);
-        if y[i] != y[j] {
-            let quad = (qd[i] + qd[j] + 2.0 * qi[j]).max(TAU);
-            let delta = (-g[i] - g[j]) / quad;
-            let diff = alpha[i] - alpha[j];
-            alpha[i] += delta;
-            alpha[j] += delta;
-            if diff > 0.0 {
-                if alpha[j] < 0.0 {
-                    alpha[j] = 0.0;
-                    alpha[i] = diff;
-                }
-            } else if alpha[i] < 0.0 {
-                alpha[i] = 0.0;
-                alpha[j] = -diff;
-            }
-            if diff > ci - cj {
-                if alpha[i] > ci {
-                    alpha[i] = ci;
-                    alpha[j] = ci - diff;
-                }
-            } else if alpha[j] > cj {
-                alpha[j] = cj;
-                alpha[i] = cj + diff;
-            }
-        } else {
-            let quad = (qd[i] + qd[j] - 2.0 * qi[j]).max(TAU);
-            let delta = (g[i] - g[j]) / quad;
-            let sum = alpha[i] + alpha[j];
-            alpha[i] -= delta;
-            alpha[j] += delta;
-            if sum > ci {
-                if alpha[i] > ci {
-                    alpha[i] = ci;
-                    alpha[j] = sum - ci;
-                }
-            } else if alpha[j] < 0.0 {
-                alpha[j] = 0.0;
-                alpha[i] = sum;
-            }
-            if sum > cj {
-                if alpha[j] > cj {
-                    alpha[j] = cj;
-                    alpha[i] = sum - cj;
-                }
-            } else if alpha[i] < 0.0 {
-                alpha[i] = 0.0;
-                alpha[j] = sum;
-            }
-        }
-        let (di, dj) = (alpha[i] - oi, alpha[j] - oj);
-        for t in 0..n {
-            g[t] += qi[t] * di + qj[t] * dj;
-        }
-    }
-    // rho
-    let (mut ub, mut lb, mut sum_free, mut nfree) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0);
-    for i in 0..n {
-        let yg = y[i] * g[i];
-        if upper(&alpha, i) {
-            if y[i] < 0.0 {
-                ub = ub.min(yg)
-            } else {
-                lb = lb.max(yg)
-            }
-        } else if lower(&alpha, i) {
-            if y[i] > 0.0 {
-                ub = ub.min(yg)
-            } else {
-                lb = lb.max(yg)
-            }
-        } else {
-            nfree += 1.0;
-            sum_free += yg;
-        }
-    }
-    let rho = if nfree > 0.0 {
-        sum_free / nfree
-    } else {
-        (ub + lb) / 2.0
-    };
-    (alpha, rho)
-}
-
 /// One trained binary machine: support vectors, coefficients (αᵢyᵢ), bias.
 #[derive(Clone, Debug, PartialEq, dsml_derive::State)]
 pub struct BinarySvm {
@@ -276,12 +75,21 @@ pub struct BinarySvm {
 }
 impl BinarySvm {
     fn decision(&self, k: &Kernel, x: &[f64]) -> f64 {
-        self.support
-            .rows_iter()
-            .zip(&self.dual_coef)
-            .map(|(s, c)| c * k.eval(s, x))
-            .sum::<f64>()
-            - self.rho
+        let mut row = vec![0.0; self.dual_coef.len()];
+        k.eval_rows(x, self.support.rows_iter(), &mut row);
+        dot(&row, &self.dual_coef) - self.rho
+    }
+    /// [`BinarySvm::decision`] of every row of `x`.
+    fn decisions(&self, k: &Kernel, x: &Matrix) -> Vec<f64> {
+        let mut out = vec![0.0; x.nrows()];
+        let work = x.nrows() * self.support.nrows();
+        let chunk = if work > 100_000 { 64 } else { x.nrows().max(1) };
+        dsml_core::parallel::par_chunks_mut(&mut out, chunk, |c, o| {
+            for (i, o) in o.iter_mut().enumerate() {
+                *o = self.decision(k, x.row(c * chunk + i));
+            }
+        });
+        out
     }
 }
 
@@ -436,13 +244,13 @@ impl SVC {
     }
     fn pair_decisions(&self, x: &Matrix) -> Vec<Vec<f64>> {
         let k = self.k.as_ref().expect("fitted");
-        x.rows_iter()
-            .map(|r| {
-                self.machines
-                    .iter()
-                    .map(|(_, m)| m.decision(k, r))
-                    .collect()
-            })
+        let by_machine: Vec<Vec<f64>> = self
+            .machines
+            .iter()
+            .map(|(_, m)| m.decisions(k, x))
+            .collect();
+        (0..x.nrows())
+            .map(|r| by_machine.iter().map(|d| d[r]).collect())
             .collect()
     }
 }
@@ -484,17 +292,17 @@ impl Estimator for SVC {
                 };
                 let cs: Vec<f64> = idx.iter().map(|&i| self.c * cw(enc[i])).collect();
                 let l = idx.len();
-                let (alpha, rho) = smo(
-                    &xs,
-                    l,
-                    &ys,
-                    &vec![-1.0; l],
-                    &cs,
-                    &kernel,
-                    vec![0.0; l],
-                    self.tol,
-                    self.max_iter,
-                );
+                let sol = solve(&Problem {
+                    x: &xs,
+                    y: &ys,
+                    p: &vec![-1.0; l],
+                    c: &cs,
+                    kernel: &kernel,
+                    alpha: vec![0.0; l],
+                    eps: self.tol,
+                    max_iter: self.max_iter,
+                });
+                let (alpha, rho) = (&sol.alpha, sol.rho);
                 let sv: Vec<usize> = (0..l).filter(|&i| alpha[i] > 0.0).collect();
                 let mut m = BinarySvm {
                     support: xs.select_rows(&sv),
@@ -503,7 +311,7 @@ impl Estimator for SVC {
                     platt: (-1.0, 0.0),
                 };
                 if self.probability {
-                    let dec: Vec<f64> = xs.rows_iter().map(|r| m.decision(&kernel, r)).collect();
+                    let dec: Vec<f64> = sol.kernel_sum.iter().map(|s| s - rho).collect();
                     m.platt = platt_fit(&dec, &ys);
                 }
                 machines.push(((a, b), m));
@@ -628,17 +436,17 @@ impl Estimator for SVR {
         ys.extend(vec![-1.0; l]);
         let mut p: Vec<f64> = y.iter().map(|v| self.epsilon - v).collect();
         p.extend(y.iter().map(|v| self.epsilon + v));
-        let (alpha, rho) = smo(
+        let sol = solve(&Problem {
             x,
-            l,
-            &ys,
-            &p,
-            &vec![self.c; 2 * l],
-            &kernel,
-            vec![0.0; 2 * l],
-            self.tol,
-            self.max_iter,
-        );
+            y: &ys,
+            p: &p,
+            c: &vec![self.c; 2 * l],
+            kernel: &kernel,
+            alpha: vec![0.0; 2 * l],
+            eps: self.tol,
+            max_iter: self.max_iter,
+        });
+        let (alpha, rho) = (&sol.alpha, sol.rho);
         let coef: Vec<f64> = (0..l).map(|i| alpha[i] - alpha[i + l]).collect();
         let sv: Vec<usize> = (0..l).filter(|&i| coef[i] != 0.0).collect();
         self.machine = Some(BinarySvm {
@@ -657,7 +465,7 @@ impl Estimator for SVR {
             self.machine.as_ref().expect("fitted"),
             self.k.as_ref().expect("fitted"),
         );
-        Ok(x.rows_iter().map(|r| m.decision(k, r)).collect())
+        Ok(m.decisions(k, x))
     }
     fn n_features_in(&self) -> Option<usize> {
         self.n_features
@@ -710,17 +518,17 @@ impl OneClassSVM {
         if full < l {
             alpha[full] = nl - full as f64;
         }
-        let (alpha, rho) = smo(
+        let sol = solve(&Problem {
             x,
-            l,
-            &vec![1.0; l],
-            &vec![0.0; l],
-            &vec![1.0; l],
-            &kernel,
+            y: &vec![1.0; l],
+            p: &vec![0.0; l],
+            c: &vec![1.0; l],
+            kernel: &kernel,
             alpha,
-            self.tol,
-            1_000_000,
-        );
+            eps: self.tol,
+            max_iter: 1_000_000,
+        });
+        let (alpha, rho) = (&sol.alpha, sol.rho);
         let sv: Vec<usize> = (0..l).filter(|&i| alpha[i] > 0.0).collect();
         self.machine = Some(BinarySvm {
             support: x.select_rows(&sv),
@@ -739,7 +547,7 @@ impl OneClassSVM {
             self.machine.as_ref().expect("fitted"),
             self.k.as_ref().expect("fitted"),
         );
-        Ok(x.rows_iter().map(|r| m.decision(k, r)).collect())
+        Ok(m.decisions(k, x))
     }
 }
 impl Estimator for OneClassSVM {

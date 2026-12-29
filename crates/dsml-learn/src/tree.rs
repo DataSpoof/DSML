@@ -6,6 +6,7 @@
 use crate::binning::{BinnedMatrix, MISSING};
 use crate::common::*;
 use dsml_core::parallel::par_map;
+use dsml_core::simd;
 use dsml_core::{DsmlError, Estimator, Matrix, Result, Rng};
 
 /// In histogram mode, nodes with fewer rows than this use the exact sorted search: scanning
@@ -306,6 +307,9 @@ impl Tree {
         p: &TreeParams,
         rng: &mut Rng,
     ) -> Result<Tree> {
+        if p.splitter == "random" && p.criterion != "absolute_error" {
+            return Ok(Self::grow_random(x, &x.transpose(), target, w, idx, p, rng));
+        }
         let d = x.ncols();
         let ctx = binned.map(|b| HistCtx::new(b, target, w, threads.max(1)));
         let all_feats: Vec<usize> = (0..d).collect();
@@ -434,14 +438,284 @@ impl Tree {
             stack.push((li + 1, r, depth + 1, rh));
             stack.push((li, l, depth + 1, lh));
         }
+        Ok(t.finish(p, total_w))
+    }
+
+    /// Prune and normalise the importances.
+    fn finish(mut self, p: &TreeParams, total_w: f64) -> Tree {
         if p.ccp_alpha > 0.0 {
-            t.prune(p.ccp_alpha, total_w);
+            self.prune(p.ccp_alpha, total_w);
         }
-        let s: f64 = t.importances.iter().sum();
+        let s: f64 = self.importances.iter().sum();
         if s > 0.0 {
-            t.importances.iter_mut().for_each(|v| *v /= s);
+            self.importances.iter_mut().for_each(|v| *v /= s);
         }
-        Ok(t)
+        self
+    }
+
+    /// Grow a tree with random thresholds. The rows of a node, with their weights and targets,
+    /// stay next to each other in memory, and the values of a feature are collected once per
+    /// node, so both passes over a candidate split run without indirection or branches. The random
+    /// numbers are drawn in the same order as in [`find_split`]. `columns` is `x` transposed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn grow_random(
+        x: &Matrix,
+        columns: &Matrix,
+        target: &Target,
+        w: &[f64],
+        idx: Vec<usize>,
+        p: &TreeParams,
+        rng: &mut Rng,
+    ) -> Tree {
+        /// Nodes with fewer than one in this many of all rows read their values row by row:
+        /// their rows are far apart, and a row has all its features in one place.
+        const SPARSE: usize = 16;
+        let d = x.ncols();
+        let mtry = p.n_features_to_try(d);
+        let min_leaf = p.min_samples_leaf.max(1);
+        let n_classes = match target {
+            Target::Class { k, .. } => *k,
+            Target::Reg { .. } => 0,
+        };
+        let mut w: Vec<f64> = idx.iter().map(|&i| w[i]).collect();
+        let mut y: Vec<f64> = match target {
+            Target::Class { y, .. } => idx.iter().map(|&i| y[i] as f64).collect(),
+            Target::Reg { y } => idx.iter().map(|&i| y[i]).collect(),
+        };
+        let mut idx: Vec<u32> = idx.into_iter().map(|i| i as u32).collect();
+        let n = idx.len();
+        let leaf = |w: &[f64], y: &[f64]| {
+            let sw: f64 = w.iter().sum();
+            let (value, impurity) = if n_classes > 0 {
+                let mut c = vec![0.0; n_classes];
+                for (w, y) in w.iter().zip(y) {
+                    c[*y as usize] += w;
+                }
+                let impurity = class_impurity(&c, sw, &p.criterion);
+                if sw > 0.0 {
+                    c.iter_mut().for_each(|v| *v /= sw);
+                }
+                (c, impurity)
+            } else {
+                let rows = || w.iter().zip(y);
+                let m = rows().map(|(w, y)| w * y).sum::<f64>() / sw.max(1e-300);
+                let ss = rows().map(|(w, y)| w * (y - m).powi(2)).sum::<f64>();
+                (vec![m], ss / sw.max(1e-300))
+            };
+            Node {
+                feature: usize::MAX,
+                threshold: 0.0,
+                left: 0,
+                right: 0,
+                impurity,
+                value,
+                weighted_n: sw,
+            }
+        };
+        let root = leaf(&w, &y);
+        let total_w = root.weighted_n;
+        let mut t = Tree {
+            nodes: vec![root],
+            n_features: d,
+            importances: vec![0.0; d],
+        };
+        // per row of the node: w·y and w·y² (of the shifted target), or w·y for two classes
+        let (mut wy, mut wy2) = (vec![0.0; n], vec![0.0; n]);
+        let mut values: Vec<f64> = Vec::new();
+        let (mut w_buf, mut y_buf) = (Vec::new(), Vec::new());
+        let mut idx_buf: Vec<u32> = Vec::new();
+        let mut side_buf: Vec<bool> = Vec::new();
+        let mut stack = vec![(0usize, 0usize, n, 0usize)];
+        let mut leaves = 1usize;
+        while let Some((nid, start, end, depth)) = stack.pop() {
+            let m = end - start;
+            let parent = t.nodes[nid].impurity;
+            let can_split = m >= p.min_samples_split
+                && m >= 2 * p.min_samples_leaf
+                && p.max_depth.map_or(true, |max| depth < max)
+                && parent > 1e-12
+                && p.max_leaf_nodes.map_or(true, |max| leaves < max);
+            if !can_split {
+                continue;
+            }
+            let feats: Vec<usize> = if mtry < d {
+                rng.sample_without_replacement(d, mtry)
+            } else {
+                (0..d).collect()
+            };
+            let (rows, nw, ny) = (&idx[start..end], &w[start..end], &y[start..end]);
+            let (wy, wy2) = (&mut wy[..m], &mut wy2[..m]);
+            let node_w = t.nodes[nid].weighted_n;
+            let shift = if n_classes > 0 {
+                0.0
+            } else {
+                t.nodes[nid].value[0]
+            };
+            simd::vectorize(|| {
+                for ((o, w), y) in wy.iter_mut().zip(nw).zip(ny) {
+                    *o = w * (y - shift);
+                }
+                for ((o, a), y) in wy2.iter_mut().zip(&*wy).zip(ny) {
+                    *o = a * (y - shift);
+                }
+            });
+            let stats = |w: f64, classes: Vec<f64>, sy: f64, sy2: f64, n: usize| SideStats {
+                n,
+                w,
+                classes,
+                sy,
+                sy2,
+            };
+            let everything = |_: f64| 1.0;
+            let side = |v: &[f64], keep: &dyn Fn(f64) -> f64, thr: Option<f64>| {
+                if n_classes > 2 {
+                    let mut c = vec![0.0; n_classes];
+                    let mut count = 0;
+                    for (i, (w, y)) in nw.iter().zip(ny).enumerate() {
+                        let k = v.get(i).map_or(1.0, |v| keep(*v));
+                        c[*y as usize] += w * k;
+                        count += (k > 0.0) as usize;
+                    }
+                    return stats(c.iter().sum(), c, 0.0, 0.0, count);
+                }
+                let thr = thr.unwrap_or(f64::INFINITY);
+                let sums = simd::vectorize(|| {
+                    // four independent sums for each of: rows, w, w·y, w·y²
+                    let mut s = [[0.0f64; 4]; 4];
+                    let mut add = |l: usize, v: f64, w: f64, a: f64, b: f64| {
+                        // NaN goes left
+                        let k = if v > thr { 0.0 } else { 1.0 };
+                        s[0][l] += k;
+                        s[1][l] += k * w;
+                        s[2][l] += k * a;
+                        s[3][l] += k * b;
+                    };
+                    let whole = m / 4 * 4;
+                    let four = |s: &[f64], i: usize| [s[i], s[i + 1], s[i + 2], s[i + 3]];
+                    let v = if v.is_empty() { &*wy } else { v };
+                    let (v, w, a, b) = (&v[..m], &nw[..m], &wy[..m], &wy2[..m]);
+                    for i in (0..whole).step_by(4) {
+                        let (v, w, a, b) = (four(v, i), four(w, i), four(a, i), four(b, i));
+                        for l in 0..4 {
+                            add(l, v[l], w[l], a[l], b[l]);
+                        }
+                    }
+                    for i in whole..m {
+                        add(i - whole, v[i], w[i], a[i], b[i]);
+                    }
+                    s.map(|l| l.iter().sum::<f64>())
+                });
+                let [count, w, sy, sy2] = sums;
+                let classes = match n_classes {
+                    0 => vec![],
+                    1 => vec![w],
+                    _ => vec![w - sy, sy],
+                };
+                stats(w, classes, sy, sy2, count as usize)
+            };
+            let total = side(&[], &everything, None);
+            let together = m * SPARSE < x.nrows();
+            if together {
+                values.resize(m * feats.len(), 0.0);
+                for (r, &i) in rows.iter().enumerate() {
+                    let row = x.row(i as usize);
+                    for (c, &f) in feats.iter().enumerate() {
+                        values[c * m + r] = row[f];
+                    }
+                }
+            } else {
+                values.resize(m, 0.0);
+            }
+            let mut best: Option<(usize, f64, f64)> = None;
+            for (c, &f) in feats.iter().enumerate() {
+                if !together {
+                    // the rows of a node are in increasing order
+                    let column = columns.row(f);
+                    for (o, &i) in values.iter_mut().zip(rows) {
+                        *o = column[i as usize];
+                    }
+                }
+                let v = if together {
+                    &values[c * m..(c + 1) * m]
+                } else {
+                    &values[..m]
+                };
+                let (lo, hi) = simd::vectorize(|| {
+                    let (mut lo, mut hi) = ([f64::INFINITY; 8], [f64::NEG_INFINITY; 8]);
+                    for c in v.chunks(8) {
+                        for ((lo, hi), v) in lo.iter_mut().zip(&mut hi).zip(c) {
+                            *lo = if *v < *lo { *v } else { *lo };
+                            *hi = if *v > *hi { *v } else { *hi };
+                        }
+                    }
+                    (
+                        lo.iter().fold(f64::INFINITY, |a, b| a.min(*b)),
+                        hi.iter().fold(f64::NEG_INFINITY, |a, b| a.max(*b)),
+                    )
+                });
+                if !(hi > lo) {
+                    continue;
+                }
+                let thr = rng.uniform(lo, hi);
+                let left = side(v, &|v| if v > thr { 0.0 } else { 1.0 }, Some(thr));
+                if left.n < min_leaf || m - left.n < min_leaf {
+                    continue;
+                }
+                let right = total.minus(&left);
+                let gain = parent
+                    - (left.weighted_impurity(&p.criterion)
+                        + right.weighted_impurity(&p.criterion))
+                        / node_w;
+                if best.map_or(true, |b| gain > b.2) {
+                    best = Some((f, thr, gain));
+                }
+            }
+            let Some((f, thr, gain)) = best else {
+                continue;
+            };
+            let decrease = node_w / total_w * gain;
+            if decrease < p.min_impurity_decrease || gain < -1e-12 {
+                continue;
+            }
+            // stable partition of the rows, their weights and targets
+            let column = columns.row(f);
+            let known = feats.iter().position(|&g| g == f).filter(|_| together);
+            let known = known.map(|c| &values[c * m..(c + 1) * m]);
+            let goes_left = |r: usize| {
+                let v = known.map_or_else(|| column[idx[r] as usize], |v| v[r - start]);
+                v.is_nan() || v <= thr
+            };
+            idx_buf.clear();
+            w_buf.clear();
+            y_buf.clear();
+            let mut at = start;
+            side_buf.clear();
+            side_buf.extend((start..end).map(goes_left));
+            for r in start..end {
+                if side_buf[r - start] {
+                    (idx[at], w[at], y[at]) = (idx[r], w[r], y[r]);
+                    at += 1;
+                } else {
+                    idx_buf.push(idx[r]);
+                    w_buf.push(w[r]);
+                    y_buf.push(y[r]);
+                }
+            }
+            idx[at..end].copy_from_slice(&idx_buf);
+            w[at..end].copy_from_slice(&w_buf);
+            y[at..end].copy_from_slice(&y_buf);
+            t.importances[f] += decrease;
+            let li = t.nodes.len();
+            t.nodes.push(leaf(&w[start..at], &y[start..at]));
+            t.nodes.push(leaf(&w[at..end], &y[at..end]));
+            let node = &mut t.nodes[nid];
+            (node.feature, node.threshold) = (f, thr);
+            (node.left, node.right) = (li, li + 1);
+            leaves += 1;
+            stack.push((li + 1, at, end, depth + 1));
+            stack.push((li, start, at, depth + 1));
+        }
+        t.finish(p, total_w)
     }
 
     /// Minimal cost-complexity pruning: repeatedly collapse the weakest link while its
@@ -567,34 +841,6 @@ struct SideStats {
     sy2: f64,
 }
 
-/// `shift` is subtracted from `y` first (pass the node mean) so the variance
-/// `Σw(y−c)² − (Σw(y−c))²/Σw` does not lose precision to cancellation.
-fn side_stats(t: &Target, w: &[f64], rows: impl Iterator<Item = usize>, shift: f64) -> SideStats {
-    let mut s = SideStats {
-        n: 0,
-        w: 0.0,
-        classes: match t {
-            Target::Class { k, .. } => vec![0.0; *k],
-            Target::Reg { .. } => vec![],
-        },
-        sy: 0.0,
-        sy2: 0.0,
-    };
-    for i in rows {
-        s.n += 1;
-        s.w += w[i];
-        match t {
-            Target::Class { y, .. } => s.classes[y[i]] += w[i],
-            Target::Reg { y } => {
-                let v = y[i] - shift;
-                s.sy += w[i] * v;
-                s.sy2 += w[i] * v * v;
-            }
-        }
-    }
-    s
-}
-
 impl SideStats {
     fn minus(&self, o: &SideStats) -> SideStats {
         SideStats {
@@ -638,16 +884,6 @@ fn find_split(
     let mut best: Option<(usize, f64, f64)> = None;
     let min_leaf = p.min_samples_leaf.max(1);
     let random = p.splitter == "random";
-    // random splitter: node totals once, so each candidate needs a single pass that
-    // accumulates the left side (right = total − left), with no allocation
-    let fast_random = random && p.criterion != "absolute_error";
-    let shift = match t {
-        Target::Reg { y } if fast_random => {
-            idx.iter().map(|&i| w[i] * y[i]).sum::<f64>() / total_w.max(1e-300)
-        }
-        _ => 0.0,
-    };
-    let node_stats = fast_random.then(|| side_stats(t, w, idx.iter().copied(), shift));
     let mut order: Vec<usize> = if random { Vec::new() } else { idx.to_vec() };
     for &f in feats {
         if random {
@@ -662,24 +898,6 @@ fn find_split(
                 continue;
             }
             let thr = rng.uniform(lo, hi);
-            if let Some(tot) = &node_stats {
-                let goes_left = |i: &usize| {
-                    let v = x.get(*i, f);
-                    v.is_nan() || v <= thr
-                };
-                let left = side_stats(t, w, idx.iter().filter(|i| goes_left(i)).copied(), shift);
-                if left.n < min_leaf || tot.n - left.n < min_leaf {
-                    continue;
-                }
-                let gain = parent
-                    - (left.weighted_impurity(&p.criterion)
-                        + tot.minus(&left).weighted_impurity(&p.criterion))
-                        / total_w;
-                if best.map(|b| gain > b.2).unwrap_or(true) {
-                    best = Some((f, thr, gain));
-                }
-                continue;
-            }
             let (l, r): (Vec<usize>, Vec<usize>) = idx
                 .iter()
                 .partition(|&&i| x.get(i, f).is_nan() || x.get(i, f) <= thr);
@@ -994,6 +1212,176 @@ tree_estimator!(DecisionTreeRegressor, "DecisionTreeRegressor", false);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shift` is subtracted from `y` first (pass the node mean) so the variance
+    /// `Σw(y−c)² − (Σw(y−c))²/Σw` does not lose precision to cancellation.
+    fn side_stats(
+        t: &Target,
+        w: &[f64],
+        rows: impl Iterator<Item = usize>,
+        shift: f64,
+    ) -> SideStats {
+        let mut s = SideStats {
+            n: 0,
+            w: 0.0,
+            classes: match t {
+                Target::Class { k, .. } => vec![0.0; *k],
+                Target::Reg { .. } => vec![],
+            },
+            sy: 0.0,
+            sy2: 0.0,
+        };
+        for i in rows {
+            s.n += 1;
+            s.w += w[i];
+            match t {
+                Target::Class { y, .. } => s.classes[y[i]] += w[i],
+                Target::Reg { y } => {
+                    let v = y[i] - shift;
+                    s.sy += w[i] * v;
+                    s.sy2 += w[i] * v * v;
+                }
+            }
+        }
+        s
+    }
+
+    /// [`Tree::grow_random`] written plainly: (feature, threshold, rows) of every node, in
+    /// depth-first order; leaves have feature `usize::MAX`.
+    fn plain_random_tree(
+        x: &Matrix,
+        t: &Target,
+        w: &[f64],
+        p: &TreeParams,
+        rng: &mut Rng,
+    ) -> Vec<(usize, f64, Vec<usize>)> {
+        let d = x.ncols();
+        let mtry = p.n_features_to_try(d);
+        let mut out = Vec::new();
+        let mut stack = vec![((0..x.nrows()).collect::<Vec<usize>>(), 0)];
+        while let Some((rows, depth)) = stack.pop() {
+            out.push((usize::MAX, 0.0, rows.clone()));
+            let parent = impurity(t, w, &rows, &p.criterion);
+            if rows.len() < p.min_samples_split
+                || rows.len() < 2 * p.min_samples_leaf
+                || p.max_depth.is_some_and(|m| depth >= m)
+                || parent <= 1e-12
+            {
+                continue;
+            }
+            let feats: Vec<usize> = if mtry < d {
+                rng.sample_without_replacement(d, mtry)
+            } else {
+                (0..d).collect()
+            };
+            let node_w: f64 = rows.iter().map(|&i| w[i]).sum();
+            let shift = match t {
+                Target::Reg { y } => rows.iter().map(|&i| w[i] * y[i]).sum::<f64>() / node_w,
+                _ => 0.0,
+            };
+            let tot = side_stats(t, w, rows.iter().copied(), shift);
+            let mut best: Option<(usize, f64, f64)> = None;
+            for f in feats {
+                let vals = rows.iter().map(|&i| x.get(i, f)).filter(|v| !v.is_nan());
+                let lo = vals.clone().fold(f64::INFINITY, f64::min);
+                let hi = vals.fold(f64::NEG_INFINITY, f64::max);
+                if !(hi > lo) {
+                    continue;
+                }
+                let thr = rng.uniform(lo, hi);
+                let goes_left = |i: &usize| x.get(*i, f).is_nan() || x.get(*i, f) <= thr;
+                let left = side_stats(t, w, rows.iter().copied().filter(goes_left), shift);
+                let right = tot.minus(&left);
+                if left.n.min(right.n) < p.min_samples_leaf {
+                    continue;
+                }
+                let c = &p.criterion;
+                let gain =
+                    parent - (left.weighted_impurity(c) + right.weighted_impurity(c)) / node_w;
+                if best.map_or(true, |b| gain > b.2) {
+                    best = Some((f, thr, gain));
+                }
+            }
+            if let Some((f, thr, gain)) = best {
+                if gain < -1e-12 {
+                    continue;
+                }
+                let last = out.last_mut().unwrap();
+                (last.0, last.1) = (f, thr);
+                let (l, r): (Vec<usize>, Vec<usize>) = rows
+                    .into_iter()
+                    .partition(|&i| x.get(i, f).is_nan() || x.get(i, f) <= thr);
+                stack.push((r, depth + 1));
+                stack.push((l, depth + 1));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_random_trees_match_plain_growth() {
+        let mut rng = Rng::new(11);
+        let (n, d) = (6000, 6);
+        let mut x = Matrix::from_fn(n, d, |_, _| rng.normal());
+        for i in 0..n / 20 {
+            x.set(i * 19, i % d, f64::NAN);
+        }
+        let signal = |i: usize| {
+            let v = |j: usize| {
+                if x.get(i, j).is_nan() {
+                    0.0
+                } else {
+                    x.get(i, j)
+                }
+            };
+            v(0) + 0.5 * v(1) * v(2)
+        };
+        let yr: Vec<f64> = (0..n).map(|i| 50.0 + signal(i)).collect();
+        let y2: Vec<usize> = (0..n).map(|i| (signal(i) > 0.1) as usize).collect();
+        let y3: Vec<usize> = (0..n)
+            .map(|i| (signal(i) > -0.4) as usize + (signal(i) > 0.5) as usize)
+            .collect();
+        let w: Vec<f64> = (0..n).map(|_| rng.uniform(0.5, 2.0)).collect();
+        for (target, criterion) in [
+            (Target::Reg { y: &yr }, "squared_error"),
+            (Target::Class { y: &y2, k: 2 }, "gini"),
+            (Target::Class { y: &y2, k: 2 }, "entropy"),
+            (Target::Class { y: &y3, k: 3 }, "gini"),
+        ] {
+            for (max_features, min_samples_leaf) in [("all", 1), ("sqrt", 3)] {
+                let p = TreeParams {
+                    criterion: criterion.into(),
+                    splitter: "random".into(),
+                    max_features: max_features.into(),
+                    min_samples_leaf,
+                    max_depth: Some(9),
+                    // in tiny nodes several features can split perfectly, and rounding
+                    // decides between them
+                    min_samples_split: 40,
+                    ..TreeParams::classification()
+                };
+                let want = plain_random_tree(&x, &target, &w, &p, &mut Rng::new(5));
+                let idx = (0..n).collect();
+                let t = Tree::build_with(&x, None, 1, &target, &w, idx, &p, &mut Rng::new(5));
+                let t = t.unwrap();
+                assert_eq!(t.nodes.len(), want.len(), "{criterion}");
+                let mut stack = vec![0];
+                for (f, thr, rows) in &want {
+                    let node = &t.nodes[stack.pop().unwrap()];
+                    assert_eq!(node.feature, *f, "{criterion}");
+                    assert!((node.threshold - thr).abs() < 1e-12);
+                    let imp = impurity(&target, &w, rows, criterion);
+                    assert!((node.impurity - imp).abs() < 1e-9);
+                    for (a, b) in node.value.iter().zip(node_value(&target, &w, rows)) {
+                        assert!((a - b).abs() < 1e-9);
+                    }
+                    if !node.is_leaf() {
+                        stack.extend([node.right, node.left]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn side_stats_gain_matches_impurity() {

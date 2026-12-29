@@ -1,6 +1,7 @@
 //! Runtime-dispatched SIMD kernels.
 //!
-//! On x86_64 with AVX2+FMA the hot kernels use 256-bit vector instructions; on
+//! On x86_64 with AVX2+FMA the hot kernels use 256-bit vector instructions (with the `avx512`
+//! crate feature, which needs Rust 1.89, 512-bit ones where the processor has AVX-512F); on
 //! aarch64 the matrix-multiply kernel uses NEON (always present there); everywhere
 //! else a portable scalar implementation with 4-way unrolling is used (LLVM
 //! auto-vectorises it). This is the only module in
@@ -31,6 +32,13 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(feature = "avx512")]
+        if n >= 32 && avx512_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F support was verified at runtime just above and both slices
+            // are `n` long.
+            return unsafe { avx512::dot(&a[..n], &b[..n]) };
+        }
         if n >= 16 && avx2_available() {
             #[allow(unsafe_code)]
             // SAFETY: AVX2 and FMA support were verified at runtime just above and
@@ -47,6 +55,13 @@ pub fn sq_dist(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(feature = "avx512")]
+        if n >= 16 && avx512_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F support was verified at runtime just above and both slices
+            // are `n` long.
+            return unsafe { avx512::sq_dist(&a[..n], &b[..n]) };
+        }
         if n >= 8 && avx2_available() {
             #[allow(unsafe_code)]
             // SAFETY: AVX2 and FMA support were verified at runtime just above and
@@ -171,6 +186,16 @@ pub fn kernel_6x8(kc: usize, a: &[f64], b: &[f64], c: &mut [f64], ldc: usize) {
     );
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(feature = "avx512")]
+        if avx512_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F verified at runtime; the asserts above guarantee every load and
+            // store is in bounds, as for the AVX2 kernel.
+            unsafe {
+                avx512::kernel_6x8(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc)
+            };
+            return;
+        }
         if avx2_available() {
             #[allow(unsafe_code)]
             // SAFETY: AVX2/FMA verified at runtime; the asserts above guarantee every load
@@ -236,6 +261,16 @@ pub fn kernel_6x16_f32(kc: usize, a: &[f32], b: &[f32], c: &mut [f32], ldc: usiz
     );
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(feature = "avx512")]
+        if avx512_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F verified at runtime; the asserts above guarantee every load and
+            // store is in bounds, as for the AVX2 kernel.
+            unsafe {
+                avx512::kernel_6x16_f32(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc)
+            };
+            return;
+        }
         if avx2_available() {
             #[allow(unsafe_code)]
             // SAFETY: AVX2/FMA verified at runtime; the asserts above guarantee every load
@@ -278,6 +313,59 @@ fn kernel_6x16_f32_scalar(kc: usize, a: &[f32], b: &[f32], c: &mut [f32], ldc: u
             *x += v;
         }
     }
+}
+
+/// Run `f` compiled for AVX2 where the processor has it.
+///
+/// The program is built for any x86-64 processor, so ordinary loops use 128-bit registers. A loop
+/// inside `f` (and the `#[inline(always)]` functions it calls) is compiled a second time for 256-bit
+/// ones. The arithmetic is the same operation by operation, so the results are bit-identical.
+#[inline(always)]
+pub fn vectorize<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2_available() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 and FMA were detected at runtime.
+            return unsafe { x86::with_avx2(f) };
+        }
+    }
+    f()
+}
+
+/// A plane rotation of rows `row` and `row + 1`: `(x, y) → (c x − s y, s x + c y)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Rotation {
+    pub row: u32,
+    pub c: f64,
+    pub s: f64,
+}
+
+/// Apply rotations in order to a row-major buffer with rows of `width` values.
+pub fn rotate_rows(buf: &mut [f64], width: usize, rotations: &[Rotation]) {
+    vectorize(|| {
+        for r in rotations {
+            let at = r.row as usize * width;
+            let (a, b) = buf[at..at + 2 * width].split_at_mut(width);
+            for (x, y) in a.iter_mut().zip(b) {
+                let (p, q) = (*x, *y);
+                *x = r.c * p - r.s * q;
+                *y = r.s * p + r.c * q;
+            }
+        }
+    });
+}
+
+/// Rotate two equally long vectors: `(x, y) → (c x − s y, s x + c y)`.
+#[inline]
+pub fn rotate_pair(x: &mut [f64], y: &mut [f64], c: f64, s: f64) {
+    vectorize(|| {
+        for (x, y) in x.iter_mut().zip(y) {
+            let (p, q) = (*x, *y);
+            *x = c * p - s * q;
+            *y = s * p + c * q;
+        }
+    });
 }
 
 /// Sum of elements.
@@ -325,11 +413,135 @@ pub fn avx2_available() -> bool {
     }
 }
 
+/// Whether the AVX-512 kernels are in use on this machine: only when built with the `avx512`
+/// feature.
+pub fn avx512_available() -> bool {
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    {
+        use std::sync::OnceLock;
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| is_x86_feature_detected!("avx512f"))
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "avx512")))]
+    {
+        false
+    }
+}
+
+/// 512-bit versions of the kernels in `x86`, with the same contracts.
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[allow(unsafe_code)]
+#[allow(clippy::incompatible_msrv)] // the feature needs a newer compiler
+mod avx512 {
+    use std::arch::x86_64::*;
+
+    /// Caller guarantees AVX-512F and `a.len() == b.len()`.
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn dot(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len();
+        let mut acc = [_mm512_setzero_pd(); 4];
+        let mut i = 0;
+        // SAFETY: the loads below never read past index n - 1 of either slice.
+        unsafe {
+            while i + 32 <= n {
+                for (k, acc) in acc.iter_mut().enumerate() {
+                    let x = _mm512_loadu_pd(a.as_ptr().add(i + 8 * k));
+                    let y = _mm512_loadu_pd(b.as_ptr().add(i + 8 * k));
+                    *acc = _mm512_fmadd_pd(x, y, *acc);
+                }
+                i += 32;
+            }
+        }
+        total(acc) + super::dot_scalar(&a[i..], &b[i..])
+    }
+
+    /// Caller guarantees AVX-512F and `a.len() == b.len()`.
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn sq_dist(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len();
+        let mut acc = [_mm512_setzero_pd(); 4];
+        let mut i = 0;
+        // SAFETY: the loads below never read past index n - 1 of either slice.
+        unsafe {
+            while i + 8 <= n {
+                let x = _mm512_loadu_pd(a.as_ptr().add(i));
+                let y = _mm512_loadu_pd(b.as_ptr().add(i));
+                let d = _mm512_sub_pd(x, y);
+                let k = i / 8 % 4;
+                acc[k] = _mm512_fmadd_pd(d, d, acc[k]);
+                i += 8;
+            }
+        }
+        total(acc) + super::sq_dist_scalar(&a[i..], &b[i..])
+    }
+
+    #[target_feature(enable = "avx512f")]
+    fn total(acc: [__m512d; 4]) -> f64 {
+        let sum = _mm512_add_pd(_mm512_add_pd(acc[0], acc[1]), _mm512_add_pd(acc[2], acc[3]));
+        let mut buf = [0.0f64; 8];
+        // SAFETY: `buf` holds the eight values of a register.
+        unsafe { _mm512_storeu_pd(buf.as_mut_ptr(), sum) };
+        buf.iter().sum()
+    }
+
+    /// See `super::kernel_6x8`. Caller guarantees AVX-512F, `6 * kc` readable values at `a`,
+    /// `8 * kc` at `b`, and rows 0..6 of 8 values at stride `ldc` at `c`.
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn kernel_6x8(kc: usize, a: *const f64, b: *const f64, c: *mut f64, ldc: usize) {
+        // SAFETY (whole fn): bounds are guaranteed by the caller as documented above.
+        unsafe {
+            let mut acc = [_mm512_setzero_pd(); 6];
+            for p in 0..kc {
+                let bv = _mm512_loadu_pd(b.add(p * 8));
+                for (r, acc) in acc.iter_mut().enumerate() {
+                    *acc = _mm512_fmadd_pd(_mm512_set1_pd(*a.add(p * 6 + r)), bv, *acc);
+                }
+            }
+            for (r, acc) in acc.into_iter().enumerate() {
+                let row = c.add(r * ldc);
+                _mm512_storeu_pd(row, _mm512_add_pd(_mm512_loadu_pd(row), acc));
+            }
+        }
+    }
+
+    /// See `super::kernel_6x16_f32`. Caller guarantees AVX-512F, `6 * kc` readable values at
+    /// `a`, `16 * kc` at `b`, and rows 0..6 of 16 values at stride `ldc` at `c`.
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn kernel_6x16_f32(
+        kc: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        ldc: usize,
+    ) {
+        // SAFETY (whole fn): bounds are guaranteed by the caller as documented above.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); 6];
+            for p in 0..kc {
+                let bv = _mm512_loadu_ps(b.add(p * 16));
+                for (r, acc) in acc.iter_mut().enumerate() {
+                    *acc = _mm512_fmadd_ps(_mm512_set1_ps(*a.add(p * 6 + r)), bv, *acc);
+                }
+            }
+            for (r, acc) in acc.into_iter().enumerate() {
+                let row = c.add(r * ldc);
+                _mm512_storeu_ps(row, _mm512_add_ps(_mm512_loadu_ps(row), acc));
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod x86 {
 
     use std::arch::x86_64::*;
+
+    /// See `super::vectorize`. Caller guarantees that the processor has AVX2 and FMA.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn with_avx2<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_avx2(a: &[f64], b: &[f64]) -> f64 {
@@ -640,6 +852,14 @@ mod tests {
                 .sum();
             assert!((sq_dist(&a[..n], &b[..n]) - e).abs() < 1e-9 * (1.0 + e));
             assert!((sq_dist_scalar(&a[..n], &b[..n]) - e).abs() < 1e-9 * (1.0 + e));
+        }
+    }
+
+    /// Set `DSML_REQUIRE_AVX512` to make sure the tests here exercise the 512-bit kernels.
+    #[test]
+    fn avx512_is_used_when_required() {
+        if std::env::var_os("DSML_REQUIRE_AVX512").is_some() {
+            assert!(avx512_available());
         }
     }
 

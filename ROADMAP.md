@@ -114,7 +114,7 @@ vision but is not built yet. Nothing in this repository should be read as claimi
 | Area | Missing piece | Notes |
 |---|---|---|
 | Data formats | ORC writer, HDF5 writer; Parquet lists of lists; Arrow dictionary, map, union and temporal types; lossless, arithmetic-coded, 12-bit and CMYK JPEG | Unsupported inputs return an `Unsupported` error rather than being misread. |
-| Hardware | Device-resident GPU tensors and general autograd on the GPU; CUDA/ROCm-specific kernels | Each GPU call uploads its inputs and reads the result back. `GpuMlp` trains on the GPU through explicit backward passes. |
+| Hardware | General autograd on the GPU; CUDA/ROCm-specific kernels | `GpuTensor` stays in GPU memory between kernels, and `GpuMlp` trains there through explicit backward passes. Other models train on the CPU. |
 | Distributed | MPI and NCCL backends | These need native libraries (and `unsafe` FFI), which the project rules exclude. |
 | Pretrained models | Weights shipped with DSML: language models, vision backbones, speech models | GPT-2, ONNX, GGUF and PyTorch checkpoints can be imported; all built-in models train from scratch. |
 | Security | An external audit of the cryptography | ChaCha20-Poly1305, Ed25519 and SHA-256 are checked against the RFC vectors and the `cryptography` package, but not audited. |
@@ -123,6 +123,6 @@ vision but is not built yet. Nothing in this repository should be read as claimi
 
 ## Milestones
 
-* **v0.2**: publish wheels and crates; device-resident GPU tensors.
+* **v0.2**: publish wheels and crates; general autograd on the GPU.
 * **v0.3**: pretrained weights published to the signed model hub; an HDF5 and ORC writer.
 * **v1.0**: API stability guarantee, scikit-learn compatibility suite at ≥ 90 % of the covered estimators.

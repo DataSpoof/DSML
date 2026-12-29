@@ -1,6 +1,8 @@
 //! Optimisers and gradient utilities.
 
 use crate::params::ParamStore;
+use dsml_core::simd::vectorize;
+use dsml_core::vmath::dot_f32;
 use dsml_tensor::Tensor;
 
 /// Updates parameters in place from per-parameter gradients.
@@ -12,17 +14,13 @@ pub trait Optimizer {
 
 /// Global-norm gradient clipping; returns the norm before clipping.
 pub fn clip_grad_norm(grads: &mut [Tensor], max_norm: f32) -> f32 {
-    let norm = grads
-        .iter()
-        .flat_map(|g| g.data.iter())
-        .map(|v| v * v)
-        .sum::<f32>()
-        .sqrt();
+    let squares = |g: &Tensor| vectorize(|| dot_f32(&g.data, &g.data));
+    let norm = grads.iter().map(squares).sum::<f32>().sqrt();
     if norm > max_norm && norm > 0.0 {
         let s = max_norm / norm;
         grads
             .iter_mut()
-            .for_each(|g| g.data.iter_mut().for_each(|v| *v *= s));
+            .for_each(|g| vectorize(|| g.data.iter_mut().for_each(|v| *v *= s)));
     }
     norm
 }
@@ -148,26 +146,37 @@ impl Optimizer for Adam {
             } else {
                 self.weight_decay
             };
-            let p = &mut ps.tensors[i];
-            for k in 0..p.data.len() {
-                let mut g = grads[i].data[k];
-                if !self.decoupled {
-                    g += wd * p.data[k];
+            let (lr, b1, b2, eps) = (self.lr, self.beta1, self.beta2, self.eps);
+            let (coupled, shrink) = if self.decoupled {
+                (0.0, lr * wd)
+            } else {
+                (wd, 0.0)
+            };
+            let state = self.m[i].data.iter_mut().zip(&mut self.v[i].data);
+            let weights = ps.tensors[i].data.iter_mut().zip(&grads[i].data);
+            // new value of a weight from its moments; `cap` replaces the corrected second moment
+            let step =
+                |p: &mut f32, g: f32, m: &mut f32, v: &mut f32, cap: &mut dyn FnMut(f32) -> f32| {
+                    let g = g + coupled * *p;
+                    *m = b1 * *m + (1.0 - b1) * g;
+                    *v = b2 * *v + (1.0 - b2) * g * g;
+                    let vh = cap(*v / b2t);
+                    *p -= shrink * *p;
+                    *p -= lr * (*m / b1t) / (vh.sqrt() + eps);
+                };
+            if self.amsgrad {
+                for (((p, g), (m, v)), vm) in weights.zip(state).zip(&mut self.vmax[i].data) {
+                    step(p, *g, m, v, &mut |vh| {
+                        *vm = vm.max(vh);
+                        *vm
+                    });
                 }
-                let m = &mut self.m[i].data[k];
-                let v = &mut self.v[i].data[k];
-                *m = self.beta1 * *m + (1.0 - self.beta1) * g;
-                *v = self.beta2 * *v + (1.0 - self.beta2) * g * g;
-                let mut vh = *v / b2t;
-                if self.amsgrad {
-                    let vm = &mut self.vmax[i].data[k];
-                    *vm = vm.max(vh);
-                    vh = *vm;
-                }
-                if self.decoupled {
-                    p.data[k] -= self.lr * wd * p.data[k];
-                }
-                p.data[k] -= self.lr * (*m / b1t) / (vh.sqrt() + self.eps);
+            } else {
+                vectorize(|| {
+                    for ((p, g), (m, v)) in weights.zip(state) {
+                        step(p, *g, m, v, &mut |vh| vh);
+                    }
+                });
             }
         }
     }

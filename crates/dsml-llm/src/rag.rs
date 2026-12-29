@@ -1,6 +1,7 @@
 //! Retrieval-augmented generation building blocks.
 
 use crate::guard::detect_prompt_injection;
+use dsml_core::{DsmlError, Result};
 use dsml_nlp::retrieval::{analyze, Bm25};
 use std::collections::HashMap;
 
@@ -119,75 +120,250 @@ impl VectorStore {
     /// per block instead of once per query. Same ranking rule; scores agree with `search` up
     /// to rounding.
     pub fn search_batch(&self, queries: &[Vec<f32>], k: usize) -> Vec<Vec<(usize, f32)>> {
-        let (m, n) = (queries.len(), self.vecs.len());
-        if m == 0 || n == 0 || k == 0 {
-            return vec![Vec::new(); m];
-        }
-        let d = queries[0].len();
-        let unit = |v: &[f32], out: &mut [f32]| {
-            let nv = dot8(v, v).sqrt();
-            for (o, x) in out.iter_mut().zip(v) {
-                *o = if nv > 0.0 { x / nv } else { 0.0 };
+        top_k(&self.vecs, queries, k)
+    }
+}
+
+/// Best first; ties by index.
+fn by_score(a: &(usize, f32), b: &(usize, f32)) -> std::cmp::Ordering {
+    b.1.partial_cmp(&a.1)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.0.cmp(&b.0))
+}
+
+/// `v / ‖v‖`, cut or padded with zeros to the length of `out`.
+fn unit(v: &[f32], out: &mut [f32]) {
+    let v = &v[..out.len().min(v.len())];
+    let nv = dot8(v, v).sqrt();
+    let (head, tail) = out.split_at_mut(v.len());
+    for (o, x) in head.iter_mut().zip(v) {
+        *o = if nv > 0.0 { x / nv } else { 0.0 };
+    }
+    tail.fill(0.0);
+}
+
+/// The `k` vectors most cosine-similar to each query (see [`VectorStore::search_batch`]).
+fn top_k(vecs: &[Vec<f32>], queries: &[Vec<f32>], k: usize) -> Vec<Vec<(usize, f32)>> {
+    let (m, n) = (queries.len(), vecs.len());
+    if m == 0 || n == 0 || k == 0 {
+        return vec![Vec::new(); m];
+    }
+    let d = queries[0].len();
+    let mut q = vec![0.0f32; m * d];
+    for (row, v) in q.chunks_mut(d.max(1)).zip(queries) {
+        unit(v, row);
+    }
+    let packed =
+        dsml_core::matrix::PackedF32::new(dsml_core::matrix::View::transposed(&q, d), d, m);
+    // Every thread scans one part of the store in small blocks and keeps the k best for each
+    // query; the best of all parts are merged at the end.
+    const BLOCK: usize = 256;
+    let threads = if m * n >= 1 << 16 {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    let part = n.div_ceil(threads).next_multiple_of(BLOCK);
+    let parts = dsml_core::parallel::par_range(n.div_ceil(part), threads, |p| {
+        let mut best: Vec<Vec<(usize, f32)>> = vec![Vec::with_capacity(2 * k + 8); m];
+        // the k-th best score of each query so far; a later vector must beat it
+        let mut floor = vec![f32::NEG_INFINITY; m];
+        let mut x = vec![0.0f32; BLOCK * d];
+        let mut scores = vec![0.0f32; BLOCK * m];
+        let rows: Vec<usize> = (p * part..((p + 1) * part).min(n)).collect();
+        for rows in rows.chunks(BLOCK) {
+            for (row, &i) in x.chunks_mut(d.max(1)).zip(rows) {
+                unit(&vecs[i], row);
             }
-        };
-        let mut q = vec![0.0f32; m * d];
-        for (row, v) in q.chunks_mut(d).zip(queries) {
-            unit(v, row);
-        }
-        const BLOCK: usize = 8192;
-        let order = |a: &(usize, f32), b: &(usize, f32)| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        };
-        let mut best: Vec<Vec<(usize, f32)>> = vec![Vec::with_capacity(2 * k); m];
-        let mut bt = vec![0.0f32; d * BLOCK];
-        let mut unit_row = vec![0.0f32; d];
-        for b0 in (0..n).step_by(BLOCK) {
-            let nb = BLOCK.min(n - b0);
-            // normalised block, transposed to d × nb for the product
-            for (c, v) in self.vecs[b0..b0 + nb].iter().enumerate() {
-                unit(&v[..d.min(v.len())], &mut unit_row);
-                for (r, &x) in unit_row.iter().enumerate() {
-                    bt[r * nb + c] = x;
+            let scores = &mut scores[..rows.len() * m];
+            scores.fill(0.0);
+            packed.add_product(&x[..rows.len() * d], scores, rows.len());
+            for (scores, &i) in scores.chunks_exact(m).zip(rows) {
+                for (g, (s, f)) in scores.chunks(16).zip(floor.chunks_mut(16)).enumerate() {
+                    let above = s.iter().zip(&*f).fold(false, |a, (s, f)| a | (s > f));
+                    let full = f.iter().all(|f| *f > f32::NEG_INFINITY);
+                    if full && !above {
+                        continue;
+                    }
+                    for (qi, (&s, floor)) in (g * 16..).zip(s.iter().zip(f)) {
+                        let best = &mut best[qi];
+                        if best.len() >= k && !(s > *floor) {
+                            continue;
+                        }
+                        best.push((i, s));
+                        if best.len() >= 2 * k + 8 || best.len() == k {
+                            best.select_nth_unstable_by(k - 1, by_score);
+                            best.truncate(k);
+                            *floor = best[k - 1].1;
+                        }
+                    }
                 }
             }
-            let mut sc = vec![0.0f32; m * nb];
-            dsml_core::matrix::sgemm(&q, &bt[..d * nb], &mut sc, m, d, nb);
-            // keep each query's k best so far (queries in parallel)
-            let threads = if m * nb >= 1 << 16 {
-                dsml_core::parallel::default_threads()
-            } else {
-                1
-            };
-            let merged = dsml_core::parallel::par_range(m, threads, |qi| {
-                let mut cand: Vec<(usize, f32)> = best[qi].clone();
-                // once k are held, only scores above the current k-th best can enter (an
-                // equal score at a later index loses the tie)
-                let floor = if cand.len() == k {
-                    cand.iter().map(|c| c.1).fold(f32::INFINITY, f32::min)
-                } else {
-                    f32::NEG_INFINITY
-                };
-                cand.extend(
-                    sc[qi * nb..(qi + 1) * nb]
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, &s)| s > floor || floor == f32::NEG_INFINITY)
-                        .map(|(c, &s)| (b0 + c, s)),
-                );
-                if k < cand.len() {
-                    cand.select_nth_unstable_by(k - 1, order);
-                    cand.truncate(k);
-                }
-                cand
-            });
-            best = merged;
-        }
-        for b in &mut best {
-            b.sort_by(order);
         }
         best
+    });
+    let mut best = vec![Vec::new(); m];
+    for part in parts {
+        for (all, mut some) in best.iter_mut().zip(part) {
+            all.append(&mut some);
+        }
+    }
+    for b in &mut best {
+        b.sort_by(by_score);
+        b.truncate(k);
+    }
+    best
+}
+
+/// Approximate nearest-neighbour index (inverted file): vectors are grouped by similarity, and a
+/// search looks only into the groups closest to the query. Much faster than [`VectorStore::search`]
+/// on large collections, but a neighbour in a group that was not probed is missed. Raise
+/// `n_probe` for better recall; with all groups probed the result is exact.
+///
+/// ```
+/// use dsml_llm::rag::IvfIndex;
+/// let vecs: Vec<Vec<f32>> = (0..500).map(|i| vec![(i as f32).sin(), (i as f32).cos()]).collect();
+/// let index = IvfIndex::build(&vecs, 0, 1).unwrap();
+/// assert_eq!(index.search(&vecs[42], 1)[0].0, 42);
+/// ```
+#[derive(Clone, Debug, dsml_derive::State)]
+pub struct IvfIndex {
+    /// Groups looked into per query.
+    pub n_probe: usize,
+    dim: usize,
+    /// Unit centre of every group.
+    centres: Vec<Vec<f32>>,
+    /// Where each group starts in `ids`; one more entry than groups.
+    starts: Vec<usize>,
+    ids: Vec<usize>,
+    /// Unit vectors in the order of `ids`.
+    vectors: Vec<f32>,
+}
+
+impl IvfIndex {
+    /// Group `vecs` into `n_lists` lists (0: about `√n`) by k-means on their directions. The
+    /// default `n_probe` is a sixteenth of the lists, at least 4.
+    pub fn build(vecs: &[Vec<f32>], n_lists: usize, seed: u64) -> Result<Self> {
+        let n = vecs.len();
+        let dim = vecs.first().map_or(0, Vec::len);
+        if dim == 0 || vecs.iter().any(|v| v.len() != dim) {
+            return Err(DsmlError::invalid(
+                "the index needs vectors, all of the same non-zero length",
+            ));
+        }
+        if vecs.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(DsmlError::invalid("vectors must be finite"));
+        }
+        let lists = match n_lists {
+            0 => (n as f64).sqrt().round() as usize,
+            l => l,
+        }
+        .clamp(1, n);
+        // k-means on a sample is enough for good groups
+        let mut rng = dsml_core::Rng::new(seed);
+        let sample: Vec<Vec<f32>> = rng
+            .sample_without_replacement(n, (lists * 64).min(n))
+            .into_iter()
+            .map(|i| {
+                let mut v = vec![0.0; dim];
+                unit(&vecs[i], &mut v);
+                v
+            })
+            .collect();
+        let mut centres = sample[..lists].to_vec();
+        for _ in 0..10 {
+            let mut sums = vec![vec![0.0f32; dim]; lists];
+            for (v, best) in sample.iter().zip(top_k(&centres, &sample, 1)) {
+                sums[best[0].0].iter_mut().zip(v).for_each(|(s, v)| *s += v);
+            }
+            for (c, s) in centres.iter_mut().zip(&sums) {
+                // an empty group keeps its centre
+                if s.iter().any(|v| *v != 0.0) {
+                    unit(s, c);
+                }
+            }
+        }
+        let groups: Vec<usize> = top_k(&centres, vecs, 1).iter().map(|b| b[0].0).collect();
+        let mut starts = vec![0usize; lists + 1];
+        groups.iter().for_each(|g| starts[g + 1] += 1);
+        for g in 0..lists {
+            starts[g + 1] += starts[g];
+        }
+        let mut next = starts.clone();
+        let mut ids = vec![0; n];
+        for (i, &g) in groups.iter().enumerate() {
+            ids[next[g]] = i;
+            next[g] += 1;
+        }
+        let mut vectors = vec![0.0f32; n * dim];
+        for (out, &i) in vectors.chunks_exact_mut(dim).zip(&ids) {
+            unit(&vecs[i], out);
+        }
+        Ok(IvfIndex {
+            n_probe: (lists / 16).max(4),
+            dim,
+            centres,
+            starts,
+            ids,
+            vectors,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+    /// The number of groups.
+    pub fn n_lists(&self) -> usize {
+        self.centres.len()
+    }
+
+    /// (Approximately) the `k` vectors most cosine-similar to `q`, best first.
+    pub fn search(&self, q: &[f32], k: usize) -> Vec<(usize, f32)> {
+        if k == 0 || self.is_empty() {
+            return vec![];
+        }
+        let mut query = vec![0.0; self.dim];
+        unit(q, &mut query);
+        dsml_core::simd::vectorize(|| {
+            let score = |c: (usize, &Vec<f32>)| (c.0, dot8(&query, c.1));
+            let mut groups: Vec<(usize, f32)> =
+                self.centres.iter().enumerate().map(score).collect();
+            let probe = self.n_probe.clamp(1, groups.len());
+            groups.select_nth_unstable_by(probe - 1, by_score);
+            let mut best: Vec<(usize, f32)> = vec![];
+            let mut floor = f32::NEG_INFINITY;
+            for (g, _) in &groups[..probe] {
+                let range = self.starts[*g]..self.starts[g + 1];
+                let vectors = &self.vectors[range.start * self.dim..range.end * self.dim];
+                for (&i, v) in self.ids[range].iter().zip(vectors.chunks_exact(self.dim)) {
+                    let s = dot8(&query, v);
+                    if s < floor {
+                        continue;
+                    }
+                    best.push((i, s));
+                    if best.len() >= 2 * k + 32 {
+                        best.select_nth_unstable_by(k - 1, by_score);
+                        best.truncate(k);
+                        floor = best[k - 1].1;
+                    }
+                }
+            }
+            best.sort_by(by_score);
+            best.truncate(k);
+            best
+        })
+    }
+    /// [`search`](Self::search) for many queries, in parallel.
+    pub fn search_batch(&self, queries: &[Vec<f32>], k: usize) -> Vec<Vec<(usize, f32)>> {
+        let threads = if queries.len() * self.len() >= 1 << 18 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        dsml_core::parallel::par_map(queries, threads, |q| self.search(q, k))
     }
 }
 
@@ -419,5 +595,38 @@ mod tests {
         assert!(p.contains("[n]") && p.contains("<source id=\"1\" ref=\"rust\">"));
         let ch = chunk_text(&"w ".repeat(25), 10, 2);
         assert_eq!(ch.len(), 3);
+    }
+
+    #[test]
+    fn ivf_index_finds_most_neighbours_and_all_when_probing_everything() {
+        let mut rng = dsml_core::Rng::new(6);
+        let topics: Vec<Vec<f64>> = (0..40)
+            .map(|_| (0..32).map(|_| rng.normal()).collect())
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..4000)
+            .map(|i| {
+                let t = &topics[i % 40];
+                t.iter().map(|v| (v + 0.5 * rng.normal()) as f32).collect()
+            })
+            .collect();
+        let queries = vecs[..50].to_vec();
+        let exact = top_k(&vecs, &queries, 10);
+        let mut index = IvfIndex::build(&vecs, 0, 3).unwrap();
+        assert_eq!((index.len(), index.n_lists()), (4000, 63));
+        let recall = |index: &IvfIndex| {
+            let found = index.search_batch(&queries, 10);
+            let hits = found.iter().zip(&exact).map(|(f, e)| {
+                let e: Vec<usize> = e.iter().map(|p| p.0).collect();
+                f.iter().filter(|p| e.contains(&p.0)).count()
+            });
+            hits.sum::<usize>() as f64 / 500.0
+        };
+        assert!(recall(&index) > 0.9, "{}", recall(&index));
+        index.n_probe = index.n_lists();
+        assert!(recall(&index) > 0.999);
+        assert!(IvfIndex::build(&[], 0, 1).is_err());
+        assert!(IvfIndex::build(&[vec![1.0], vec![1.0, 2.0]], 0, 1).is_err());
+        let zero = IvfIndex::build(&[vec![0.0, 0.0], vec![1.0, 0.0]], 0, 1).unwrap();
+        assert_eq!(zero.search(&[1.0, 0.0], 5)[0].0, 1);
     }
 }

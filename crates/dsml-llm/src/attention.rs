@@ -10,6 +10,10 @@
 //! This is a CPU implementation of the algorithm. It does not include the GPU-specific
 //! parts of FlashAttention (shared-memory tiling and kernel fusion).
 
+use dsml_core::matrix::{sgemm_view, View};
+use dsml_core::simd::vectorize;
+use dsml_core::vmath::{self, dot_f32, sum_slice};
+
 /// Default number of key positions per tile.
 pub const DEFAULT_BLOCK: usize = 64;
 
@@ -48,47 +52,79 @@ pub fn tiled_attention_head(
         offset: off,
         dim: dh,
     } = lay;
+    /// Queries handled together, so that scores and results are matrix products.
+    const ROWS: usize = 16;
     let block = block.max(1);
     let scale = 1.0 / (dh as f32).sqrt();
-    let mut acc = vec![0.0f32; dh];
-    let mut s = vec![0.0f32; block];
-    for r in 0..nq {
-        let qv = &q[r * rs + off..r * rs + off + dh];
-        let visible = if causal {
-            (q_start + r + 1).min(nk)
-        } else {
-            nk
+    let mut acc = vec![0.0f32; ROWS * dh];
+    let mut scores = vec![0.0f32; ROWS * block];
+    if dh == 0 {
+        return;
+    }
+    for r0 in (0..nq).step_by(ROWS) {
+        let rows = ROWS.min(nq - r0);
+        let visible = |r: usize| match causal {
+            true => (q_start + r0 + r + 1).min(nk),
+            false => nk,
         };
-        let (mut m, mut l) = (f32::NEG_INFINITY, 0.0f32);
-        acc.iter_mut().for_each(|a| *a = 0.0);
-        let mut j0 = 0;
-        while j0 < visible {
-            let j1 = (j0 + block).min(visible);
-            let mut bm = f32::NEG_INFINITY;
-            for (t, j) in (j0..j1).enumerate() {
-                let kv = &k[j * rs + off..j * rs + off + dh];
-                let d = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
-                s[t] = d;
-                bm = bm.max(d);
+        let (mut m, mut l) = ([f32::NEG_INFINITY; ROWS], [0.0f32; ROWS]);
+        acc.fill(0.0);
+        // the last query of the group sees the most keys
+        for j0 in (0..visible(rows - 1)).step_by(block) {
+            let len = block.min(visible(rows - 1) - j0);
+            let (kb, vb) = (&k[j0 * rs + off..], &v[j0 * rs + off..]);
+            let s = &mut scores[..rows * len];
+            if rows < 4 {
+                // decoding one token at a time: not worth packing the keys
+                vectorize(|| {
+                    for (r, s) in s.chunks_mut(len).enumerate() {
+                        let qv = &q[(r0 + r) * rs + off..][..dh];
+                        for (j, s) in s.iter_mut().enumerate() {
+                            *s = dot_f32(qv, &kb[j * rs..j * rs + dh]);
+                        }
+                    }
+                });
+            } else {
+                s.fill(0.0);
+                let qv = View::rows(&q[r0 * rs + off..], rs);
+                sgemm_view(qv, View::transposed(kb, rs), s, len, (rows, dh, len));
             }
-            let m_new = m.max(bm);
-            let corr = (m - m_new).exp(); // 0 on the first block (m = −∞)
-            l *= corr;
-            acc.iter_mut().for_each(|a| *a *= corr);
-            for (t, j) in (j0..j1).enumerate() {
-                let p = (s[t] - m_new).exp();
-                l += p;
-                let vv = &v[j * rs + off..j * rs + off + dh];
-                acc.iter_mut().zip(vv).for_each(|(a, b)| *a += p * b);
+            vectorize(|| {
+                for (r, s) in s.chunks_mut(len).enumerate() {
+                    let (seen, hidden) = s.split_at_mut(visible(r).saturating_sub(j0).min(len));
+                    hidden.fill(0.0);
+                    if seen.is_empty() {
+                        continue;
+                    }
+                    seen.iter_mut().for_each(|v| *v *= scale);
+                    let m_new = seen.iter().fold(m[r], |a, v| a.max(*v));
+                    let corr = vmath::exp(m[r] - m_new); // 0 on the first block (m = −∞)
+                    let acc = &mut acc[r * dh..(r + 1) * dh];
+                    acc.iter_mut().for_each(|a| *a *= corr);
+                    seen.iter_mut().for_each(|v| *v = vmath::exp(*v - m_new));
+                    l[r] = l[r] * corr + sum_slice(seen);
+                    m[r] = m_new;
+                    if rows < 4 {
+                        for (j, w) in seen.iter().enumerate() {
+                            let vv = &vb[j * rs..j * rs + dh];
+                            acc.iter_mut().zip(vv).for_each(|(a, b)| *a += w * b);
+                        }
+                    }
+                }
+            });
+            if rows >= 4 {
+                let s = View::rows(s, len);
+                sgemm_view(s, View::rows(vb, rs), &mut acc, dh, (rows, len, dh));
             }
-            m = m_new;
-            j0 = j1;
         }
-        let o = &mut out[r * rs + off..r * rs + off + dh];
-        if l > 0.0 {
-            o.iter_mut().zip(&acc).for_each(|(a, b)| *a = b / l);
-        } else {
-            o.iter_mut().for_each(|a| *a = 0.0);
+        for r in 0..rows {
+            let o = &mut out[(r0 + r) * rs + off..][..dh];
+            if l[r] > 0.0 {
+                let acc = &acc[r * dh..(r + 1) * dh];
+                o.iter_mut().zip(acc).for_each(|(a, b)| *a = b / l[r]);
+            } else {
+                o.fill(0.0);
+            }
         }
     }
 }

@@ -1,7 +1,8 @@
-//! Fast Fourier transform: iterative radix-2 Cooley–Tukey for powers of two and
+//! Fast Fourier transform: radix-4 passes for powers of two and
 //! Bluestein's chirp-z algorithm for arbitrary lengths. Plus convolution and
 //! power spectra (signal processing).
 
+use dsml_core::fft::{Fft, RealFft};
 use std::f64::consts::PI;
 use std::ops::{Add, Mul, Sub};
 
@@ -74,34 +75,16 @@ impl Mul for Complex {
 }
 
 fn fft_pow2(buf: &mut [Complex], inverse: bool) {
-    let n = buf.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
+    let mut re: Vec<f64> = buf.iter().map(|c| c.re).collect();
+    let mut im: Vec<f64> = buf.iter().map(|c| c.im).collect();
+    let fft = Fft::new(buf.len());
+    if inverse {
+        fft.forward(&mut im, &mut re);
+    } else {
+        fft.forward(&mut re, &mut im);
     }
-    let mut len = 2;
-    while len <= n {
-        let ang = 2.0 * PI / len as f64 * if inverse { 1.0 } else { -1.0 };
-        let wlen = Complex::from_polar(1.0, ang);
-        for start in (0..n).step_by(len) {
-            let mut w = Complex::new(1.0, 0.0);
-            for k in 0..len / 2 {
-                let u = buf[start + k];
-                let v = buf[start + k + len / 2] * w;
-                buf[start + k] = u + v;
-                buf[start + k + len / 2] = u - v;
-                w = w * wlen;
-            }
-        }
-        len <<= 1;
+    for ((c, re), im) in buf.iter_mut().zip(re).zip(im) {
+        *c = Complex { re, im };
     }
 }
 
@@ -165,6 +148,17 @@ pub fn ifft(x: &[Complex]) -> Vec<Complex> {
 
 /// FFT of a real signal (full spectrum).
 pub fn rfft(x: &[f64]) -> Vec<Complex> {
+    let n = x.len();
+    if n >= 2 && n.is_power_of_two() {
+        let half = n / 2 + 1;
+        let (mut re, mut im) = (vec![0.0; half], vec![0.0; half]);
+        RealFft::new(n).forward(|i| x[i], &mut re, &mut im, &mut vec![0.0; n]);
+        let mut out = Vec::with_capacity(n);
+        out.extend(re.iter().zip(&im).map(|(&re, &im)| Complex { re, im }));
+        // the other half mirrors the first
+        out.extend((1..n / 2).rev().map(|k| Complex::new(re[k], -im[k])));
+        return out;
+    }
     fft(&x.iter().map(|&v| Complex::new(v, 0.0)).collect::<Vec<_>>())
 }
 

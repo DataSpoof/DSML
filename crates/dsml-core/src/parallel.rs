@@ -30,9 +30,9 @@ pub fn default_threads() -> usize {
     if o > 0 {
         return o;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    // asked for once: on Linux the answer means reading several files
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 /// Globally cap DSML's thread count (0 = automatic).
@@ -59,42 +59,98 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 /// Jobs own their data (`'static`), so callers share inputs through `Arc` and get results
 /// back by value, all in safe Rust.
 struct StaticPool {
-    tx: std::sync::Mutex<std::sync::mpsc::Sender<Job>>,
-    threads: usize,
+    queue: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    /// Length of `queue`, readable without the lock.
+    queued: std::sync::atomic::AtomicUsize,
+    ready: std::sync::Condvar,
+}
+
+/// How long an idle worker, or a caller waiting for its last results, keeps looking for work
+/// before it goes to sleep. Waking a sleeping thread takes the system longer than many of the
+/// matrix products of one training step.
+const POOL_SPIN: std::time::Duration = std::time::Duration::from_micros(60);
+
+/// Call `ready` until it returns a value or [`POOL_SPIN`] has passed.
+fn spin_for<T>(mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = std::time::Instant::now();
+    loop {
+        for _ in 0..16 {
+            if let Some(v) = ready() {
+                return Some(v);
+            }
+            std::hint::spin_loop();
+        }
+        if start.elapsed() > POOL_SPIN {
+            return None;
+        }
+    }
+}
+
+impl StaticPool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<Job>> {
+        // a poisoned lock is harmless: no job runs while it is held
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn count(&self, q: &std::collections::VecDeque<Job>) {
+        self.queued
+            .store(q.len(), std::sync::atomic::Ordering::Release);
+    }
+    fn push(&self, jobs: impl Iterator<Item = Job>) {
+        let mut q = self.lock();
+        q.extend(jobs);
+        self.count(&q);
+        drop(q);
+        self.ready.notify_all();
+    }
+    fn try_pop(&self) -> Option<Job> {
+        if self.queued.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut q = self.lock();
+        let job = q.pop_front();
+        self.count(&q);
+        job
+    }
+    fn work(&self) {
+        mark_worker();
+        loop {
+            if let Some(job) = spin_for(|| self.try_pop()) {
+                job();
+                continue;
+            }
+            let mut q = self.lock();
+            while q.is_empty() {
+                q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
 }
 
 fn static_pool() -> &'static StaticPool {
     static POOL: std::sync::OnceLock<StaticPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = default_threads().max(1);
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        for i in 0..threads {
-            let rx = std::sync::Arc::clone(&rx);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let pool = POOL.get_or_init(|| StaticPool {
+        queue: Default::default(),
+        queued: Default::default(),
+        ready: std::sync::Condvar::new(),
+    });
+    // the calling thread works too, so one thread fewer; if the system refuses to start
+    // threads, the callers do all the work themselves
+    STARTED.call_once(|| {
+        for i in 1..default_threads() {
             let spawned = std::thread::Builder::new()
                 .name(format!("dsml-pool-{i}"))
-                .spawn(move || {
-                    mark_worker();
-                    loop {
-                        let job = match rx.lock() {
-                            Ok(r) => r.recv(),
-                            Err(_) => return,
-                        };
-                        match job {
-                            Ok(job) => job(),
-                            Err(_) => return, // sender gone: process is exiting
-                        }
-                    }
-                });
+                .spawn(static_pool_worker);
             if spawned.is_err() {
                 break;
             }
         }
-        StaticPool {
-            tx: std::sync::Mutex::new(tx),
-            threads,
-        }
-    })
+    });
+    pool
+}
+
+fn static_pool_worker() {
+    static_pool().work()
 }
 
 /// Run `f` on every item on the process-wide worker pool and return the results in input
@@ -111,34 +167,30 @@ where
         return items.into_iter().map(f).collect();
     }
     let pool = static_pool();
-    if pool.threads <= 1 {
-        return items.into_iter().map(f).collect();
-    }
     let n = items.len();
     let f = std::sync::Arc::new(f);
     let (rtx, rrx) = std::sync::mpsc::channel();
-    {
-        let tx = match pool.tx.lock() {
-            Ok(t) => t,
-            Err(_) => {
-                return items.into_iter().map(|x| f(x)).collect();
-            }
-        };
-        for (i, item) in items.into_iter().enumerate() {
-            let (f, rtx) = (std::sync::Arc::clone(&f), rtx.clone());
-            let job: Job = Box::new(move || {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)));
-                let _ = rtx.send((i, r));
-            });
-            if tx.send(job).is_err() {
-                panic!("DSML worker pool is gone");
-            }
-        }
-    }
+    pool.push(items.into_iter().enumerate().map(|(i, item)| {
+        let (f, rtx) = (std::sync::Arc::clone(&f), rtx.clone());
+        let job: Job = Box::new(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)));
+            // released before the result is sent, so the caller can reuse what `f` shares
+            drop(f);
+            let _ = rtx.send((i, r));
+        });
+        job
+    }));
     drop(rtx);
+    // help until the queue is empty, then wait for the jobs still running
+    IN_WORKER.with(|w| w.set(true));
+    while let Some(job) = pool.try_pop() {
+        job();
+    }
+    IN_WORKER.with(|w| w.set(false));
     let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
     for _ in 0..n {
-        let (i, r) = rrx.recv().expect("DSML pool worker vanished");
+        let (i, r) = spin_for(|| rrx.try_recv().ok())
+            .unwrap_or_else(|| rrx.recv().expect("DSML pool worker vanished"));
         match r {
             Ok(v) => out[i] = Some(v),
             Err(p) => std::panic::resume_unwind(p),
@@ -230,6 +282,39 @@ where
                 mark_worker();
                 for (j, c) in block.chunks_mut(chunk_len).enumerate() {
                     f(t * per_thread + j, c);
+                }
+            });
+        }
+    });
+}
+
+/// Like [`par_chunks_mut`], but idle threads take the next chunk, for chunks that need different
+/// amounts of work. Which thread runs a chunk never changes the result.
+pub fn par_chunks_mut_dynamic<T, F>(data: &mut [T], chunk_len: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let chunk_len = chunk_len.max(1);
+    let threads = default_threads().min(data.len().div_ceil(chunk_len));
+    if threads <= 1 || in_worker() {
+        for (i, c) in data.chunks_mut(chunk_len).enumerate() {
+            f(i, c);
+        }
+        return;
+    }
+    let queue = std::sync::Mutex::new(data.chunks_mut(chunk_len).enumerate());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                mark_worker();
+                loop {
+                    // bound to a name first, so that the lock is free while `f` runs
+                    let next = queue.lock().expect("no panic holds this lock").next();
+                    match next {
+                        Some((i, c)) => f(i, c),
+                        None => return,
+                    }
                 }
             });
         }

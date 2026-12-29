@@ -4,7 +4,7 @@
 use crate::init;
 use crate::params::{Bound, ParamId, ParamStore};
 use dsml_core::Rng;
-use dsml_tensor::{Tensor, Var};
+use dsml_tensor::{Activation, Tensor, Var};
 
 /// y = x W + b, with W stored as `[in, out]`.
 #[derive(Clone, Debug, dsml_derive::State)]
@@ -40,12 +40,17 @@ impl Linear {
             out_features: o,
         }
     }
+    /// [`Linear::forward`] followed by [`activate`].
+    pub fn forward_activated<'t>(&self, p: &Bound<'t>, x: Var<'t>, name: &str) -> Var<'t> {
+        let act = match name {
+            "relu" => Activation::Relu,
+            "gelu" => Activation::Gelu,
+            _ => return activate(self.forward(p, x), name),
+        };
+        x.dense(p.v(self.w), self.b.map(|b| p.v(b)), act)
+    }
     pub fn forward<'t>(&self, p: &Bound<'t>, x: Var<'t>) -> Var<'t> {
-        let y = x.matmul(p.v(self.w));
-        match self.b {
-            Some(b) => y.add(p.v(b)),
-            None => y,
-        }
+        x.linear(p.v(self.w), self.b.map(|b| p.v(b)))
     }
 }
 
@@ -86,9 +91,7 @@ impl LayerNorm {
         }
     }
     pub fn forward<'t>(&self, p: &Bound<'t>, x: Var<'t>) -> Var<'t> {
-        x.layer_norm(self.eps)
-            .mul(p.v(self.gamma))
-            .add(p.v(self.beta))
+        x.layer_norm_affine(p.v(self.gamma), p.v(self.beta), self.eps)
     }
 }
 
@@ -172,8 +175,7 @@ impl Conv2d {
         }
     }
     pub fn forward<'t>(&self, p: &Bound<'t>, x: Var<'t>) -> Var<'t> {
-        let y = x.conv2d(p.v(self.w), self.stride, self.padding);
-        y.add(p.v(self.b).reshape(&[1, self.out_channels, 1, 1]))
+        x.conv2d_bias(p.v(self.w), Some(p.v(self.b)), self.stride, self.padding)
     }
 }
 
@@ -220,9 +222,10 @@ impl Mlp {
     pub fn forward<'t>(&self, p: &Bound<'t>, mut x: Var<'t>, mut rng: Option<&mut Rng>) -> Var<'t> {
         let n = self.layers.len();
         for (i, l) in self.layers.iter().enumerate() {
-            x = l.forward(p, x);
-            if i + 1 < n {
-                x = activate(x, &self.activation);
+            if i + 1 == n {
+                x = l.forward(p, x);
+            } else {
+                x = l.forward_activated(p, x, &self.activation);
                 if let Some(r) = rng.as_deref_mut() {
                     x = x.dropout(self.dropout, r);
                 }
@@ -268,27 +271,10 @@ impl Lstm {
     }
     /// Returns (all hidden states `[B, T, H]`, last hidden `[B, H]`).
     pub fn forward<'t>(&self, p: &Bound<'t>, x: Var<'t>) -> (Var<'t>, Var<'t>) {
-        let s = x.shape();
-        let (bsz, t, inp) = (s[0], s[1], s[2]);
-        let h0 = x.tape().constant(Tensor::zeros(&[bsz, self.hidden]));
-        let (mut h, mut c) = (h0, h0);
-        let mut outs = vec![];
-        let hd = self.hidden;
-        for step in 0..t {
-            let xt = x.narrow(1, step, 1).reshape(&[bsz, inp]);
-            let g = xt
-                .matmul(p.v(self.wi))
-                .add(h.matmul(p.v(self.wh)))
-                .add(p.v(self.b));
-            let i = g.narrow(1, 0, hd).sigmoid();
-            let f = g.narrow(1, hd, hd).sigmoid();
-            let gg = g.narrow(1, 2 * hd, hd).tanh();
-            let o = g.narrow(1, 3 * hd, hd).sigmoid();
-            c = f.mul(c).add(i.mul(gg));
-            h = o.mul(c.tanh());
-            outs.push(h.reshape(&[bsz, 1, hd]));
-        }
-        (Var::cat(&outs, 1), h)
+        let all = x.lstm(p.v(self.wi), p.v(self.wh), p.v(self.b));
+        let (b, t) = (all.shape()[0], all.shape()[1]);
+        let last = all.narrow(1, t - 1, 1).reshape(&[b, self.hidden]);
+        (all, last)
     }
 }
 
@@ -324,26 +310,10 @@ impl Gru {
         }
     }
     pub fn forward<'t>(&self, p: &Bound<'t>, x: Var<'t>) -> (Var<'t>, Var<'t>) {
-        let s = x.shape();
-        let (bsz, t, inp) = (s[0], s[1], s[2]);
-        let hd = self.hidden;
-        let mut h = x.tape().constant(Tensor::zeros(&[bsz, hd]));
-        let mut outs = vec![];
-        for step in 0..t {
-            let xt = x.narrow(1, step, 1).reshape(&[bsz, inp]);
-            let gi = xt.matmul(p.v(self.wi)).add(p.v(self.bi));
-            let gh = h.matmul(p.v(self.wh)).add(p.v(self.bh));
-            let r = gi.narrow(1, 0, hd).add(gh.narrow(1, 0, hd)).sigmoid();
-            let z = gi.narrow(1, hd, hd).add(gh.narrow(1, hd, hd)).sigmoid();
-            let n = gi
-                .narrow(1, 2 * hd, hd)
-                .add(r.mul(gh.narrow(1, 2 * hd, hd)))
-                .tanh();
-            // h = (1 - z) * n + z * h
-            h = n.sub(z.mul(n)).add(z.mul(h));
-            outs.push(h.reshape(&[bsz, 1, hd]));
-        }
-        (Var::cat(&outs, 1), h)
+        let all = x.gru(p.v(self.wi), p.v(self.wh), p.v(self.bi), p.v(self.bh));
+        let (b, t) = (all.shape()[0], all.shape()[1]);
+        let last = all.narrow(1, t - 1, 1).reshape(&[b, self.hidden]);
+        (all, last)
     }
 }
 
@@ -392,11 +362,6 @@ impl MultiHeadAttention {
             dim,
         }
     }
-    fn split<'t>(&self, x: Var<'t>) -> Var<'t> {
-        let s = x.shape();
-        x.reshape(&[s[0], s[1], self.heads, self.dim / self.heads])
-            .permute(&[0, 2, 1, 3])
-    }
     /// `x` queries `[B, Tq, D]`, `ctx` keys/values `[B, Tk, D]`; `mask` is added to scores `[Tq, Tk]`.
     pub fn forward<'t>(
         &self,
@@ -405,21 +370,9 @@ impl MultiHeadAttention {
         ctx: Var<'t>,
         mask: Option<&Tensor>,
     ) -> Var<'t> {
-        let s = x.shape();
-        let (b, tq) = (s[0], s[1]);
-        let dh = self.dim / self.heads;
-        let q = self.split(self.q.forward(p, x));
-        let k = self.split(self.k.forward(p, ctx));
-        let v = self.split(self.v.forward(p, ctx));
-        let mut scores = q.matmul(k.t()).mul_scalar(1.0 / (dh as f32).sqrt());
-        if let Some(m) = mask {
-            scores = scores.add(x.tape().constant(m.clone()));
-        }
-        let att = scores.softmax();
-        let out = att
-            .matmul(v)
-            .permute(&[0, 2, 1, 3])
-            .reshape(&[b, tq, self.dim]);
+        let q = self.q.forward(p, x);
+        let (k, v) = (self.k.forward(p, ctx), self.v.forward(p, ctx));
+        let out = q.attention(k, v, self.heads, mask);
         self.o.forward(p, out)
     }
 }
@@ -466,7 +419,9 @@ impl TransformerBlock {
         }
         let x = x.add(a);
         let h = self.ln2.forward(p, x);
-        let mut f = self.ff2.forward(p, self.ff1.forward(p, h).gelu());
+        let mut f = self
+            .ff2
+            .forward(p, self.ff1.forward_activated(p, h, "gelu"));
         if let Some(r) = rng {
             f = f.dropout(self.dropout, r);
         }

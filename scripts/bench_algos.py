@@ -143,6 +143,9 @@ SPECS = [
      lambda: __import__("sklearn.decomposition").decomposition.FactorAnalysis(n_components=10, random_state=0)),
     ("TSNE", "tsne", "clf", 3_000, {"learning_rate": 200.0}, "none",
      lambda: __import__("sklearn.manifold").manifold.TSNE(learning_rate=200.0, init="random", random_state=0)),
+    ("TSNE Barnes-Hut", "tsne", "clf", 20_000, {"learning_rate": 200.0, "barnes_hut": 1}, "none",
+     lambda: __import__("sklearn.manifold").manifold.TSNE(learning_rate=200.0, init="random", random_state=0,
+                                                          n_jobs=-1)),
     # ---- clustering (5 Gaussian blobs in 10 dimensions plus 3% uniform outliers)
     ("DBSCAN", "cluster", "blobs", 20_000, {"eps": 3.0, "min_samples": 5}, "none",
      lambda: __import__("sklearn.cluster").cluster.DBSCAN(eps=3.0, min_samples=5, n_jobs=-1)),

@@ -418,64 +418,80 @@ impl Estimator for LogisticRegression {
                 }
                 (ptr, idx, val)
             });
-        let obj = |w: &[f64]| -> (f64, Vec<f64>) {
-            // loss and gradient per row block in parallel, summed in block order
-            let parts = dsml_core::parallel::par_range(blocks, threads, |b| {
-                let mut loss = 0.0;
-                let mut grad = vec![0.0; k * p];
-                let mut z = vec![0.0; k];
-                for i in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
-                    let nz = csr.as_ref().map(|(ptr, idx, val)| {
-                        (&idx[ptr[i]..ptr[i + 1]], &val[ptr[i]..ptr[i + 1]])
-                    });
-                    let xi = x.row(i);
-                    for c in 0..k {
-                        let row = &w[c * p..(c + 1) * p];
-                        let lin = match nz {
-                            Some((ix, vs)) => {
-                                ix.iter().zip(vs).map(|(&j, v)| row[j as usize] * v).sum()
-                            }
-                            None => dot(&row[..d], xi),
-                        };
-                        z[c] = lin + if fit_b { row[d] } else { 0.0 };
-                    }
-                    let lse = dsml_numerical::special::logsumexp(&z);
-                    loss += sw[i] * (lse - z[enc[i]]);
-                    for c in 0..k {
-                        let g = sw[i] * ((z[c] - lse).exp() - if enc[i] == c { 1.0 } else { 0.0 });
-                        let gr = &mut grad[c * p..(c + 1) * p];
-                        match nz {
-                            Some((ix, vs)) => ix
-                                .iter()
-                                .zip(vs)
-                                .for_each(|(&j, v)| gr[j as usize] += g * v),
-                            None => dsml_core::simd::axpy(g, xi, &mut gr[..d]),
-                        }
-                        if fit_b {
-                            gr[d] += g;
-                        }
-                    }
-                }
-                (loss, grad)
-            });
+        // loss and gradient of one row block. With two classes the rows of `w` stay exactly
+        // opposite to each other (they start at zero and their gradients are opposite), so
+        // one of them is enough.
+        let work = |(w, mirrored, b): (std::sync::Arc<Vec<f64>>, bool, usize)| {
+            let first = usize::from(mirrored);
             let mut loss = 0.0;
             let mut grad = vec![0.0; k * p];
-            for (l, g) in parts {
-                loss += l;
-                grad.iter_mut().zip(&g).for_each(|(a, b)| *a += b);
-            }
-            loss /= swsum;
-            grad.iter_mut().for_each(|g| *g /= swsum);
-            for c in 0..k {
-                for j in 0..d {
-                    let wv = w[c * p + j];
-                    loss += 0.5 * reg * wv * wv;
-                    grad[c * p + j] += reg * wv;
+            let mut z = vec![0.0; k];
+            for i in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
+                let nz = csr
+                    .as_ref()
+                    .map(|(ptr, idx, val)| (&idx[ptr[i]..ptr[i + 1]], &val[ptr[i]..ptr[i + 1]]));
+                let xi = x.row(i);
+                for c in first..k {
+                    let row = &w[c * p..(c + 1) * p];
+                    let lin = match nz {
+                        Some((ix, vs)) => {
+                            ix.iter().zip(vs).map(|(&j, v)| row[j as usize] * v).sum()
+                        }
+                        None => dot(&row[..d], xi),
+                    };
+                    z[c] = lin + if fit_b { row[d] } else { 0.0 };
                 }
+                if mirrored {
+                    z[0] = -z[1];
+                }
+                let lse = dsml_numerical::special::logsumexp(&z);
+                loss += sw[i] * (lse - z[enc[i]]);
+                for c in first..k {
+                    let g = sw[i] * ((z[c] - lse).exp() - if enc[i] == c { 1.0 } else { 0.0 });
+                    let gr = &mut grad[c * p..(c + 1) * p];
+                    match nz {
+                        Some((ix, vs)) => ix
+                            .iter()
+                            .zip(vs)
+                            .for_each(|(&j, v)| gr[j as usize] += g * v),
+                        None => dsml_core::simd::axpy(g, xi, &mut gr[..d]),
+                    }
+                    if fit_b {
+                        gr[d] += g;
+                    }
+                }
+            }
+            if mirrored {
+                let (zero, one) = grad.split_at_mut(p);
+                zero.iter_mut().zip(one).for_each(|(a, b)| *a = -*b);
             }
             (loss, grad)
         };
-        let res = lbfgs(obj, &vec![0.0; k * p], 10, self.tol, self.max_iter);
+        let res = dsml_core::parallel::scoped_pool(threads, work, |pool| {
+            let obj = |w: &[f64]| -> (f64, Vec<f64>) {
+                let mirrored = k == 2 && w[..p].iter().zip(&w[p..]).all(|(a, b)| *a == -b);
+                let shared = std::sync::Arc::new(w.to_vec());
+                // summed in block order
+                let parts = pool.run((0..blocks).map(|b| (shared.clone(), mirrored, b)).collect());
+                let mut loss = 0.0;
+                let mut grad = vec![0.0; k * p];
+                for (l, g) in parts {
+                    loss += l;
+                    grad.iter_mut().zip(&g).for_each(|(a, b)| *a += b);
+                }
+                loss /= swsum;
+                grad.iter_mut().for_each(|g| *g /= swsum);
+                for c in 0..k {
+                    for j in 0..d {
+                        let wv = w[c * p + j];
+                        loss += 0.5 * reg * wv * wv;
+                        grad[c * p + j] += reg * wv;
+                    }
+                }
+                (loss, grad)
+            };
+            lbfgs(obj, &vec![0.0; k * p], 10, self.tol, self.max_iter)
+        });
         let wm = Matrix::from_vec(k, p, res.x)?;
         self.coef_ = Matrix::from_fn(k, d, |c, j| wm.get(c, j));
         self.intercept_ = (0..k).map(|c| wm.get(c, d)).collect();
@@ -1002,39 +1018,92 @@ impl Estimator for HuberRegressor {
     }
     fn fit(&mut self, x: &Matrix, y: &[f64]) -> Result<()> {
         prepare_regression(x, y)?;
-        let (mut c, mut b) = weighted_least_squares(x, y, None, self.alpha.max(1e-10), true)?;
+        use crate::common::{solve_normal_equations, sum_vectors, threads_for, transposed, BLOCK};
+        let l2 = self.alpha.max(1e-10);
+        let (mut c, mut b) = weighted_least_squares(x, y, None, l2, true)?;
         let mut scale = 1.0;
-        for _ in 0..self.max_iter {
-            let r: Vec<f64> = linear_predict(x, &c, b)
-                .iter()
-                .zip(y)
-                .map(|(p, t)| t - p)
-                .collect();
-            let abs: Vec<f64> = r.iter().map(|v| v.abs()).collect();
-            scale = (dsml_numerical::stats::median(&abs) / 0.6745).max(1e-12);
-            let w: Vec<f64> = r
-                .iter()
-                .map(|ri| {
-                    let z = (ri / scale).abs();
-                    if z <= self.epsilon {
-                        1.0
-                    } else {
-                        self.epsilon / z
-                    }
-                })
-                .collect();
-            let (nc, nb) = weighted_least_squares(x, y, Some(&w), self.alpha.max(1e-10), true)?;
-            let delta = nc
-                .iter()
-                .zip(&c)
-                .map(|(a, b)| (a - b).abs())
-                .fold((nb - b).abs(), f64::max);
-            c = nc;
-            b = nb;
-            if delta < 1e-8 {
-                break;
-            }
+        let ((n, d), epsilon) = (x.shape(), self.epsilon);
+        let p = d + 2;
+        // Iteratively reweighted least squares. The data is centred once, on the plain means,
+        // and a column of ones accounts for the weighted means.
+        let xm = x.col_means();
+        let ym = y.iter().sum::<f64>() / n as f64;
+        /// One block of rows of a step.
+        enum Task {
+            /// Residuals for these coefficients.
+            Residuals(std::sync::Arc<(Vec<f64>, f64)>, usize),
+            /// Σ w z zᵀ with z = (x, y, 1) for the weights of the block.
+            Gram(Vec<f64>, usize),
         }
+        let work = |task: Task| match task {
+            Task::Residuals(model, start) => {
+                let rows = start..(start + BLOCK).min(n);
+                rows.map(|i| y[i] - (dot(x.row(i), &model.0) + model.1))
+                    .collect()
+            }
+            Task::Gram(w, start) => {
+                let m = w.len();
+                let mut z = vec![1.0; m * p];
+                for (i, z) in z.chunks_exact_mut(p).enumerate() {
+                    for ((o, v), mean) in z.iter_mut().zip(x.row(start + i)).zip(&xm) {
+                        *o = v - mean;
+                    }
+                    z[d] = y[start + i] - ym;
+                }
+                let mut weighted = transposed(&z, p);
+                for row in weighted.chunks_exact_mut(m) {
+                    row.iter_mut().zip(&w).for_each(|(v, w)| *v *= w);
+                }
+                let mut sums = vec![0.0; p * p];
+                dsml_core::matrix::PackedB::new(&z, p, m, p)
+                    .add_product(&weighted, m, p, p, &mut sums, p);
+                sums
+            }
+        };
+        dsml_core::parallel::scoped_pool(threads_for(n * p * p), work, |pool| -> Result<()> {
+            for _ in 0..self.max_iter {
+                let model = std::sync::Arc::new((c.clone(), b));
+                let starts = || (0..n).step_by(BLOCK);
+                let tasks = starts().map(|s| Task::Residuals(model.clone(), s));
+                let residuals: Vec<Vec<f64>> = pool.run(tasks.collect());
+                let abs: Vec<f64> = residuals.iter().flatten().map(|v| v.abs()).collect();
+                scale = (dsml_numerical::stats::median(&abs) / 0.6745).max(1e-12);
+                let tasks = starts().zip(abs.chunks(BLOCK)).map(|(start, r)| {
+                    let w = r.iter().map(|r| {
+                        let z = r / scale;
+                        if z <= epsilon {
+                            1.0
+                        } else {
+                            epsilon / z
+                        }
+                    });
+                    Task::Gram(w.collect(), start)
+                });
+                let g = sum_vectors(pool.run(tasks.collect()), p * p);
+                let sw = g[p * p - 1];
+                let mean = |j: usize| g[j * p + d + 1] / sw;
+                let centred = |j: usize, k: usize| {
+                    g[j.min(k) * p + j.max(k)] - g[j * p + d + 1] * g[k * p + d + 1] / sw
+                };
+                let gram =
+                    Matrix::from_fn(d, d, |j, k| centred(j, k) + if j == k { l2 } else { 0.0 });
+                let rhs: Vec<f64> = (0..d).map(|j| centred(j, d)).collect();
+                let nc = solve_normal_equations(&gram, &rhs)?;
+                let shift: f64 = (0..d).map(|j| nc[j] * (xm[j] + mean(j))).sum();
+                let nb = ym + mean(d) - shift;
+                let delta = nc
+                    .iter()
+                    .zip(&c)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold((nb - b).abs(), f64::max);
+                c = nc;
+                b = nb;
+                if delta < 1e-8 {
+                    break;
+                }
+            }
+            Ok(())
+        })?;
         self.coef_ = c;
         self.intercept_ = b;
         self.scale_ = scale;

@@ -1,7 +1,6 @@
-//! GPU training: a multi-layer perceptron trained with mini-batch Adam, where every matrix
-//! multiply of the forward and backward pass (`X·W`, `dZ·Wᵀ`, `Xᵀ·dZ`) runs on the
-//! [`Device`] — the GPU when one is available, DSML's CPU kernels otherwise. Element-wise work
-//! (activations, bias, optimiser update) stays on the CPU, where it is memory-bound anyway.
+//! GPU training: a multi-layer perceptron trained with mini-batch Adam. On a GPU the data, weights
+//! and optimiser state stay in its memory, and the whole step (forward, backward and update) runs
+//! there; only the losses come back after every epoch. Without one, DSML's CPU kernels are used.
 //!
 //! ```no_run
 //! use dsml_gpu::{train::{GpuMlp, MlpConfig, Task}, Device};
@@ -12,7 +11,8 @@
 //! let classes = net.predict(&dev, &x).unwrap();
 //! ```
 
-use crate::{Device, Unary};
+use crate::resident::{forward, Kernels, Problem, Trainer};
+use crate::{Device, Gpu, Unary};
 use dsml_core::{DsmlError, Matrix, Result, Rng};
 use dsml_tensor::Tensor;
 
@@ -84,6 +84,16 @@ fn add_bias(z: &mut Tensor, b: &[f32]) {
             *v += bb;
         }
     }
+}
+
+fn mean_loss(total: f64, n: usize) -> Result<f32> {
+    let loss = (total / n as f64) as f32;
+    if loss.is_finite() {
+        return Ok(loss);
+    }
+    Err(DsmlError::numerical(
+        "training diverged (non-finite loss); lower the learning rate",
+    ))
 }
 
 impl GpuMlp {
@@ -216,6 +226,19 @@ impl GpuMlp {
         let mut order: Vec<usize> = (0..n).collect();
         let mut losses = vec![];
         let bs = cfg.batch_size.clamp(1, n);
+        if let Device::Gpu(gpu) = dev {
+            let mut sizes = vec![d];
+            sizes.extend(&cfg.hidden);
+            sizes.push(k);
+            if sizes.iter().all(|&s| s > 0) && Trainer::supports(gpu, &sizes, n, bs) {
+                let epoch_loss = self.fit_resident(gpu, &xs.data, y, &sizes, bs, &mut rng)?;
+                return Ok(TrainReport {
+                    device: dev.name(),
+                    epoch_loss,
+                    seconds: start.elapsed().as_secs_f64(),
+                });
+            }
+        }
         for _ in 0..cfg.epochs {
             for i in (1..n).rev() {
                 order.swap(i, rng.gen_range(i + 1));
@@ -275,19 +298,61 @@ impl GpuMlp {
                     }
                 }
             }
-            let loss = (total / n as f64) as f32;
-            if !loss.is_finite() {
-                return Err(DsmlError::numerical(
-                    "training diverged (non-finite loss); lower the learning rate",
-                ));
-            }
-            losses.push(loss);
+            losses.push(mean_loss(total, n)?);
         }
         Ok(TrainReport {
             device: dev.name(),
             epoch_loss: losses,
             seconds: start.elapsed().as_secs_f64(),
         })
+    }
+
+    /// Train the initialised layers with everything in GPU memory; returns the loss per epoch.
+    fn fit_resident(
+        &mut self,
+        gpu: &Gpu,
+        x: &[f32],
+        y: &[f64],
+        sizes: &[usize],
+        batch: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<f32>> {
+        let n = y.len();
+        let y: Vec<f32> = y.iter().map(|&v| v as f32).collect();
+        let kernels = Kernels::new(gpu);
+        let layers: Vec<(&[f32], &[f32])> = self
+            .layers
+            .iter()
+            .map(|l| (&l.w.data[..], &l.b[..]))
+            .collect();
+        let trainer = Trainer::new(
+            gpu,
+            &kernels,
+            &Problem {
+                x,
+                y: &y,
+                sizes,
+                layers: &layers,
+                classify: self.config.task == Task::Classification,
+                batch,
+                learning_rate: self.config.learning_rate,
+                weight_decay: self.config.weight_decay,
+            },
+        );
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut losses = vec![];
+        for _ in 0..self.config.epochs {
+            for i in (1..n).rev() {
+                order.swap(i, rng.gen_range(i + 1));
+            }
+            let rows = trainer.epoch(&order, &mut self.step)?;
+            losses.push(mean_loss(rows.iter().map(|&v| v as f64).sum(), n)?);
+        }
+        let weights = trainer.weights()?;
+        for (l, (w, b)) in self.layers.iter_mut().zip(weights) {
+            (l.w.data, l.b) = (w, b);
+        }
+        Ok(losses)
     }
 
     fn adam(&mut self, li: usize, gw: &[f32], gb: &[f32]) {
@@ -325,7 +390,15 @@ impl GpuMlp {
     /// Class probabilities (classification) or a `[n, 1]` matrix of values (regression).
     pub fn predict_raw(&self, dev: &Device, x: &Matrix) -> Result<Matrix> {
         self.check_fitted(x)?;
-        let (_, out) = self.forward(dev, &self.standardise(x))?;
+        let xs = self.standardise(x);
+        let widest = self.layers.iter().map(|l| l.b.len()).max().unwrap_or(0);
+        let out = match dev {
+            Device::Gpu(gpu) if gpu.check_len(x.nrows().saturating_mul(widest)).is_ok() => {
+                let layers: Vec<_> = self.layers.iter().map(|l| (&l.w, &l.b[..])).collect();
+                forward(gpu, &xs, &layers, self.config.task == Task::Classification)?
+            }
+            _ => self.forward(dev, &xs)?.1,
+        };
         Ok(Matrix::from_fn(x.nrows(), self.n_outputs, |i, j| {
             out.data[i * self.n_outputs + j] as f64
         }))

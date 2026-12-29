@@ -139,6 +139,9 @@ macro_rules! forest {
                 let max_bins = crate::binning::resolve_max_bins(self.max_bins)?;
                 let hist = crate::binning::resolve_tree_method(&self.tree_method, n, params.splitter != "random" && params.criterion != "absolute_error")?;
                 let binned = hist.then(|| crate::binning::BinnedMatrix::new(x, max_bins));
+                // random thresholds: every tree reads the same column-by-column copy
+                let random = params.splitter == "random" && params.criterion != "absolute_error";
+                let columns = random.then(|| x.transpose());
                 let jobs = resolve_n_jobs(self.n_jobs);
                 // spare threads (fewer trees than cores) go to histogram building inside each tree
                 let inner = (jobs / self.n_estimators.max(1)).max(1);
@@ -154,7 +157,11 @@ macro_rules! forest {
                     }
                     let in_bag: Vec<bool> = w.iter().map(|v| *v > 0.0).collect();
                     let idx: Vec<usize> = (0..n).filter(|&i| in_bag[i]).collect();
-                    Ok((Tree::build_with(x, binned.as_ref(), inner, &target, &w, idx, &params, &mut rng)?, in_bag))
+                    let tree = match &columns {
+                        Some(c) => Tree::grow_random(x, c, &target, &w, idx, &params, &mut rng),
+                        None => Tree::build_with(x, binned.as_ref(), inner, &target, &w, idx, &params, &mut rng)?,
+                    };
+                    Ok((tree, in_bag))
                 });
                 let mut trees = Vec::with_capacity(self.n_estimators);
                 let mut bags = Vec::with_capacity(self.n_estimators);

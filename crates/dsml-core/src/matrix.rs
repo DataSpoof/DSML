@@ -2,6 +2,7 @@
 
 use crate::error::{DsmlError, Result};
 use crate::parallel;
+use crate::scratch;
 use crate::simd;
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -280,7 +281,7 @@ impl Matrix {
                 let (p0, p1) = (c * KSPLIT, ((c + 1) * KSPLIT).min(k));
                 let bp = pack_b(&other.data[p0 * m..], m, p1 - p0, m);
                 let mut part = vec![0.0; n * m];
-                gemm_rows(&self.data[p0..], k, &bp, p1 - p0, m, n, &mut part);
+                gemm_rows(&self.data[p0..], k, &bp, p1 - p0, m, n, &mut part, m);
                 part
             });
             for part in partials {
@@ -304,7 +305,7 @@ impl Matrix {
         let block = |bi: usize, oblk: &mut [f64]| {
             let r0 = bi * mc;
             let rows = oblk.len() / m;
-            gemm_rows(&self.data[r0 * k..], k, &bp, k, m, rows, oblk);
+            gemm_rows(&self.data[r0 * k..], k, &bp, k, m, rows, oblk, m);
         };
         if parallel {
             parallel::par_chunks_mut(out, mc * m, block);
@@ -628,6 +629,55 @@ const MC: usize = 96;
 /// Inner-dimension chunk for split-K products.
 const KSPLIT: usize = 4096;
 
+/// A right-hand factor packed once for many [`PackedB::add_product`] calls. Blocked
+/// factorisations use it to update parts of a larger matrix in place.
+pub struct PackedB {
+    data: Vec<f64>,
+    k: usize,
+    m: usize,
+}
+
+impl PackedB {
+    /// Pack the `k × m` matrix `B[p][j] = b[p * ldb + j]`.
+    pub fn new(b: &[f64], ldb: usize, k: usize, m: usize) -> Self {
+        PackedB {
+            data: pack_b(b, ldb, k, m),
+            k,
+            m,
+        }
+    }
+
+    /// `out[i][j] += Σ_p a[i][p] · B[p][j]` for `i < rows` and `j < cols` on this thread.
+    /// Rows of `a` and `out` start every `lda` and `ldo` values; `cols` may be less than the
+    /// packed width.
+    pub fn add_product(
+        &self,
+        a: &[f64],
+        lda: usize,
+        rows: usize,
+        cols: usize,
+        out: &mut [f64],
+        ldo: usize,
+    ) {
+        assert!(cols <= self.m, "add_product: more columns than packed");
+        if rows == 0 || cols == 0 || self.k == 0 {
+            return;
+        }
+        for r0 in (0..rows).step_by(MC) {
+            gemm_rows(
+                &a[r0 * lda..],
+                lda,
+                &self.data,
+                self.k,
+                cols,
+                (rows - r0).min(MC),
+                &mut out[r0 * ldo..],
+                ldo,
+            );
+        }
+    }
+}
+
 /// Pack the `k × m` matrix `B[p][j] = b[p * ldb + j]` into 8-column strips:
 /// `out[(s * k + p) * 8 + j] = B[p][s * 8 + j]`, zero-padded past column `m`.
 fn pack_b(b: &[f64], ldb: usize, k: usize, m: usize) -> Vec<f64> {
@@ -647,8 +697,18 @@ fn pack_b(b: &[f64], ldb: usize, k: usize, m: usize) -> Vec<f64> {
 }
 
 /// `out[i][j] += Σ_p A[i][p] · B[p][j]` for `i < rows`, where `A[i][p] = a[i * lda + p]`
-/// and `bp` is `B` (`k × m`) packed by [`pack_b`]; `out` is `rows × m`, row-major.
-fn gemm_rows(a: &[f64], lda: usize, bp: &[f64], k: usize, m: usize, rows: usize, out: &mut [f64]) {
+/// and `bp` is `B` (`k × m`, or wider) packed by [`pack_b`]; row `i` of `out` starts at `i * ldo`.
+#[allow(clippy::too_many_arguments)]
+fn gemm_rows(
+    a: &[f64],
+    lda: usize,
+    bp: &[f64],
+    k: usize,
+    m: usize,
+    rows: usize,
+    out: &mut [f64],
+    ldo: usize,
+) {
     use simd::{MR, NR};
     let strips = m.div_ceil(NR);
     let panels = rows.div_ceil(MR);
@@ -681,13 +741,13 @@ fn gemm_rows(a: &[f64], lda: usize, bp: &[f64], k: usize, m: usize, rows: usize,
                 let qr = (rows - q * MR).min(MR);
                 let apanel = &ap[q * kc * MR..(q + 1) * kc * MR];
                 if qr == MR && w == NR {
-                    simd::kernel_6x8(kc, apanel, panel, &mut out[q * MR * m + j0..], m);
+                    simd::kernel_6x8(kc, apanel, panel, &mut out[q * MR * ldo + j0..], ldo);
                 } else {
                     tile.fill(0.0);
                     simd::kernel_6x8(kc, apanel, panel, &mut tile, NR);
                     for r in 0..qr {
                         for j in 0..w {
-                            out[(q * MR + r) * m + j0 + j] += tile[r * NR + j];
+                            out[(q * MR + r) * ldo + j0 + j] += tile[r * NR + j];
                         }
                     }
                 }
@@ -704,85 +764,168 @@ fn gemm_rows(a: &[f64], lda: usize, bp: &[f64], k: usize, m: usize, rows: usize,
 /// # Panics
 /// If a slice is shorter than its shape requires.
 pub fn sgemm(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
-    use simd::{MR, NR_F32 as NR};
     assert!(
         a.len() >= m * k && b.len() >= k * n && out.len() >= m * n,
         "sgemm: slice too short"
     );
-    if m == 0 || n == 0 || k == 0 {
-        return;
-    }
-    let out = &mut out[..m * n];
-    let strips = n.div_ceil(NR);
-    // bp[(s * k + p) * 16 + j] = B[p][s * 16 + j], zero-padded past column n
-    let mut bp = vec![0.0f32; strips * k * NR];
-    for p in 0..k {
-        let row = &b[p * n..(p + 1) * n];
-        for s in 0..strips {
-            let j0 = s * NR;
-            let w = (n - j0).min(NR);
-            let at = (s * k + p) * NR;
-            bp[at..at + w].copy_from_slice(&row[j0..j0 + w]);
+    sgemm_view(View::rows(a, k), View::rows(b, n), out, n, (m, k, n));
+}
+
+/// Elements `(i, j)` of a matrix at `data[i * rs + j * cs]`: a row-major matrix, its transpose or
+/// a block of either.
+#[derive(Clone, Copy, Debug)]
+pub struct View<'a> {
+    pub data: &'a [f32],
+    pub rs: usize,
+    pub cs: usize,
+}
+impl<'a> View<'a> {
+    /// Row-major with `width` values from one row to the next.
+    pub fn rows(data: &'a [f32], width: usize) -> Self {
+        View {
+            data,
+            rs: width,
+            cs: 1,
         }
     }
-    let threads = parallel::default_threads().max(1);
-    let parallel = m * k * n > 2_000_000 && m > 2 * MR && !parallel::in_worker();
-    let mc = if parallel {
-        m.div_ceil(threads).div_ceil(MR).clamp(1, MC / MR) * MR
-    } else {
-        MC
-    };
-    if parallel {
-        // row blocks run on the process-wide pool: A is shared through an Arc, each job
-        // updates its own copy of its output block, which is copied back (bit-identical to
-        // the sequential loop, without starting threads for every product)
-        let a = std::sync::Arc::new(a[..m * k].to_vec());
-        let bp = std::sync::Arc::new(bp);
-        let blocks: Vec<(usize, Vec<f32>)> =
-            out.chunks(mc * n).map(|c| c.to_vec()).enumerate().collect();
-        let done = parallel::pool_map(blocks, move |(bi, mut oblk)| {
-            sgemm_block(&a, &bp, k, n, strips, bi * mc, &mut oblk);
-            oblk
-        });
-        for (dst, src) in out.chunks_mut(mc * n).zip(done) {
-            dst.copy_from_slice(&src);
-        }
-    } else {
-        for (bi, oblk) in out.chunks_mut(mc * n).enumerate() {
-            sgemm_block(a, &bp, k, n, strips, bi * mc, oblk);
+    /// The transpose of a row-major matrix with `width` values from one row to the next.
+    pub fn transposed(data: &'a [f32], width: usize) -> Self {
+        View {
+            data,
+            rs: 1,
+            cs: width,
         }
     }
 }
 
-/// One row block of [`sgemm`]: `oblk += A[r0.., :] · B` with `B` packed into 16-column strips.
-fn sgemm_block(
-    a: &[f32],
-    bp: &[f32],
+/// [`sgemm`] on views, so that transposed factors and blocks of larger arrays need no copy first:
+/// `out += A · B` for `(m, k, n)` = rows of `A`, inner dimension, columns of `B`. Row `i` of `out`
+/// starts at `i * ldo`. Only products with `ldo == n` run in parallel.
+///
+/// # Panics
+/// If a slice is shorter than its shape requires.
+pub fn sgemm_view(a: View, b: View, out: &mut [f32], ldo: usize, (m, k, n): (usize, usize, usize)) {
+    use simd::MR;
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let out = &mut out[..(m - 1) * ldo + n];
+    let bp = pack_f32(b, k, n);
+    let threads = parallel::default_threads().max(1);
+    let parallel = m * k * n > 2_000_000 && m > 2 * MR && ldo == n && !parallel::in_worker();
+    if parallel {
+        let mc = m.div_ceil(threads).div_ceil(MR).clamp(1, MC / MR) * MR;
+        // row blocks run on the process-wide pool: A is shared through an Arc, each job
+        // updates its own copy of its output block, which is copied back (bit-identical to
+        // the sequential loop, without starting threads for every product)
+        let (rs, cs) = (a.rs, a.cs);
+        let used = (m - 1) * rs + (k - 1) * cs + 1;
+        let a = std::sync::Arc::new(scratch::Scratch(scratch::copy_of(&a.data[..used])));
+        let bp = std::sync::Arc::new(scratch::Scratch(bp));
+        let blocks: Vec<(usize, Vec<f32>)> = out
+            .chunks(mc * n)
+            .map(scratch::copy_of)
+            .enumerate()
+            .collect();
+        let done = parallel::pool_map(blocks, move |(bi, mut oblk)| {
+            let a = View { data: &a, rs, cs };
+            sgemm_block(a, &bp, k, n, bi * mc, &mut oblk, n);
+            oblk
+        });
+        for (dst, src) in out.chunks_mut(mc * n).zip(done) {
+            dst.copy_from_slice(&src);
+            scratch::give(src);
+        }
+    } else {
+        for (bi, oblk) in out.chunks_mut(MC * ldo).enumerate() {
+            sgemm_block(a, &bp, k, n, bi * MC, oblk, ldo);
+        }
+        scratch::give(bp);
+    }
+}
+
+/// `bp[(s * k + p) * 16 + j] = B[p][s * 16 + j]`, zero-padded past column `n`.
+fn pack_f32(b: View, k: usize, n: usize) -> Vec<f32> {
+    use simd::NR_F32 as NR;
+    let mut bp = scratch::take(n.div_ceil(NR) * k * NR);
+    for (s, strip) in bp.chunks_exact_mut(k * NR).enumerate() {
+        let j0 = s * NR;
+        let w = (n - j0).min(NR);
+        if w < NR {
+            strip.fill(0.0);
+        }
+        if b.cs == 1 {
+            for (p, dst) in strip.chunks_exact_mut(NR).enumerate() {
+                let at = p * b.rs + j0;
+                dst[..w].copy_from_slice(&b.data[at..at + w]);
+            }
+        } else {
+            for j in 0..w {
+                let src = b.data[(j0 + j) * b.cs..].iter().step_by(b.rs);
+                for (dst, v) in strip.chunks_exact_mut(NR).zip(src) {
+                    dst[j] = *v;
+                }
+            }
+        }
+    }
+    bp
+}
+
+/// A right-hand factor packed once for many small products (the recurrent weights of an LSTM,
+/// say).
+pub struct PackedF32 {
+    data: scratch::Scratch,
     k: usize,
     n: usize,
-    strips: usize,
-    r0: usize,
-    oblk: &mut [f32],
-) {
+}
+impl PackedF32 {
+    /// Pack the `k × n` matrix `b`.
+    pub fn new(b: View, k: usize, n: usize) -> Self {
+        PackedF32 {
+            data: scratch::Scratch(pack_f32(b, k, n)),
+            k,
+            n,
+        }
+    }
+    /// `out += A · B` on this thread for row-major `a` (`m × k`) and `out` (`m × n`).
+    pub fn add_product(&self, a: &[f32], out: &mut [f32], m: usize) {
+        if m * self.k * self.n > 0 {
+            let out = &mut out[..m * self.n];
+            for (bi, oblk) in out.chunks_mut(MC * self.n).enumerate() {
+                let a = View::rows(a, self.k);
+                sgemm_block(a, &self.data, self.k, self.n, bi * MC, oblk, self.n);
+            }
+        }
+    }
+}
+
+/// One row block of [`sgemm_view`]: `oblk += A[r0.., :] · B` with `B` packed into 16-column strips.
+fn sgemm_block(a: View, bp: &[f32], k: usize, n: usize, r0: usize, oblk: &mut [f32], ldo: usize) {
     use simd::{MR, NR_F32 as NR};
-    let rows = oblk.len() / n;
+    let rows = (oblk.len() - n) / ldo + 1;
+    let strips = n.div_ceil(NR);
     let panels = rows.div_ceil(MR);
-    let mut ap = vec![0.0f32; panels * MR * KC.min(k)];
+    let mut ap = scratch::take(panels * MR * KC.min(k));
     let mut tile = [0.0f32; MR * NR];
     for p0 in (0..k).step_by(KC) {
         let kc = (k - p0).min(KC);
         for q in 0..panels {
             let qr = (rows - q * MR).min(MR);
             let dst = &mut ap[q * kc * MR..(q + 1) * kc * MR];
-            for r in 0..MR {
-                if r < qr {
-                    let at = (r0 + q * MR + r) * k + p0;
-                    for (p, &v) in a[at..at + kc].iter().enumerate() {
-                        dst[p * MR + r] = v;
-                    }
-                } else {
-                    for p in 0..kc {
-                        dst[p * MR + r] = 0.0;
+            if qr < MR {
+                dst.fill(0.0);
+            }
+            let at = (r0 + q * MR) * a.rs + p0 * a.cs;
+            if a.rs == 1 {
+                for (p, d) in dst.chunks_exact_mut(MR).enumerate() {
+                    let from = at + p * a.cs;
+                    d[..qr].copy_from_slice(&a.data[from..from + qr]);
+                }
+            } else {
+                for r in 0..qr {
+                    let src = a.data[at + r * a.rs..].iter().step_by(a.cs);
+                    for (d, v) in dst.chunks_exact_mut(MR).zip(src) {
+                        d[r] = *v;
                     }
                 }
             }
@@ -795,19 +938,21 @@ fn sgemm_block(
                 let qr = (rows - q * MR).min(MR);
                 let apanel = &ap[q * kc * MR..(q + 1) * kc * MR];
                 if qr == MR && w == NR {
-                    simd::kernel_6x16_f32(kc, apanel, panel, &mut oblk[q * MR * n + j0..], n);
+                    simd::kernel_6x16_f32(kc, apanel, panel, &mut oblk[q * MR * ldo + j0..], ldo);
                 } else {
                     tile.fill(0.0);
                     simd::kernel_6x16_f32(kc, apanel, panel, &mut tile, NR);
                     for r in 0..qr {
-                        for j in 0..w {
-                            oblk[(q * MR + r) * n + j0 + j] += tile[r * NR + j];
+                        let at = (q * MR + r) * ldo + j0;
+                        for (o, t) in oblk[at..at + w].iter_mut().zip(&tile[r * NR..]) {
+                            *o += t;
                         }
                     }
                 }
             }
         }
     }
+    scratch::give(ap);
 }
 
 #[cfg(test)]
@@ -879,6 +1024,31 @@ mod tests {
             for j in 0..9 {
                 let e: f64 = (0..30_000).map(|r| x.get(r, i) * x.get(r, j)).sum();
                 assert!((g.get(i, j) - e).abs() < 1e-6 * (1.0 + e.abs()));
+            }
+        }
+    }
+
+    #[test]
+    fn sgemm_views_match_plain_products() {
+        for (m, k, n) in [(1, 1, 1), (7, 13, 17), (130, 257, 90)] {
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 7) % 11) as f32 - 5.0).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| ((i * 5) % 13) as f32 * 0.25).collect();
+            let t = |x: &[f32], r: usize, c: usize| -> Vec<f32> {
+                (0..r * c).map(|i| x[(i % r) * c + i / r]).collect()
+            };
+            let mut want = vec![1.0f32; m * n];
+            sgemm(&a, &b, &mut want, m, k, n);
+            let (at, bt) = (t(&a, m, k), t(&b, k, n));
+            let mut c = vec![1.0f32; m * n];
+            let (va, vb) = (View::transposed(&at, m), View::transposed(&bt, k));
+            sgemm_view(va, vb, &mut c, n, (m, k, n));
+            assert_eq!(c, want);
+            // into a wider array, whose other columns stay as they are
+            let mut wide = vec![1.0f32; m * (n + 3)];
+            sgemm_view(va, View::rows(&b, n), &mut wide, n + 3, (m, k, n));
+            for (i, row) in wide.chunks(n + 3).enumerate() {
+                assert_eq!(row[..n], want[i * n..(i + 1) * n]);
+                assert_eq!(row[n..], [1.0; 3]);
             }
         }
     }

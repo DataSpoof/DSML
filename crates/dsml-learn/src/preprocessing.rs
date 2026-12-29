@@ -840,108 +840,188 @@ impl Default for IterativeImputer {
     }
 }
 impl IterativeImputer {
-    fn run(&mut self, x: &Matrix, fit: bool) -> Result<Matrix> {
-        let d = x.ncols();
-        let mask: Vec<Vec<bool>> = (0..x.nrows())
-            .map(|r| x.row(r).iter().map(|v| v.is_nan()).collect())
+    /// Fit one ridge regression per column on the rows where it is known, and replace the missing
+    /// values by its predictions, `max_iter` times.
+    fn fit_models(&mut self, x: &Matrix) -> Result<()> {
+        use crate::common::{solve_normal_equations, sum_vectors, threads_for, transposed, BLOCK};
+        use dsml_core::matrix::PackedB;
+        use std::sync::{Arc, RwLock};
+        /// A part of a sum over rows z of the data.
+        enum Task {
+            /// Σ z zᵀ over some of the listed rows.
+            Gram(Arc<Vec<u32>>, std::ops::Range<usize>),
+            /// Σ z[j] z over a range of rows.
+            Column(usize, std::ops::Range<usize>),
+        }
+        let (n, d) = x.shape();
+        let p = d + 1;
+        let missing: Vec<Vec<u32>> = (0..d)
+            .map(|j| {
+                let rows = (0..n).filter(|&r| x.get(r, j).is_nan());
+                rows.map(|r| r as u32).collect()
+            })
             .collect();
-        if fit {
-            self.init = (0..d)
-                .map(|j| {
-                    let c = finite_cols(x, j);
-                    if c.is_empty() {
-                        0.0
+        self.init = (0..d)
+            .map(|j| {
+                let c = finite_cols(x, j);
+                if c.is_empty() {
+                    0.0
+                } else {
+                    stats::mean(&c)
+                }
+            })
+            .collect();
+        self.models = vec![None; d];
+        let (models, alpha, max_iter) = (&mut self.models, self.alpha, self.max_iter);
+        // the data with imputed values, minus the initial means, and a column of ones
+        let init = &self.init;
+        let cur = RwLock::new(Matrix::from_fn(n, p, |r, c| match c {
+            c if c == d => 1.0,
+            c if x.get(r, c).is_nan() => 0.0,
+            c => x.get(r, c) - init[c],
+        }));
+        let work = |task: Task| {
+            let cur = cur.read().expect("no panic while writing");
+            match task {
+                Task::Gram(rows, at) => {
+                    let mut z = Vec::with_capacity(at.len() * p);
+                    for &r in &rows[at] {
+                        z.extend_from_slice(cur.row(r as usize));
+                    }
+                    let (m, zt) = (z.len() / p, transposed(&z, p));
+                    let mut sums = vec![0.0; p * p];
+                    PackedB::new(&z, p, m, p).add_product(&zt, m, p, p, &mut sums, p);
+                    sums
+                }
+                Task::Column(j, rows) => {
+                    let mut sums = vec![0.0; p];
+                    for r in rows {
+                        let row = cur.row(r);
+                        dsml_core::simd::axpy(row[j], row, &mut sums);
+                    }
+                    sums
+                }
+            }
+        };
+        let blocks = |n: usize, size: usize| {
+            let starts = (0..n).step_by(size);
+            starts.map(move |a| a..(a + size).min(n))
+        };
+        let threads = threads_for(n * p * p);
+        dsml_core::parallel::scoped_pool(threads, work, |pool| -> Result<()> {
+            let gram = |rows: Vec<u32>| {
+                let rows = Arc::new(rows);
+                let tasks = blocks(rows.len(), BLOCK).map(|at| Task::Gram(Arc::clone(&rows), at));
+                sum_vectors(pool.run(tasks.collect()), p * p)
+            };
+            // over all rows, kept up to date; the regressions subtract the rows they do not use
+            let mut total = gram((0..n as u32).collect());
+            for _ in 0..max_iter.max(1) {
+                for (j, miss) in missing.iter().enumerate() {
+                    let known = n - miss.len();
+                    if (miss.is_empty() && models[j].is_some()) || known < 2 {
+                        continue;
+                    }
+                    let g = if miss.is_empty() {
+                        total.clone()
+                    } else if miss.len() <= known {
+                        let without = gram(miss.clone());
+                        total.iter().zip(&without).map(|(a, b)| a - b).collect()
                     } else {
-                        stats::mean(&c)
-                    }
-                })
-                .collect();
-            self.models = vec![None; d];
-        }
-        let mut cur = Matrix::from_fn(x.nrows(), d, |r, c| {
-            if mask[r][c] {
-                self.init[c]
-            } else {
-                x.get(r, c)
-            }
-        });
-        let iters = self.max_iter.max(1);
-        for _ in 0..iters {
-            for j in 0..d {
-                let miss: Vec<usize> = (0..x.nrows()).filter(|&r| mask[r][j]).collect();
-                if fit {
-                    let obs: Vec<usize> = (0..x.nrows()).filter(|&r| !mask[r][j]).collect();
-                    if miss.is_empty() && obs.len() == x.nrows() && self.models[j].is_some() {
-                        continue;
-                    }
-                    if obs.len() < 2 {
-                        continue;
-                    }
+                        let mut skip = miss.iter().peekable();
+                        let rows = 0..n as u32;
+                        gram(rows.filter(|r| skip.next_if_eq(&r).is_none()).collect())
+                    };
+                    // ridge regression of column j on the others, all centred on their means
                     let others: Vec<usize> = (0..d).filter(|&c| c != j).collect();
-                    let xs = cur.select_rows(&obs).select_cols(&others);
-                    let ys: Vec<f64> = obs.iter().map(|&r| cur.get(r, j)).collect();
-                    self.models[j] = Some(crate::common::weighted_least_squares(
-                        &xs, &ys, None, self.alpha, true,
-                    )?);
-                }
-                if let Some((coef, b)) = &self.models[j] {
-                    for &r in &miss {
-                        let v: f64 = (0..d)
-                            .filter(|&c| c != j)
-                            .zip(coef)
-                            .map(|(c, w)| cur.get(r, c) * w)
-                            .sum::<f64>()
-                            + b;
-                        cur.set(r, j, v);
+                    let mean = |c: usize| g[c * p + d] / known as f64;
+                    let centred = |a: usize, b: usize| {
+                        g[a.min(b) * p + a.max(b)] - g[a * p + d] * g[b * p + d] / known as f64
+                    };
+                    let a = Matrix::from_fn(d - 1, d - 1, |i, k| {
+                        let v = centred(others[i], others[k]);
+                        v + if i == k { alpha } else { 0.0 }
+                    });
+                    let b: Vec<f64> = others.iter().map(|&c| centred(c, j)).collect();
+                    let coef = solve_normal_equations(&a, &b)?;
+                    let terms = || others.iter().zip(&coef);
+                    let shifted = mean(j) - terms().map(|(&c, w)| w * mean(c)).sum::<f64>();
+                    let b = init[j] + shifted - terms().map(|(&c, w)| w * init[c]).sum::<f64>();
+                    // predictions for the missing values
+                    if !miss.is_empty() {
+                        let mut full = vec![0.0; p];
+                        terms().for_each(|(&c, w)| full[c] = *w);
+                        full[d] = shifted;
+                        let mut cur = cur.write().expect("no panic while reading");
+                        for &r in miss {
+                            let v = dsml_core::simd::dot(cur.row(r as usize), &full);
+                            cur.set(r as usize, j, v);
+                        }
+                        drop(cur);
+                        let tasks = blocks(n, 4 * BLOCK).map(|rows| Task::Column(j, rows));
+                        let column = sum_vectors(pool.run(tasks.collect()), p);
+                        for (c, v) in column.into_iter().enumerate() {
+                            total[j * p + c] = v;
+                            total[c * p + j] = v;
+                        }
                     }
+                    models[j] = Some((coef, b));
                 }
             }
-        }
-        Ok(cur)
+            Ok(())
+        })
     }
 }
+
 hyper_params!(IterativeImputer, "IterativeImputer"; max_iter: usize, alpha: f64);
 impl Transformer for IterativeImputer {
     fn name(&self) -> &'static str {
         "IterativeImputer"
     }
     fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
-        self.run(x, true)?;
+        self.fit_models(x)?;
         self.n_features = Some(x.ncols());
         Ok(())
     }
     fn transform(&self, x: &Matrix) -> Result<Matrix> {
         fitted(self.n_features, x, "IterativeImputer")?;
-        let mut out = self.clone().run(x, false)?;
-        // extra sweeps so imputed values propagate between columns
-        for _ in 1..self.max_iter.min(5) {
-            out = self.run_from(&out, x)?;
-        }
-        Ok(out)
-    }
-    estimator_common!(Transformer);
-}
-impl IterativeImputer {
-    fn run_from(&self, cur0: &Matrix, x: &Matrix) -> Result<Matrix> {
+        // Every sweep predicts the missing values from the current ones; the extra sweeps let
+        // them propagate between columns.
+        let sweeps = self.max_iter.max(1) + self.max_iter.min(5).saturating_sub(1);
         let d = x.ncols();
-        let mut cur = cur0.clone();
-        for j in 0..d {
-            if let Some((coef, b)) = &self.models[j] {
-                for r in 0..x.nrows() {
-                    if x.get(r, j).is_nan() {
-                        let v: f64 = (0..d)
-                            .filter(|&c| c != j)
-                            .zip(coef)
-                            .map(|(c, w)| cur.get(r, c) * w)
-                            .sum::<f64>()
-                            + b;
-                        cur.set(r, j, v);
+        // coefficients for all columns, with zero for the predicted one
+        let models: Vec<Option<(Vec<f64>, f64)>> = self
+            .models
+            .iter()
+            .enumerate()
+            .map(|(j, m)| {
+                m.as_ref().map(|(coef, b)| {
+                    let mut full = coef.clone();
+                    full.insert(j, 0.0);
+                    (full, *b)
+                })
+            })
+            .collect();
+        let mut out = x.clone();
+        let chunk = crate::common::BLOCK * d.max(1);
+        dsml_core::parallel::par_chunks_mut(out.as_mut_slice(), chunk, |_, rows| {
+            let mut missing = Vec::with_capacity(d);
+            for row in rows.chunks_exact_mut(d) {
+                missing.clear();
+                missing.extend((0..d).filter(|&j| row[j].is_nan()));
+                missing.iter().for_each(|&j| row[j] = self.init[j]);
+                for _ in 0..if missing.is_empty() { 0 } else { sweeps } {
+                    for &j in &missing {
+                        if let Some((coef, b)) = &models[j] {
+                            row[j] = dsml_core::simd::dot(row, coef) + b;
+                        }
                     }
                 }
             }
-        }
-        Ok(cur)
+        });
+        Ok(out)
     }
+    estimator_common!(Transformer);
 }
 
 // ---------------------------------------------------------------- Power / Quantile
@@ -1367,6 +1447,75 @@ impl Transformer for FunctionTransformer {
 mod tests {
     use super::*;
     use dsml_core::Rng;
+    /// The regressions fitted directly on the rows where each column is known.
+    #[test]
+    fn iterative_imputer_matches_direct_regressions() {
+        let mut rng = dsml_core::Rng::new(9);
+        let (n, d, alpha) = (3000, 5, 1.0);
+        let mut x = Matrix::zeros(n, d);
+        for i in 0..n {
+            let (a, b) = (rng.normal(), rng.normal());
+            let row = [100.0 + a, a - b, 3.0 * b, a + b, b - 2.0 * a];
+            for (j, v) in row.into_iter().enumerate() {
+                // column 3 is missing in most rows, column 4 never
+                let p = [0.1, 0.3, 0.05, 0.7, 0.0][j];
+                let v = v + 0.3 * rng.normal();
+                x.set(
+                    i,
+                    j,
+                    if rng.uniform(0.0, 1.0) < p {
+                        f64::NAN
+                    } else {
+                        v
+                    },
+                );
+            }
+        }
+        let mut imp = IterativeImputer {
+            max_iter: 4,
+            ..Default::default()
+        };
+        let got = imp.fit_transform(&x, None).unwrap();
+
+        let means: Vec<f64> = (0..d).map(|j| stats::mean(&finite_cols(&x, j))).collect();
+        let start = Matrix::from_fn(n, d, |r, c| match x.get(r, c) {
+            v if v.is_nan() => means[c],
+            v => v,
+        });
+        let mut models = vec![(vec![], 0.0); d];
+        let sweep = |cur: &mut Matrix, models: &mut Vec<(Vec<f64>, f64)>, fit: bool| {
+            for j in 0..d {
+                let others: Vec<usize> = (0..d).filter(|&c| c != j).collect();
+                if fit {
+                    let known: Vec<usize> = (0..n).filter(|&r| !x.get(r, j).is_nan()).collect();
+                    if known.len() == n && !models[j].0.is_empty() {
+                        continue;
+                    }
+                    let xs = cur.select_rows(&known).select_cols(&others);
+                    let ys: Vec<f64> = known.iter().map(|&r| cur.get(r, j)).collect();
+                    models[j] =
+                        crate::common::weighted_least_squares(&xs, &ys, None, alpha, true).unwrap();
+                }
+                for r in (0..n).filter(|&r| x.get(r, j).is_nan()) {
+                    let terms = others.iter().zip(&models[j].0);
+                    let v = terms.map(|(&c, w)| w * cur.get(r, c)).sum::<f64>();
+                    cur.set(r, j, v + models[j].1);
+                }
+            }
+        };
+        let mut cur = start.clone();
+        for _ in 0..4 {
+            sweep(&mut cur, &mut models, true);
+        }
+        // transform: 4 sweeps and 3 more
+        let mut want = start;
+        for _ in 0..7 {
+            sweep(&mut want, &mut models, false);
+        }
+        for (a, b) in got.as_slice().iter().zip(want.as_slice()) {
+            assert!((a - b).abs() < 1e-8, "{a} vs {b}");
+        }
+    }
     #[test]
     fn scalers_roundtrip() {
         let mut rng = Rng::new(0);

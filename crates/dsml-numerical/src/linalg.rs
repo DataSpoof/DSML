@@ -1,6 +1,8 @@
 //! Dense linear algebra: LU, Cholesky, QR (Householder), symmetric eigen-decomposition
 //! (cyclic Jacobi), SVD (one-sided Jacobi), least squares, inverse, determinant, pinv.
 
+use dsml_core::matrix::PackedB;
+use dsml_core::simd::Rotation;
 use dsml_core::{DsmlError, Matrix, Result};
 
 const EPS: f64 = 1e-12;
@@ -18,49 +20,98 @@ pub fn lu(a: &Matrix) -> Result<(Matrix, Vec<usize>, f64)> {
     let mut m = a.clone();
     let mut perm: Vec<usize> = (0..n).collect();
     let mut sign = 1.0;
-    let threads = dsml_core::parallel::default_threads();
     let d = m.as_mut_slice();
-    for k in 0..n {
-        let (mut p, mut best) = (k, d[k * n + k].abs());
-        for i in k + 1..n {
-            if d[i * n + k].abs() > best {
-                best = d[i * n + k].abs();
-                p = i;
+    let mut panel = Vec::new();
+    for k0 in (0..n).step_by(NB) {
+        let k1 = (k0 + NB).min(n);
+        let w = k1 - k0;
+        // factor columns k0..k1 in a compact copy, swapping whole rows of the matrix as we go
+        panel.clear();
+        for row in d[k0 * n..].chunks(n) {
+            panel.extend_from_slice(&row[k0..k1]);
+        }
+        for k in 0..w {
+            let (mut p, mut best) = (k, 0.0);
+            for i in k..n - k0 {
+                let v = panel[i * w + k].abs();
+                if v > best {
+                    (p, best) = (i, v);
+                }
             }
-        }
-        if best < EPS {
-            return Err(DsmlError::numerical(
-                "matrix is singular (or nearly singular) in LU decomposition",
-            ));
-        }
-        if p != k {
-            let (top, bottom) = d.split_at_mut(p * n);
-            top[k * n..(k + 1) * n].swap_with_slice(&mut bottom[..n]);
-            perm.swap(k, p);
-            sign = -sign;
-        }
-        // eliminate below the pivot: each row below k is an independent axpy with row k
-        let (head, rest) = d.split_at_mut((k + 1) * n);
-        let pivot_row = &head[k * n..];
-        let pivot = pivot_row[k];
-        let update = |row: &mut [f64]| {
-            let f = row[k] / pivot;
-            row[k] = f;
-            if f != 0.0 {
-                dsml_core::simd::axpy(-f, &pivot_row[k + 1..], &mut row[k + 1..]);
+            if best < EPS {
+                return Err(DsmlError::numerical(
+                    "matrix is singular (or nearly singular) in LU decomposition",
+                ));
             }
-        };
-        let below = n - k - 1;
-        if threads > 1 && below * below >= 1 << 16 {
-            let per = below.div_ceil(threads).max(1);
-            dsml_core::parallel::par_chunks_mut(rest, per * n, |_, block| {
-                block.chunks_mut(n).for_each(update)
+            if p != k {
+                swap_rows(&mut panel, w, k, p);
+                swap_rows(d, n, k0 + k, k0 + p);
+                perm.swap(k0 + k, k0 + p);
+                sign = -sign;
+            }
+            let (head, rest) = panel.split_at_mut((k + 1) * w);
+            let pivot_row = &head[k * w..];
+            dsml_core::simd::vectorize(|| {
+                for row in rest.chunks_exact_mut(w) {
+                    let f = row[k] / pivot_row[k];
+                    row[k] = f;
+                    for (x, p) in row[k + 1..].iter_mut().zip(&pivot_row[k + 1..]) {
+                        *x -= f * p;
+                    }
+                }
             });
-        } else {
-            rest.chunks_mut(n).for_each(update);
         }
+        for (row, p) in d[k0 * n..].chunks_mut(n).zip(panel.chunks(w)) {
+            row[k0..k1].copy_from_slice(p);
+        }
+        if k1 == n {
+            break;
+        }
+        // the rows of U right of the panel, then one matrix product for everything below them
+        let (top, below) = d.split_at_mut(k1 * n);
+        for i in k0 + 1..k1 {
+            let (done, cur) = top.split_at_mut(i * n);
+            for j in k0..i {
+                let f = panel[(i - k0) * w + j - k0];
+                dsml_core::simd::axpy(-f, &done[j * n + k1..(j + 1) * n], &mut cur[k1..n]);
+            }
+        }
+        let u: Vec<f64> = top[k0 * n..]
+            .chunks(n)
+            .flat_map(|r| r[k1..].iter().map(|v| -v))
+            .collect();
+        let u = PackedB::new(&u, n - k1, w, n - k1);
+        let l = &panel[w * w..];
+        update_rows(below, n, w * (n - k1), |r0, block| {
+            let rows = block.len() / n;
+            u.add_product(&l[r0 * w..], w, rows, n - k1, &mut block[k1..], n);
+        });
     }
     Ok((m, perm, sign))
+}
+
+/// Columns factored at a time by the blocked decompositions.
+const NB: usize = 64;
+
+fn swap_rows(d: &mut [f64], width: usize, a: usize, b: usize) {
+    let (top, bottom) = d.split_at_mut(b * width);
+    top[a * width..(a + 1) * width].swap_with_slice(&mut bottom[..width]);
+}
+
+/// Call `f(first_row, rows)` on blocks of rows of `d`, in parallel when `flops_per_row` makes it
+/// worthwhile.
+fn update_rows(
+    d: &mut [f64],
+    width: usize,
+    flops_per_row: usize,
+    f: impl Fn(usize, &mut [f64]) + Sync,
+) {
+    const ROWS: usize = 48;
+    if d.len() / width.max(1) * flops_per_row < 2_000_000 {
+        f(0, d);
+    } else {
+        dsml_core::parallel::par_chunks_mut_dynamic(d, ROWS * width, |i, block| f(i * ROWS, block));
+    }
 }
 
 fn lu_solve(lu: &Matrix, perm: &[usize], b: &[f64]) -> Vec<f64> {
@@ -123,28 +174,77 @@ pub fn cholesky(a: &Matrix) -> Result<Matrix> {
     if n != a.ncols() {
         return Err(DsmlError::shape("cholesky (square)", n, a.ncols()));
     }
-    let mut l = Matrix::zeros(n, n);
+    let mut l = Matrix::from_fn(n, n, |i, j| if j <= i { a.get(i, j) } else { 0.0 });
     let d = l.as_mut_slice();
-    for i in 0..n {
-        // row i of L from the finished rows above it: every inner sum is a contiguous dot
-        let (prev, cur) = d.split_at_mut(i * n);
-        let ri = &mut cur[..n];
-        for j in 0..=i {
-            if j == i {
-                let s = a.get(i, i) - dsml_core::simd::dot(&ri[..i], &ri[..i]);
-                if s <= 0.0 {
-                    return Err(DsmlError::numerical(format!(
-                        "matrix is not positive definite (pivot {i} = {s:.3e}); add regularisation"
-                    )));
+    for k0 in (0..n).step_by(NB) {
+        let k1 = (k0 + NB).min(n);
+        let (top, below) = d.split_at_mut(k1 * n);
+        // the diagonal block; earlier columns have already been subtracted
+        for i in k0..k1 {
+            let (prev, cur) = top.split_at_mut(i * n);
+            let ri = &mut cur[k0..=i];
+            chol_row(ri, prev, n, k0);
+            let s = ri[i - k0];
+            // `!(s > 0)` also catches NaN
+            if s.is_nan() || s <= 0.0 {
+                return Err(DsmlError::numerical(format!(
+                    "matrix is not positive definite (pivot {i} = {s:.3e}); add regularisation"
+                )));
+            }
+            ri[i - k0] = s.sqrt();
+        }
+        if k1 == n {
+            break;
+        }
+        // the columns below it, row by row
+        let w = k1 - k0;
+        let diag = &top[..];
+        update_rows(below, n, w * w, |_, block| {
+            for row in block.chunks_mut(n) {
+                let ri = &mut row[k0..k1];
+                for j in 0..w {
+                    let rj = &diag[(k0 + j) * n + k0..];
+                    ri[j] = (ri[j] - dot(&ri[..j], &rj[..j])) / rj[j];
                 }
-                ri[i] = s.sqrt();
-            } else {
-                let rj = &prev[j * n..j * n + j + 1];
-                ri[j] = (a.get(i, j) - dsml_core::simd::dot(&ri[..j], &rj[..j])) / rj[j];
+            }
+        });
+        // and the product of that panel with itself, lower triangle only
+        let panel: Vec<f64> = below
+            .chunks(n)
+            .flat_map(|r| r[k0..k1].iter().copied())
+            .collect();
+        let rest = n - k1;
+        let mut neg_t = vec![0.0; w * rest];
+        for (r, row) in panel.chunks(w).enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                neg_t[j * rest + r] = -v;
             }
         }
+        let neg_t = PackedB::new(&neg_t, rest, w, rest);
+        update_rows(below, n, w * rest / 2, |r0, block| {
+            // in small steps, to do little work above the diagonal
+            for (s, part) in block.chunks_mut(24 * n).enumerate() {
+                let (first, rows) = (r0 + s * 24, part.len() / n);
+                let cols = first + rows;
+                neg_t.add_product(&panel[first * w..], w, rows, cols, &mut part[k1..], n);
+                for (r, row) in part.chunks_mut(n).enumerate() {
+                    row[k1 + first + r + 1..k1 + cols].fill(0.0);
+                }
+            }
+        });
     }
     Ok(l)
+}
+
+/// Row `i` of a Cholesky block that starts at column `k0`: `ri` holds columns `k0..=i` and `prev`
+/// the finished rows above. The last entry is left as the pivot before its square root.
+fn chol_row(ri: &mut [f64], prev: &[f64], n: usize, k0: usize) {
+    let w = ri.len() - 1;
+    for j in 0..w {
+        let rj = &prev[(k0 + j) * n + k0..];
+        ri[j] = (ri[j] - dot(&ri[..j], &rj[..j])) / rj[j];
+    }
+    ri[w] -= dot(&ri[..w], &ri[..w]);
 }
 
 /// Solve `A x = b` given the Cholesky factor `L` of `A`.
@@ -180,32 +280,117 @@ pub fn qr(a: &Matrix) -> Result<(Matrix, Matrix)> {
     let parallel = m * n >= 1 << 16;
     // rt row j = column j of the working matrix
     let mut rt = a.transpose();
-    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(n);
-    for k in 0..n {
-        let col = &rt.row(k)[k..];
-        let norm = dot(col, col).sqrt();
-        if norm < EPS {
-            vs.push(vec![0.0; m - k]);
-            continue;
+    // (first column, reflectors as an m x w matrix, their triangular factor)
+    let mut panels: Vec<(usize, Vec<f64>, Vec<f64>)> = Vec::new();
+    for k0 in (0..n).step_by(NB_QR) {
+        let k1 = (k0 + NB_QR).min(n);
+        let w = k1 - k0;
+        let mut v = vec![0.0; m * w];
+        let mut t = vec![0.0; w * w];
+        for k in k0..k1 {
+            let col = &rt.row(k)[k..];
+            let norm = dot(col, col).sqrt();
+            if norm < EPS {
+                continue; // this reflector is the identity: its column of T stays zero
+            }
+            let mut h = col.to_vec();
+            h[0] -= if h[0] > 0.0 { -norm } else { norm };
+            let hn = dot(&h, &h).sqrt();
+            h.iter_mut().for_each(|x| *x /= hn);
+            apply_reflector(&mut rt.as_mut_slice()[k * m..k1 * m], m, k, &h, parallel);
+            // H_1 ... H_j = I - V T Vᵀ, where T grows by one column per reflector
+            let j = k - k0;
+            let mut vh = vec![0.0; j];
+            for (row, x) in v[k * w..].chunks(w).zip(&h) {
+                for (a, b) in vh.iter_mut().zip(row) {
+                    *a += b * x;
+                }
+            }
+            for i in 0..j {
+                t[i * w + j] = -2.0 * dot(&t[i * w..i * w + j], &vh);
+            }
+            t[j * w + j] = 2.0;
+            for (row, x) in v[k * w..].chunks_mut(w).zip(&h) {
+                row[j] = *x;
+            }
         }
-        let mut v = col.to_vec();
-        let alpha = if v[0] > 0.0 { -norm } else { norm };
-        v[0] -= alpha;
-        let vn = dot(&v, &v).sqrt();
-        v.iter_mut().for_each(|x| *x /= vn);
-        apply_reflector(&mut rt.as_mut_slice()[k * m..], m, k, &v, parallel);
-        vs.push(v);
+        if k1 < n {
+            apply_block(&mut rt.as_mut_slice()[k1 * m..], m, k0, &v, &t, false);
+        }
+        panels.push((k0, v, t));
     }
     // thin Q: apply the reflectors in reverse to the first n columns of I
     let mut qt = Matrix::zeros(n, m);
     for j in 0..n {
         qt.set(j, j, 1.0);
     }
-    for k in (0..n).rev() {
-        apply_reflector(qt.as_mut_slice(), m, k, &vs[k], parallel);
+    for (k0, v, t) in panels.iter().rev() {
+        // columns before k0 are still columns of I, which these reflectors do not touch
+        apply_block(&mut qt.as_mut_slice()[k0 * m..], m, *k0, v, t, true);
     }
     let rr = Matrix::from_fn(n, n, |i, j| if i <= j { rt.get(j, i) } else { 0.0 });
     Ok((qt.transpose(), rr))
+}
+
+/// The triangular factor `R` of [`qr`] alone, on this thread. `A` may have fewer rows than columns.
+///
+/// `R` has the same singular values and right singular vectors as `A`, so long matrices can be
+/// reduced block by block (and the blocks in parallel) before an SVD that needs no `U`.
+pub fn qr_r(a: &Matrix) -> Matrix {
+    let (m, n) = a.shape();
+    let mut rt = a.transpose();
+    let steps = m.min(n);
+    for k in 0..steps {
+        let col = &rt.row(k)[k..];
+        let norm = dot(col, col).sqrt();
+        if norm < EPS {
+            continue;
+        }
+        let mut h = col.to_vec();
+        h[0] -= if h[0] > 0.0 { -norm } else { norm };
+        let hn = dot(&h, &h).sqrt();
+        h.iter_mut().for_each(|x| *x /= hn);
+        apply_reflector(&mut rt.as_mut_slice()[k * m..], m, k, &h, false);
+    }
+    Matrix::from_fn(steps, n, |i, j| if i <= j { rt.get(j, i) } else { 0.0 })
+}
+
+/// Reflectors applied together by [`qr`].
+const NB_QR: usize = 32;
+
+/// `C -= C V S Vᵀ` for the rows of `C` (`m` values each), where `S` is `T` or its transpose and
+/// `V` (`m x w`) is zero above row `k0`.
+fn apply_block(c: &mut [f64], m: usize, k0: usize, v: &[f64], t: &[f64], transposed: bool) {
+    let w = v.len() / m;
+    let len = m - k0;
+    let v = &v[k0 * w..];
+    let mut vt = vec![0.0; w * len];
+    for (r, row) in v.chunks(w).enumerate() {
+        for (j, x) in row.iter().enumerate() {
+            vt[j * len + r] = *x;
+        }
+    }
+    // S Vᵀ, negated
+    let mut svt = vec![0.0; w * len];
+    for (i, out) in svt.chunks_mut(len).enumerate() {
+        for j in 0..w {
+            let s = if transposed {
+                t[j * w + i]
+            } else {
+                t[i * w + j]
+            };
+            if s != 0.0 {
+                dsml_core::simd::axpy(-s, &vt[j * len..(j + 1) * len], out);
+            }
+        }
+    }
+    let (v, svt) = (PackedB::new(v, w, len, w), PackedB::new(&svt, len, w, len));
+    update_rows(c, m, 2 * w * len, |_, block| {
+        let rows = block.len() / m;
+        let mut cv = vec![0.0; rows * w];
+        v.add_product(&block[k0..], m, rows, w, &mut cv, w);
+        svt.add_product(&cv, w, rows, len, &mut block[k0..], m);
+    });
 }
 
 #[inline]
@@ -286,10 +471,9 @@ pub fn lstsq(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
 /// Symmetric eigen-decomposition. Returns eigenvalues sorted in descending order and
 /// the matching eigenvectors as matrix columns.
 ///
-/// Householder reduction to tridiagonal form followed by the implicit QL algorithm
-/// (EISPACK `tred2` / `tql2`): about 9n³ flops once, instead of O(n³) per Jacobi sweep.
-/// The eigenvector matrix is stored transposed so every inner loop reads contiguous
-/// memory. Only the lower triangle of `a` is read.
+/// Householder reduction to tridiagonal form, in blocks as in LAPACK's `dsytrd`, followed by the
+/// implicit QL algorithm (EISPACK `tql2`), whose rotations are applied to the eigenvectors in
+/// batches and in parallel. Only the lower triangle of `a` is read.
 pub fn eigh(a: &Matrix) -> Result<(Vec<f64>, Matrix)> {
     let n = a.nrows();
     if n != a.ncols() {
@@ -303,23 +487,45 @@ pub fn eigh(a: &Matrix) -> Result<(Vec<f64>, Matrix)> {
             "eigh: matrix has NaN or infinite entries",
         ));
     }
-    // vt[c * n + r] holds V[r][c]; start from the lower triangle mirrored (V = A)
-    let mut vt = vec![0.0; n * n];
-    for r in 0..n {
-        for c in 0..=r {
-            let x = a.get(r, c);
-            vt[c * n + r] = x;
-            vt[r * n + c] = x;
+    let mut m = Matrix::from_fn(n, n, |r, c| a.get(r.max(c), r.min(c)));
+    let (mut d, mut e, reflectors) = tridiagonalize(&mut m);
+    drop(m);
+    let q = form_q(n, &reflectors);
+    // Rows of Q split into narrow blocks, each stored by columns. A rotation of two columns of Q then
+    // combines two short neighbouring slices, and the blocks are independent of each other.
+    let width = (160 * 1024 / (8 * n)).clamp(8, 64) / 8 * 8;
+    let mut blocks: Vec<Vec<f64>> = (0..n.div_ceil(width))
+        .map(|b| {
+            let r0 = b * width;
+            let w = (n - r0).min(width);
+            let mut out = vec![0.0; w * n];
+            for r in 0..w {
+                for (c, v) in q.row(r0 + r).iter().enumerate() {
+                    out[c * w + r] = *v;
+                }
+            }
+            out
+        })
+        .collect();
+    drop(q);
+    tridiagonal_ql(&mut d, &mut e, |rotations| {
+        let work = |b: &mut Vec<f64>| {
+            let w = b.len() / n;
+            dsml_core::simd::rotate_rows(b, w, rotations);
+        };
+        if rotations.len() * n < 200_000 {
+            blocks.iter_mut().for_each(work);
+        } else {
+            dsml_core::parallel::par_chunks_mut_dynamic(&mut blocks, 1, |_, b| work(&mut b[0]));
         }
-    }
-    let mut d = vec![0.0; n];
-    let mut e = vec![0.0; n];
-    tred2(n, &mut vt, &mut d, &mut e);
-    tql2(n, &mut vt, &mut d, &mut e)?;
+    })?;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| d[j].total_cmp(&d[i]));
     let vals: Vec<f64> = order.iter().map(|&i| d[i]).collect();
-    let vecs = Matrix::from_fn(n, n, |r, j| vt[order[j] * n + r]);
+    let vecs = Matrix::from_fn(n, n, |r, j| {
+        let b = &blocks[r / width];
+        b[order[j] * (b.len() / n) + r % width]
+    });
     Ok((vals, vecs))
 }
 
@@ -479,118 +685,165 @@ fn tall_product(a: &Matrix, q: &Matrix) -> Matrix {
     z
 }
 
-/// Householder tridiagonalisation; `vt` (V transposed) becomes the accumulated
-/// orthogonal transform, `d` the diagonal and `e` the sub-diagonal.
-fn tred2(n: usize, vt: &mut [f64], d: &mut [f64], e: &mut [f64]) {
-    // V[r][c] == vt[c * n + r]
-    macro_rules! v {
-        ($r:expr, $c:expr) => {
-            vt[($c) * n + ($r)]
-        };
-    }
-    for j in 0..n {
-        d[j] = v!(n - 1, j);
-    }
-    for i in (1..n).rev() {
-        let mut scale = 0.0;
-        let mut h = 0.0;
-        for k in 0..i {
-            scale += d[k].abs();
-        }
-        if scale == 0.0 {
-            e[i] = d[i - 1];
-            for j in 0..i {
-                d[j] = v!(i - 1, j);
-                v!(i, j) = 0.0;
-                v!(j, i) = 0.0;
+/// Reflectors combined by [`form_q`]: first row, `V` (`(n - first) x w`) and `T` with
+/// `H_1 ... H_w = I - V T Vᵀ`.
+type Reflectors = Vec<(usize, Vec<f64>, Vec<f64>)>;
+
+/// Reduce the symmetric matrix `m` (overwritten) to tridiagonal form: returns the diagonal, the
+/// sub-diagonal (`e[i]` couples `i` and `i + 1`; the last entry is 0) and the reflectors.
+fn tridiagonalize(m: &mut Matrix) -> (Vec<f64>, Vec<f64>, Reflectors) {
+    let n = m.nrows();
+    let (mut d, mut e) = (vec![0.0; n], vec![0.0; n]);
+    let mut out = Vec::new();
+    let last = n.saturating_sub(2); // columns that need a reflector: 0..last
+    for k0 in (0..last).step_by(NB_QR) {
+        let k1 = (k0 + NB_QR).min(last);
+        let w = k1 - k0;
+        // column p of V and W, stored as rows and indexed from row k0 + 1 of the matrix
+        let len = n - k0 - 1;
+        let (mut v, mut u) = (vec![0.0; w * len], vec![0.0; w * len]);
+        let mut t = vec![0.0; w * w];
+        for k in k0..k1 {
+            let p = k - k0;
+            // row k of the matrix with the pending updates V Wᵀ + W Vᵀ applied
+            let mut x = m.row(k)[k..].to_vec();
+            for q in 0..p {
+                let (vq, uq) = (&v[q * len..(q + 1) * len], &u[q * len..(q + 1) * len]);
+                let at = p - 1; // position of row k
+                dsml_core::simd::axpy(-uq[at], &vq[at..], &mut x);
+                dsml_core::simd::axpy(-vq[at], &uq[at..], &mut x);
             }
-        } else {
-            for k in 0..i {
-                d[k] /= scale;
-                h += d[k] * d[k];
+            d[k] = x[0];
+            let h = &mut x[1..];
+            // scaled, so that squaring cannot overflow or underflow
+            let scale = h.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+            if scale == 0.0 {
+                continue; // already tridiagonal here: the reflector is the identity
             }
-            let mut f = d[i - 1];
-            let mut g = h.sqrt();
-            if f > 0.0 {
-                g = -g;
-            }
-            e[i] = scale * g;
-            h -= f * g;
-            d[i - 1] = f - g;
-            for x in e.iter_mut().take(i) {
-                *x = 0.0;
-            }
-            for j in 0..i {
-                f = d[j];
-                v!(j, i) = f;
-                g = e[j] + v!(j, j) * f;
-                let col = &vt[j * n..j * n + i];
-                for k in j + 1..i {
-                    g += col[k] * d[k];
-                    e[k] += col[k] * f;
-                }
-                e[j] = g;
-            }
-            f = 0.0;
-            for j in 0..i {
-                e[j] /= h;
-                f += e[j] * d[j];
-            }
-            let hh = f / (h + h);
-            for j in 0..i {
-                e[j] -= hh * d[j];
-            }
-            for j in 0..i {
-                f = d[j];
-                g = e[j];
-                let col = &mut vt[j * n..j * n + i];
-                for k in j..i {
-                    col[k] -= f * e[k] + g * d[k];
-                }
-                d[j] = v!(i - 1, j);
-                v!(i, j) = 0.0;
-            }
-        }
-        d[i] = h;
-    }
-    // accumulate the transformations
-    for i in 0..n - 1 {
-        v!(n - 1, i) = v!(i, i);
-        v!(i, i) = 1.0;
-        let h = d[i + 1];
-        if h != 0.0 {
-            for k in 0..=i {
-                d[k] = v!(k, i + 1) / h;
-            }
-            // columns j <= i of V are rows of vt before column i + 1
-            let (lo, hi) = vt.split_at_mut((i + 1) * n);
-            let src = &hi[..=i];
-            for j in 0..=i {
-                let dst = &mut lo[j * n..j * n + i + 1];
-                let g: f64 = src.iter().zip(dst.iter()).map(|(a, b)| a * b).sum();
-                for k in 0..=i {
-                    dst[k] -= g * d[k];
+            h.iter_mut().for_each(|v| *v /= scale);
+            let norm = dot(h, h).sqrt();
+            let alpha = if h[0] > 0.0 { -norm } else { norm };
+            e[k] = alpha * scale;
+            h[0] -= alpha;
+            let hn = dot(h, h).sqrt();
+            h.iter_mut().for_each(|v| *v /= hn); // H = I - 2 h hᵀ
+            let h = &*h;
+            // y = 2 (A - V Wᵀ - W Vᵀ) h on the rows below k, then w = y - h (hᵀ y)
+            let mut y = vec![0.0; h.len()];
+            let row = |i: usize| &m.row(k + 1 + i)[k + 1..];
+            if h.len() >= 1200 {
+                let threads = dsml_core::parallel::default_threads();
+                let per = h.len().div_ceil(threads.max(1));
+                dsml_core::parallel::par_chunks_mut(&mut y, per, |c, part| {
+                    for (i, o) in part.iter_mut().enumerate() {
+                        *o = dot(row(c * per + i), h);
+                    }
+                });
+            } else {
+                for (i, o) in y.iter_mut().enumerate() {
+                    *o = dot(row(i), h);
                 }
             }
+            let mut vh = vec![0.0; p];
+            for q in 0..p {
+                let (vq, uq) = (
+                    &v[q * len + p..(q + 1) * len],
+                    &u[q * len + p..(q + 1) * len],
+                );
+                let (a, b) = (dot(vq, h), dot(uq, h));
+                dsml_core::simd::axpy(-b, vq, &mut y);
+                dsml_core::simd::axpy(-a, uq, &mut y);
+                vh[q] = a;
+            }
+            y.iter_mut().for_each(|v| *v *= 2.0);
+            dsml_core::simd::axpy(-dot(h, &y), h, &mut y);
+            for i in 0..p {
+                t[i * w + p] = -2.0 * dot(&t[i * w..i * w + p], &vh);
+            }
+            t[p * w + p] = 2.0;
+            v[p * len + p..(p + 1) * len].copy_from_slice(h);
+            u[p * len + p..(p + 1) * len].copy_from_slice(&y);
         }
-        for k in 0..=i {
-            v!(k, i + 1) = 0.0;
+        // trailing part: A -= V Wᵀ + W Vᵀ
+        let rest = n - k1;
+        let mut right = vec![0.0; 2 * w * rest];
+        let mut left = vec![0.0; 2 * w * rest];
+        for p in 0..w {
+            let (vp, up) = (&v[p * len + w - 1..], &u[p * len + w - 1..]);
+            for r in 0..rest {
+                left[r * 2 * w + p] = vp[r];
+                left[r * 2 * w + w + p] = up[r];
+                right[p * rest + r] = -up[r];
+                right[(w + p) * rest + r] = -vp[r];
+            }
         }
+        let right = PackedB::new(&right, rest, 2 * w, rest);
+        update_rows(
+            &mut m.as_mut_slice()[k1 * n..],
+            n,
+            2 * w * rest,
+            |r0, block| {
+                let rows = block.len() / n;
+                right.add_product(&left[r0 * 2 * w..], 2 * w, rows, rest, &mut block[k1..], n);
+            },
+        );
+        let mut by_row = vec![0.0; w * len];
+        for (p, col) in v.chunks(len).enumerate() {
+            for (r, x) in col.iter().enumerate() {
+                by_row[r * w + p] = *x;
+            }
+        }
+        out.push((k0 + 1, by_row, t));
     }
-    for j in 0..n {
-        d[j] = v!(n - 1, j);
-        v!(n - 1, j) = 0.0;
+    if n >= 2 {
+        d[n - 2] = m.get(n - 2, n - 2);
+        e[n - 2] = m.get(n - 1, n - 2);
     }
-    v!(n - 1, n - 1) = 1.0;
-    e[0] = 0.0;
+    d[n - 1] = m.get(n - 1, n - 1);
+    (d, e, out)
 }
 
-/// Implicit QL iteration on the tridiagonal (`d`, `e`), rotating the columns of V.
-fn tql2(n: usize, vt: &mut [f64], d: &mut [f64], e: &mut [f64]) -> Result<()> {
-    for i in 1..n {
-        e[i - 1] = e[i];
+/// The product of all reflectors.
+fn form_q(n: usize, reflectors: &Reflectors) -> Matrix {
+    let mut q = Matrix::identity(n);
+    for (first, v, t) in reflectors.iter().rev() {
+        let (first, len) = (*first, n - *first);
+        let w = v.len() / len;
+        // Q -= V (T (Vᵀ Q)); rows and columns before `first` are still those of I
+        let mut vt = vec![0.0; w * len];
+        for (r, row) in v.chunks(w).enumerate() {
+            for (j, x) in row.iter().enumerate() {
+                vt[j * len + r] = *x;
+            }
+        }
+        let rows: Vec<f64> = q.as_slice()[first * n..]
+            .chunks(n)
+            .flat_map(|r| r[first..].iter().copied())
+            .collect();
+        let vt = Matrix::from_vec(w, len, vt).expect("w x len");
+        let rows = Matrix::from_vec(len, len, rows).expect("len x len");
+        let tv = Matrix::from_vec(w, w, t.iter().map(|x| -x).collect())
+            .and_then(|t| t.matmul(&vt.matmul(&rows)?))
+            .expect("shapes agree");
+        let tv = PackedB::new(tv.as_slice(), len, w, len);
+        update_rows(
+            &mut q.as_mut_slice()[first * n..],
+            n,
+            w * len,
+            |r0, block| {
+                let k = block.len() / n;
+                tv.add_product(&v[r0 * w..], w, k, len, &mut block[first..], n);
+            },
+        );
     }
-    e[n - 1] = 0.0;
+    q
+}
+
+/// Implicit QL iteration on the tridiagonal (`d`, `e`). The rotations of the eigenvector columns are
+/// handed to `apply` in batches, in order.
+fn tridiagonal_ql(d: &mut [f64], e: &mut [f64], mut apply: impl FnMut(&[Rotation])) -> Result<()> {
+    let n = d.len();
+    let mut rotations: Vec<Rotation> = Vec::new();
     let mut f = 0.0;
     let mut tst1: f64 = 0.0;
     let eps = f64::EPSILON;
@@ -646,14 +899,15 @@ fn tql2(n: usize, vt: &mut [f64], d: &mut [f64], e: &mut [f64]) -> Result<()> {
                     c = p / r;
                     p = c * d[i] - s * g;
                     d[i + 1] = h + s * (c * g + s * d[i]);
-                    // rotate columns i and i + 1 of V (rows i, i + 1 of vt)
-                    let (a, b) = vt.split_at_mut((i + 1) * n);
-                    let (ci, ci1) = (&mut a[i * n..i * n + n], &mut b[..n]);
-                    for (x, y) in ci.iter_mut().zip(ci1.iter_mut()) {
-                        let hv = *y;
-                        *y = s * *x + c * hv;
-                        *x = c * *x - s * hv;
-                    }
+                    rotations.push(Rotation {
+                        row: i as u32,
+                        c,
+                        s,
+                    });
+                }
+                if rotations.len() >= 100_000 {
+                    apply(&rotations);
+                    rotations.clear();
                 }
                 p = -s * s2 * c3 * el1 * e[l] / dl1;
                 e[l] = s * p;
@@ -666,6 +920,7 @@ fn tql2(n: usize, vt: &mut [f64], d: &mut [f64], e: &mut [f64]) -> Result<()> {
         d[l] += f;
         e[l] = 0.0;
     }
+    apply(&rotations);
     Ok(())
 }
 
@@ -704,52 +959,127 @@ pub fn svd(a: &Matrix) -> Result<Svd> {
     Ok(svd_jacobi(a))
 }
 
-/// One-sided Jacobi on `m × n` (`m ≥ n`): columns of `A` are kept as rows of `W` and the
-/// right rotations as rows of `Vᵀ`, so every rotation works on contiguous slices.
+/// Columns `W` of the working matrix and the matching columns of `V`, one after the other: column
+/// `i` is `data[i * (m + n)..]`, its first `m` values belong to `W`.
+struct JacobiBlock {
+    data: Vec<f64>,
+    /// Squared length of the `W` part of every column.
+    norms: Vec<f64>,
+}
+
+/// Orthogonalise columns `p` and `q` (`m` values, then the part of `V`). True if they were not yet.
+#[inline]
+fn jacobi_pair(p: &mut [f64], q: &mut [f64], np: &mut f64, nq: &mut f64, m: usize) -> bool {
+    let gamma = dot(&p[..m], &q[..m]);
+    if gamma.abs() <= 1e-15 * (*np * *nq).sqrt() || gamma == 0.0 {
+        return false;
+    }
+    let zeta = (*nq - *np) / (2.0 * gamma);
+    let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+    let t = if zeta == 0.0 { 1.0 } else { t };
+    let c = 1.0 / (1.0 + t * t).sqrt();
+    dsml_core::simd::rotate_pair(p, q, c, c * t);
+    *np = dot(&p[..m], &p[..m]);
+    *nq = dot(&q[..m], &q[..m]);
+    true
+}
+
+/// All pairs within a block.
+fn jacobi_inside(b: &mut JacobiBlock, len: usize, m: usize) -> bool {
+    let mut rotated = false;
+    for q in 1..b.norms.len() {
+        let (lo, hi) = b.data.split_at_mut(q * len);
+        let (nlo, nhi) = b.norms.split_at_mut(q);
+        for (p, np) in lo.chunks_exact_mut(len).zip(nlo) {
+            rotated |= jacobi_pair(p, &mut hi[..len], np, &mut nhi[0], m);
+        }
+    }
+    rotated
+}
+
+/// All pairs of one column of `a` and one of `b`.
+fn jacobi_between(a: &mut JacobiBlock, b: &mut JacobiBlock, len: usize, m: usize) -> bool {
+    let mut rotated = false;
+    for (p, np) in a.data.chunks_exact_mut(len).zip(&mut a.norms) {
+        for (q, nq) in b.data.chunks_exact_mut(len).zip(&mut b.norms) {
+            rotated |= jacobi_pair(p, q, np, nq, m);
+        }
+    }
+    rotated
+}
+
+/// One-sided Jacobi on `m × n` (`m ≥ n`). The columns are split into blocks. In every step of a
+/// sweep each block meets one other block, so the pairs of blocks can be handled in parallel, and
+/// after a sweep every two columns have met once. The number of blocks depends on `n` only, so
+/// the result does not depend on the number of threads.
 fn svd_jacobi(a: &Matrix) -> Svd {
     let (m, n) = a.shape();
-    let mut w = a.transpose();
-    let mut vt_w = Matrix::identity(n);
-    let rotate = |data: &mut [f64], len: usize, p: usize, q: usize, c: f64, s: f64| {
-        let (lo, hi) = data.split_at_mut(q * len);
-        let (rp, rq) = (&mut lo[p * len..(p + 1) * len], &mut hi[..len]);
-        for (x, y) in rp.iter_mut().zip(rq.iter_mut()) {
-            let (a, b) = (*x, *y);
-            *x = c * a - s * b;
-            *y = s * a + c * b;
-        }
+    let len = m + n;
+    let count = if n < 64 {
+        1
+    } else {
+        (n / 16).clamp(4, 24) / 2 * 2
     };
+    let starts: Vec<usize> = (0..=count).map(|i| i * n / count).collect();
+    let mut blocks: Vec<Option<JacobiBlock>> = starts
+        .windows(2)
+        .map(|r| {
+            let mut data = vec![0.0; (r[1] - r[0]) * len];
+            for (col, j) in data.chunks_exact_mut(len).zip(r[0]..) {
+                (0..m).for_each(|i| col[i] = a.get(i, j));
+                col[m + j] = 1.0;
+            }
+            let norms = data.chunks_exact(len).map(|c| dot(&c[..m], &c[..m]));
+            let norms = norms.collect();
+            Some(JacobiBlock { data, norms })
+        })
+        .collect();
     for _sweep in 0..60 {
         let mut rotated = false;
-        for p in 0..n {
-            for q in p + 1..n {
-                let (alpha, beta, gamma) = {
-                    let (wp, wq) = (w.row(p), w.row(q));
-                    (
-                        dsml_core::simd::dot(wp, wp),
-                        dsml_core::simd::dot(wq, wq),
-                        dsml_core::simd::dot(wp, wq),
-                    )
-                };
-                if gamma.abs() <= 1e-15 * (alpha * beta).sqrt() || gamma == 0.0 {
-                    continue;
+        if count == 1 {
+            rotated = jacobi_inside(blocks[0].as_mut().expect("one block"), len, m);
+        }
+        // round-robin tournament: block 0 stays, the others move one seat per step
+        for step in 0..count.max(1) - 1 {
+            let seat = |i: usize| match i {
+                0 => 0,
+                _ => 1 + (i - 1 + step) % (count - 1),
+            };
+            let pairs: Vec<(usize, usize)> = (0..count / 2)
+                .map(|i| (seat(i), seat(count - 1 - i)))
+                .collect();
+            let tasks: Vec<(JacobiBlock, JacobiBlock)> = pairs
+                .iter()
+                .map(|&(i, j)| {
+                    let mut take = |x: usize| blocks[x].take().expect("each block sits once");
+                    (take(i), take(j))
+                })
+                .collect();
+            let done = dsml_core::parallel::pool_map(tasks, move |(mut p, mut q)| {
+                let mut any = false;
+                if step == 0 {
+                    any |= jacobi_inside(&mut p, len, m);
+                    any |= jacobi_inside(&mut q, len, m);
                 }
-                rotated = true;
-                let zeta = (beta - alpha) / (2.0 * gamma);
-                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
-                let t = if zeta == 0.0 { 1.0 } else { t };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = c * t;
-                rotate(w.as_mut_slice(), m, p, q, c, s);
-                rotate(vt_w.as_mut_slice(), n, p, q, c, s);
+                any |= jacobi_between(&mut p, &mut q, len, m);
+                (p, q, any)
+            });
+            for ((i, j), (p, q, any)) in pairs.into_iter().zip(done) {
+                blocks[i] = Some(p);
+                blocks[j] = Some(q);
+                rotated |= any;
             }
         }
         if !rotated {
             break;
         }
     }
+    let columns: Vec<&[f64]> = blocks
+        .iter()
+        .flat_map(|b| b.as_ref().expect("all are back").data.chunks_exact(len))
+        .collect();
     let mut sv: Vec<(f64, usize)> = (0..n)
-        .map(|p| (dsml_core::simd::dot(w.row(p), w.row(p)).sqrt(), p))
+        .map(|p| (dot(&columns[p][..m], &columns[p][..m]).sqrt(), p))
         .collect();
     sv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut u = Matrix::zeros(m, n);
@@ -757,11 +1087,11 @@ fn svd_jacobi(a: &Matrix) -> Svd {
     let mut s = Vec::with_capacity(n);
     for (k, &(sigma, p)) in sv.iter().enumerate() {
         s.push(sigma);
-        let wp = w.row(p);
+        let (wp, vp) = columns[p].split_at(m);
         for i in 0..m {
             u.set(i, k, if sigma > EPS { wp[i] / sigma } else { 0.0 });
         }
-        vt.row_mut(k).copy_from_slice(vt_w.row(p));
+        vt.row_mut(k).copy_from_slice(vp);
     }
     Svd { u, s, vt }
 }
@@ -1068,6 +1398,64 @@ mod tests {
             .approx_eq(&Matrix::identity(2), 1e-10));
         assert!((det(&a).unwrap() + 6.0).abs() < 1e-10);
         assert_eq!(det(&m(vec![vec![1.0, 2.0], vec![2.0, 4.0]])).unwrap(), 0.0);
+    }
+
+    /// Sizes around the block borders, and one with many blocks.
+    #[test]
+    fn blocked_factorisations_reconstruct_their_input() {
+        let mut rng = dsml_core::Rng::new(3);
+        for n in [1usize, 2, 3, 31, 33, 63, 64, 65, 130, 257] {
+            let a = Matrix::from_fn(n, n, |_, _| rng.normal());
+            let scale = a.frobenius_norm();
+            let (f, perm, _) = lu(&a).unwrap();
+            let l = Matrix::from_fn(n, n, |i, j| match i.cmp(&j) {
+                std::cmp::Ordering::Greater => f.get(i, j),
+                std::cmp::Ordering::Equal => 1.0,
+                std::cmp::Ordering::Less => 0.0,
+            });
+            let u = Matrix::from_fn(n, n, |i, j| if i <= j { f.get(i, j) } else { 0.0 });
+            let pa = a.select_rows(&perm);
+            assert!(
+                l.matmul(&u).unwrap().approx_eq(&pa, 1e-12 * scale),
+                "lu {n}"
+            );
+
+            let mut spd = a.matmul(&a.transpose()).unwrap();
+            (0..n).for_each(|i| spd.set(i, i, spd.get(i, i) + 1.0));
+            // only the lower triangle may be read
+            let mut lower = spd.clone();
+            (0..n).for_each(|i| lower.row_mut(i)[i + 1..].fill(f64::NAN));
+            let l = cholesky(&lower).unwrap();
+            let back = l.matmul(&l.transpose()).unwrap();
+            assert!(back.approx_eq(&spd, 1e-12 * scale * scale), "cholesky {n}");
+            assert!((0..n).all(|i| l.row(i)[i + 1..].iter().all(|v| *v == 0.0)));
+
+            let sym = Matrix::from_fn(n, n, |i, j| a.get(i, j) + a.get(j, i));
+            let (vals, vecs) = eigh(&sym).unwrap();
+            let av = sym.matmul(&vecs).unwrap();
+            let vd = Matrix::from_fn(n, n, |i, j| vecs.get(i, j) * vals[j]);
+            assert!(av.approx_eq(&vd, 1e-12 * scale), "eigh {n}");
+            let eye = Matrix::identity(n);
+            let vtv = vecs.transpose().matmul(&vecs).unwrap();
+            assert!(vtv.approx_eq(&eye, 1e-12), "eigenvectors {n}");
+
+            for m in [n, 2 * n + 1] {
+                let b = Matrix::from_fn(m, n, |_, _| rng.normal());
+                let (q, r) = qr(&b).unwrap();
+                assert!(q.matmul(&r).unwrap().approx_eq(&b, 1e-12 * scale), "qr {n}");
+                let qtq = q.transpose().matmul(&q).unwrap();
+                assert!(qtq.approx_eq(&eye, 1e-12), "Q {n}");
+                let d = svd(&b).unwrap();
+                let us = Matrix::from_fn(m, n, |i, j| d.u.get(i, j) * d.s[j]);
+                assert!(
+                    us.matmul(&d.vt).unwrap().approx_eq(&b, 1e-12 * scale),
+                    "svd {n}"
+                );
+                let utu = d.u.transpose().matmul(&d.u).unwrap();
+                assert!(utu.approx_eq(&eye, 1e-11), "U {n}");
+                assert!(d.s.windows(2).all(|w| w[0] >= w[1]));
+            }
+        }
     }
 
     #[test]

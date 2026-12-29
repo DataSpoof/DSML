@@ -44,16 +44,59 @@ pub fn iou(a: &BBox, b: &BBox) -> f32 {
 pub fn nms(boxes: &[BBox], iou_thresh: f32) -> Vec<usize> {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&a, &b| boxes[b].score.total_cmp(&boxes[a].score));
-    let mut keep: Vec<usize> = vec![];
-    for i in order {
-        if keep
-            .iter()
-            .all(|&k| boxes[k].class != boxes[i].class || iou(&boxes[k], &boxes[i]) <= iou_thresh)
-        {
-            keep.push(i);
+    // the kept boxes of every class, in groups of eight that are compared at once
+    let mut kept: std::collections::HashMap<usize, Vec<BoxGroup>> = Default::default();
+    order.retain(|&i| {
+        let b = &boxes[i];
+        let groups = kept.entry(b.class).or_default();
+        if dsml_core::simd::vectorize(|| groups.iter().any(|g| g.overlaps(b, iou_thresh))) {
+            return false;
         }
+        match groups.last_mut() {
+            Some(g) if g.len < 8 => g.push(b),
+            _ => {
+                let mut g = BoxGroup::default();
+                g.push(b);
+                groups.push(g);
+            }
+        }
+        true
+    });
+    order
+}
+
+/// Up to eight boxes with their coordinates stored together.
+#[derive(Default)]
+struct BoxGroup {
+    len: usize,
+    x1: [f32; 8],
+    y1: [f32; 8],
+    x2: [f32; 8],
+    y2: [f32; 8],
+    area: [f32; 8],
+}
+impl BoxGroup {
+    fn push(&mut self, b: &BBox) {
+        let i = self.len;
+        (self.x1[i], self.y1[i], self.x2[i], self.y2[i]) = (b.x1, b.y1, b.x2, b.y2);
+        self.area[i] = b.area();
+        self.len += 1;
     }
-    keep
+    /// Whether the [`iou`] of `b` with any of the boxes is not at most `threshold`.
+    #[inline(always)]
+    fn overlaps(&self, b: &BBox, threshold: f32) -> bool {
+        let area = b.area();
+        let mut hit = [false; 8];
+        for (i, hit) in hit.iter_mut().enumerate() {
+            let iw = (self.x2[i].min(b.x2) - self.x1[i].max(b.x1)).max(0.0);
+            let ih = (self.y2[i].min(b.y2) - self.y1[i].max(b.y1)).max(0.0);
+            let inter = iw * ih;
+            let union = self.area[i] + area - inter;
+            let iou = if union <= 0.0 { 0.0 } else { inter / union };
+            *hit = iou > threshold || iou.is_nan();
+        }
+        hit[..self.len].contains(&true)
+    }
 }
 
 /// Mean average precision at an IoU threshold over (predictions, ground truths) per image (VOC all-point AP, single class).

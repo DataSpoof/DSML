@@ -1,5 +1,6 @@
 //! FFT, windows and short-time Fourier transform.
 
+use dsml_core::fft::{Fft, RealFft};
 use std::f64::consts::PI;
 
 /// Complex number (re, im).
@@ -18,51 +19,22 @@ impl C {
     pub fn abs(self) -> f64 {
         self.norm_sqr().sqrt()
     }
-    fn mul(self, o: C) -> C {
-        C::new(
-            self.re * o.re - self.im * o.im,
-            self.re * o.im + self.im * o.re,
-        )
-    }
 }
 
-/// In-place iterative radix-2 Cooley–Tukey FFT. Length must be a power of two.
+/// In-place FFT. Length must be a power of two.
 pub fn fft_in_place(x: &mut [C], inverse: bool) {
     let n = x.len();
-    assert!(n.is_power_of_two(), "FFT length must be a power of two");
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            x.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let ang = 2.0 * PI / len as f64 * if inverse { 1.0 } else { -1.0 };
-        let wl = C::new(ang.cos(), ang.sin());
-        for start in (0..n).step_by(len) {
-            let mut w = C::new(1.0, 0.0);
-            for k in 0..len / 2 {
-                let u = x[start + k];
-                let v = x[start + k + len / 2].mul(w);
-                x[start + k] = C::new(u.re + v.re, u.im + v.im);
-                x[start + k + len / 2] = C::new(u.re - v.re, u.im - v.im);
-                w = w.mul(wl);
-            }
-        }
-        len <<= 1;
-    }
+    let mut re: Vec<f64> = x.iter().map(|c| c.re).collect();
+    let mut im: Vec<f64> = x.iter().map(|c| c.im).collect();
+    let fft = Fft::new(n);
     if inverse {
-        for v in x.iter_mut() {
-            v.re /= n as f64;
-            v.im /= n as f64;
-        }
+        fft.forward(&mut im, &mut re);
+    } else {
+        fft.forward(&mut re, &mut im);
+    }
+    let scale = if inverse { n as f64 } else { 1.0 };
+    for ((c, re), im) in x.iter_mut().zip(re).zip(im) {
+        *c = C::new(re / scale, im / scale);
     }
 }
 
@@ -107,6 +79,19 @@ pub fn window(kind: Window, n: usize) -> Vec<f32> {
 
 /// STFT power spectrogram: frames × (n_fft/2 + 1). `n_fft` must be a power of two.
 pub fn power_spectrogram(x: &[f32], n_fft: usize, hop: usize, win: Window) -> Vec<Vec<f32>> {
+    map_power_frames(x, n_fft, hop, win, <[f32]>::to_vec)
+}
+
+/// `f` of the power spectrum of every frame, in order.
+pub(crate) fn map_power_frames<R: Send>(
+    x: &[f32],
+    n_fft: usize,
+    hop: usize,
+    win: Window,
+    f: impl Fn(&[f32]) -> R + Sync,
+) -> Vec<R> {
+    /// Frames per task.
+    const BLOCK: usize = 64;
     let w = window(win, n_fft);
     let hop = hop.max(1);
     // frames start at 0, hop, 2·hop, … while they fit; a signal shorter than one frame gives
@@ -116,27 +101,35 @@ pub fn power_spectrogram(x: &[f32], n_fft: usize, hop: usize, win: Window) -> Ve
     } else {
         (x.len() - n_fft) / hop + 1
     };
-    let threads = if n_frames * n_fft >= 1 << 16 {
+    let threads = if n_frames * n_fft >= 1 << 18 {
         dsml_core::parallel::default_threads()
     } else {
         1
     };
-    dsml_core::parallel::par_range(n_frames, threads, |f| {
-        let start = f * hop;
-        let mut buf: Vec<C> = (0..n_fft)
-            .map(|i| {
-                C::new(
-                    (x.get(start + i).copied().unwrap_or(0.0) * w[i]) as f64,
-                    0.0,
-                )
-            })
-            .collect();
-        fft_in_place(&mut buf, false);
-        buf[..n_fft / 2 + 1]
-            .iter()
-            .map(|c| c.norm_sqr() as f32)
-            .collect()
-    })
+    if n_fft < 2 {
+        assert!(n_fft == 1, "FFT length must be a power of two");
+        let power = |i: usize| (x.get(i * hop).copied().unwrap_or(0.0) * w[0]).powi(2);
+        return (0..n_frames).map(|i| f(&[power(i)])).collect();
+    }
+    let fft = RealFft::new(n_fft);
+    let bins = n_fft / 2 + 1;
+    let blocks = dsml_core::parallel::par_range(n_frames.div_ceil(BLOCK), threads, |b| {
+        let (mut re, mut im) = (vec![0.0; bins], vec![0.0; bins]);
+        let mut scratch = vec![0.0; n_fft];
+        let mut power = vec![0.0f32; bins];
+        let frames = b * BLOCK..((b + 1) * BLOCK).min(n_frames);
+        let frame = |i: usize| {
+            let x = x.get(i * hop..).unwrap_or(&[]);
+            let sample = |j: usize| (x.get(j).copied().unwrap_or(0.0) * w[j]) as f64;
+            fft.forward(sample, &mut re, &mut im, &mut scratch);
+            for ((p, re), im) in power.iter_mut().zip(&re).zip(&im) {
+                *p = (re * re + im * im) as f32;
+            }
+            f(&power)
+        };
+        frames.map(frame).collect::<Vec<R>>()
+    });
+    blocks.into_iter().flatten().collect()
 }
 
 /// Frequency (Hz) of each STFT bin.

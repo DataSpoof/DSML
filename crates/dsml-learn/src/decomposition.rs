@@ -184,15 +184,24 @@ impl IncrementalPCA {
     }
     pub fn partial_fit(&mut self, x: &Matrix) -> Result<()> {
         dsml_core::validation::check_finite(x, "X")?;
-        let (m, d) = x.shape();
+        self.merge(&Self::reduce(x))
+    }
+    /// The number of rows and the means of a batch, and the triangular factor of its centred
+    /// rows, which stands in for them in the SVD.
+    fn reduce(x: &Matrix) -> (usize, Vec<f64>, Matrix) {
+        let means = x.col_means();
+        let r = linalg::qr_r(&center(x, &means));
+        (x.nrows(), means, r)
+    }
+    fn merge(&mut self, (m, bm, r): &(usize, Vec<f64>, Matrix)) -> Result<()> {
+        let (m, d) = (*m, bm.len());
         let n = self.n_samples_seen_;
-        let bm = x.col_means();
         let new_mean: Vec<f64> = if n == 0 {
             bm.clone()
         } else {
             self.mean_
                 .iter()
-                .zip(&bm)
+                .zip(bm)
                 .map(|(a, b)| (a * n as f64 + b * m as f64) / (n + m) as f64)
                 .collect()
         };
@@ -202,21 +211,13 @@ impl IncrementalPCA {
                 rows.push(self.components_.row(k).iter().map(|v| v * s).collect());
             }
         }
-        for r in x.rows_iter() {
-            rows.push(r.iter().zip(&bm).map(|(a, b)| a - b).collect());
-        }
+        rows.extend(r.rows_iter().map(<[f64]>::to_vec));
         if n > 0 {
             let f = ((n * m) as f64 / (n + m) as f64).sqrt();
-            rows.push(
-                self.mean_
-                    .iter()
-                    .zip(&bm)
-                    .map(|(a, b)| f * (a - b))
-                    .collect(),
-            );
+            let shift = self.mean_.iter().zip(bm);
+            rows.push(shift.map(|(a, b)| f * (a - b)).collect());
         }
-        let stacked = Matrix::from_rows(rows)?;
-        let svd = linalg::svd(&stacked)?;
+        let svd = linalg::svd(&Matrix::from_rows(rows)?)?;
         let k = self.n_components.min(d).min(svd.s.len());
         self.components_ = Matrix::from_fn(k, d, |i, j| svd.vt.get(i, j));
         self.singular_values_ = svd.s[..k].to_vec();
@@ -238,11 +239,15 @@ impl Transformer for IncrementalPCA {
     fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
         self.n_samples_seen_ = 0;
         let bs = self.batch_size.max(self.n_components + 1);
-        let mut start = 0;
-        while start < x.nrows() {
-            let end = (start + bs).min(x.nrows());
-            self.partial_fit(&x.select_rows(&(start..end).collect::<Vec<_>>()))?;
-            start = end;
+        dsml_core::validation::check_finite(x, "X")?;
+        // the batches are reduced in parallel and merged in order
+        let threads = dsml_core::parallel::default_threads();
+        let batches = dsml_core::parallel::par_range(x.nrows().div_ceil(bs), threads, |b| {
+            let rows: Vec<usize> = (b * bs..((b + 1) * bs).min(x.nrows())).collect();
+            Self::reduce(&x.select_rows(&rows))
+        });
+        for b in &batches {
+            self.merge(b)?;
         }
         Ok(())
     }
@@ -289,26 +294,108 @@ pub fn randomized_svd(
 ) -> Result<(Matrix, Vec<f64>, Matrix)> {
     let (_, n) = a.shape();
     let l = (k + n_oversamples).min(n).min(a.nrows());
+    if l == n {
+        // the sample would span all columns: compute the exact decomposition instead
+        let svd = linalg::svd(&tall_r(a))?;
+        let kk = k.min(svd.s.len());
+        let vt = Matrix::from_fn(kk, n, |i, j| svd.vt.get(i, j));
+        // u = A v / s, orthonormalised again for the directions with tiny singular values
+        let (mut u, r) = tall_qr(&a.matmul(&vt.transpose())?)?;
+        for i in 0..u.nrows() {
+            for (j, v) in u.row_mut(i).iter_mut().enumerate() {
+                *v *= if r.get(j, j) < 0.0 { -1.0 } else { 1.0 };
+            }
+        }
+        return Ok((u, svd.s[..kk].to_vec(), vt));
+    }
     let omega = Matrix::from_fn(n, l, |_, _| rng.normal());
     let mut y = a.matmul(&omega)?;
-    let at = if n_iter > 0 {
-        a.transpose()
-    } else {
-        Matrix::zeros(0, 0)
-    };
     for _ in 0..n_iter {
-        let (q, _) = linalg::qr(&y)?;
-        let z = at.matmul(&q)?;
+        let (q, _) = tall_qr(&y)?;
+        let z = crate::common::cross_product(a, &q);
         let (qz, _) = linalg::qr(&z)?;
         y = a.matmul(&qz)?;
     }
-    let (q, _) = linalg::qr(&y)?;
-    let b = q.transpose().matmul(a)?;
+    let (q, _) = tall_qr(&y)?;
+    let b = crate::common::cross_product(&q, a);
     let svd = linalg::svd(&b)?;
     let kk = k.min(svd.s.len());
     let u = q.matmul(&svd.u)?.select_cols(&(0..kk).collect::<Vec<_>>());
     let vt = Matrix::from_fn(kk, n, |i, j| svd.vt.get(i, j));
     Ok((u, svd.s[..kk].to_vec(), vt))
+}
+
+/// Rows per block for the QR of a tall matrix with `n` columns.
+fn tall_block(n: usize) -> usize {
+    (8 * n).max(4096)
+}
+/// The triangular factors of blocks of rows, stacked: the same `AᵀA`, singular values and right
+/// singular vectors as `A`, with far fewer rows.
+fn tall_r(a: &Matrix) -> Matrix {
+    let (m, n) = a.shape();
+    let block = tall_block(n);
+    if m <= 2 * block {
+        return linalg::qr_r(a);
+    }
+    let threads = crate::common::threads_for(m * n);
+    let parts = dsml_core::parallel::par_range(m.div_ceil(block), threads, |b| {
+        let rows: Vec<usize> = (b * block..((b + 1) * block).min(m)).collect();
+        linalg::qr_r(&a.select_rows(&rows))
+    });
+    let rows = parts
+        .iter()
+        .flat_map(|r| r.rows_iter().map(<[f64]>::to_vec));
+    tall_r(&Matrix::from_rows(rows.collect()).expect("equal row lengths"))
+}
+/// Thin QR; tall matrices are factored in blocks of rows on all cores, then the stacked
+/// triangular factors.
+fn tall_qr(a: &Matrix) -> Result<(Matrix, Matrix)> {
+    let (m, n) = a.shape();
+    let block = tall_block(n);
+    if m <= 2 * block || n == 0 {
+        return linalg::qr(a);
+    }
+    let threads = crate::common::threads_for(m * n);
+    // equal blocks, so that each has at least n rows
+    let blocks = m / block;
+    let start = |b: usize| b * m / blocks;
+    let parts = dsml_core::parallel::par_range(blocks, threads, |b| {
+        let rows: Vec<usize> = (start(b)..start(b + 1)).collect();
+        linalg::qr(&a.select_rows(&rows))
+    });
+    let parts: Vec<(Matrix, Matrix)> = parts.into_iter().collect::<Result<_>>()?;
+    let rows = parts
+        .iter()
+        .flat_map(|(_, r)| r.rows_iter().map(<[f64]>::to_vec));
+    let (q, r) = tall_qr(&Matrix::from_rows(rows.collect())?)?;
+    let qs = dsml_core::parallel::par_range(blocks, threads, |b| {
+        let rows: Vec<usize> = (b * n..(b + 1) * n).collect();
+        parts[b].0.matmul_serial(&q.select_rows(&rows))
+    });
+    let mut data = Vec::with_capacity(m * n);
+    for q in qs {
+        data.extend_from_slice(q?.as_slice());
+    }
+    Ok((Matrix::from_vec(m, n, data)?, r))
+}
+
+/// Population variance of every column.
+fn column_variances(x: &Matrix) -> Vec<f64> {
+    let (n, d) = x.shape();
+    let sums = |mean: &[f64], power: i32| {
+        crate::common::sum_blocks(n, d, 4 * n * d, |rows, sums| {
+            for i in rows {
+                for ((s, v), m) in sums.iter_mut().zip(x.row(i)).zip(mean) {
+                    *s += (v - m).powi(power);
+                }
+            }
+        })
+        .into_iter()
+        .map(|s| s / n as f64)
+        .collect::<Vec<f64>>()
+    };
+    let mean = sums(&vec![0.0; d], 1);
+    sums(&mean, 2)
 }
 hyper_params!(TruncatedSVD, "TruncatedSVD"; n_components: usize, n_iter: usize, random_state: opt_u64);
 impl Transformer for TruncatedSVD {
@@ -319,18 +406,12 @@ impl Transformer for TruncatedSVD {
         dsml_core::validation::check_finite(x, "X")?;
         let mut rng = Rng::from_option(self.random_state);
         let (u, s, vt) = randomized_svd(x, self.n_components, 10, self.n_iter, &mut rng)?;
-        let z = u.matmul(&Matrix::from_fn(s.len(), s.len(), |i, j| {
-            if i == j {
-                s[i]
-            } else {
-                0.0
-            }
-        }))?;
-        let total_var: f64 = (0..x.ncols())
-            .map(|j| dsml_numerical::stats::variance(&x.col(j), 0))
-            .sum();
-        self.explained_variance_ratio_ = (0..z.ncols())
-            .map(|j| dsml_numerical::stats::variance(&z.col(j), 0) / total_var.max(1e-300))
+        // the variances of the projected data u · diag(s)
+        let total_var: f64 = column_variances(x).iter().sum();
+        self.explained_variance_ratio_ = column_variances(&u)
+            .iter()
+            .zip(&s)
+            .map(|(v, s)| v * s * s / total_var.max(1e-300))
             .collect();
         self.components_ = vt;
         self.singular_values_ = s;
@@ -618,6 +699,7 @@ fn gram_rows(f: &Matrix) -> Matrix {
 /// minimising ½‖X − AᵀF‖² for fixed A, given `g = AAᵀ` (k × k) and `b = AX` (k × m):
 /// `f[r] = max(0, f[r] + (b[r] − Σ_q g[r,q] f[q]) / g[r,r])`, rows updated in place.
 /// Returns the largest change relative to the largest entry.
+#[inline(always)]
 fn hals_rows(f: &mut Matrix, g: &Matrix, b: &Matrix) -> f64 {
     let (k, m) = f.shape();
     let mut num = vec![0.0; m];
@@ -646,6 +728,55 @@ fn hals_rows(f: &mut Matrix, g: &Matrix, b: &Matrix) -> f64 {
     max_change / max_val.max(1e-300)
 }
 
+/// Some rows of `X` and `W` (both transposed), small enough to stay in the cache while they are
+/// updated: given `H`, the rows of `W` do not depend on each other.
+struct NmfTile {
+    xt: Matrix,
+    wt: Matrix,
+    wtw: Matrix,
+    /// `XᵀW` of these rows (d × k).
+    xtw: Matrix,
+}
+
+impl NmfTile {
+    const ROWS: usize = 256;
+
+    fn new(x: &Matrix, w: &Matrix, start: usize) -> Self {
+        let len = Self::ROWS.min(x.nrows() - start);
+        let part = |m: &Matrix| Matrix::from_fn(m.ncols(), len, |c, r| m.get(start + r, c));
+        let mut tile = NmfTile {
+            xt: part(x),
+            wt: part(w),
+            wtw: Matrix::zeros(0, 0),
+            xtw: Matrix::zeros(0, 0),
+        };
+        tile.products();
+        tile
+    }
+    fn products(&mut self) {
+        self.wtw = gram_rows(&self.wt);
+        let xtw = self.xt.matmul_serial(&self.wt.transpose());
+        self.xtw = xtw.expect("same number of rows");
+    }
+    /// One sweep over these rows of `W` for fixed `H`.
+    fn update(&mut self, h: &Matrix, hht: &Matrix) {
+        let hxt = h.matmul_serial(&self.xt).expect("same number of features");
+        dsml_core::simd::vectorize(|| hals_rows(&mut self.wt, hht, &hxt));
+        self.products();
+    }
+    /// `WᵀW` and `WᵀX`.
+    fn totals(tiles: &[NmfTile], k: usize, d: usize) -> (Matrix, Matrix) {
+        let (mut wtw, mut xtw) = (Matrix::zeros(k, k), Matrix::zeros(d, k));
+        for t in tiles {
+            for (sum, part) in [(&mut wtw, &t.wtw), (&mut xtw, &t.xtw)] {
+                let sum = sum.as_mut_slice().iter_mut();
+                sum.zip(part.as_slice()).for_each(|(a, b)| *a += b);
+            }
+        }
+        (wtw, xtw.transpose())
+    }
+}
+
 impl Transformer for NMF {
     fn name(&self) -> &'static str {
         "NMF"
@@ -664,29 +795,38 @@ impl Transformer for NMF {
             .max(1e-6);
         let w = Matrix::from_fn(x.nrows(), k, |_, _| scale * rng.next_f64() + 1e-3);
         let mut h = Matrix::from_fn(k, x.ncols(), |_, _| scale * rng.next_f64() + 1e-3);
-        let mut wt = w.transpose(); // k × n: W kept transposed so its rows are contiguous
-        let xt = x.transpose();
+        let mut tiles: Vec<NmfTile> = (0..x.nrows())
+            .step_by(NmfTile::ROWS)
+            .map(|start| NmfTile::new(x, &w, start))
+            .collect();
+        drop(w);
+        let (mut wtw, mut wtx) = NmfTile::totals(&tiles, k, x.ncols());
         let x_norm2 = x.as_slice().iter().map(|v| v * v).sum::<f64>();
         // stop as scikit-learn does: when ten iterations improve the error by less than
         // `tol` relative to the error at the first check
         let (mut prev, mut first) = (f64::INFINITY, None::<f64>);
         for it in 0..self.max_iter {
             // H given W: g = WᵀW, b = WᵀX
-            let wtx = wt.matmul(x)?;
-            hals_rows(&mut h, &gram_rows(&wt), &wtx);
-            // W given H, on Wᵀ: g = HHᵀ, b = HXᵀ
+            hals_rows(&mut h, &wtw, &wtx);
+            // W given H: g = HHᵀ, b = HXᵀ
             let hht = gram_rows(&h);
-            hals_rows(&mut wt, &hht, &h.matmul(&xt)?);
+            if x.len() < 100_000 {
+                tiles.iter_mut().for_each(|t| t.update(&h, &hht));
+            } else {
+                dsml_core::parallel::par_chunks_mut_dynamic(&mut tiles, 4, |_, tiles| {
+                    tiles.iter_mut().for_each(|t| t.update(&h, &hht));
+                });
+            }
+            (wtw, wtx) = NmfTile::totals(&tiles, k, x.ncols());
             if it % 10 == 0 || it + 1 == self.max_iter {
                 // ‖X − WH‖² = ‖X‖² − 2⟨WᵀX, H⟩ + ⟨WᵀW, HHᵀ⟩, without forming WH
-                let wtx = wt.matmul(x)?;
                 let cross: f64 = wtx
                     .as_slice()
                     .iter()
                     .zip(h.as_slice())
                     .map(|(a, b)| a * b)
                     .sum();
-                let quad: f64 = gram_rows(&wt)
+                let quad: f64 = wtw
                     .as_slice()
                     .iter()
                     .zip(hht.as_slice())
@@ -793,7 +933,9 @@ impl Transformer for FactorAnalysis {
 }
 
 // ================================================================ Manifold learning
-/// Exact t-SNE (O(n²)); suitable for up to a few thousand points.
+/// t-SNE. By default the gradient is exact, which takes O(n²) time and memory and suits up to
+/// 5,000 points. With `method = "barnes_hut"` (1 to 3 components) distant points are
+/// summarised as groups, which is O(n log n): much faster for many points, slightly approximate.
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct TSNE {
     pub n_components: usize,
@@ -803,6 +945,13 @@ pub struct TSNE {
     pub early_exaggeration: f64,
     pub random_state: Option<u64>,
     pub kl_divergence_: f64,
+    /// `"exact"` (the default) or `"barnes_hut"`.
+    #[state(default)]
+    pub method: String,
+    /// Barnes–Hut accuracy: a group of points counts as one when its width is below `angle` times
+    /// its distance. Smaller is more accurate and slower; the default is 0.5.
+    #[state(default)]
+    pub angle: f64,
 }
 impl Default for TSNE {
     fn default() -> Self {
@@ -814,149 +963,490 @@ impl Default for TSNE {
             early_exaggeration: 12.0,
             random_state: Some(0),
             kl_divergence_: 0.0,
+            method: "exact".into(),
+            angle: 0.5,
         }
     }
 }
+
+/// `exp(-beta d2)`, normalised to sum 1, with `beta` such that the entropy is `target`. `skip` is
+/// left out.
+fn perplexity_row(d2: &[f64], skip: Option<usize>, target: f64) -> Vec<f64> {
+    let (mut lo, mut hi, mut beta) = (0.0, f64::INFINITY, 1.0);
+    for _ in 0..100 {
+        let (mut sum, mut h) = (0.0, 0.0);
+        for (j, d) in d2.iter().enumerate() {
+            if skip != Some(j) {
+                let v = (-d * beta).exp();
+                sum += v;
+                h += beta * d * v;
+            }
+        }
+        let entropy = sum.max(1e-300).ln() + h / sum.max(1e-300);
+        if (entropy - target).abs() < 1e-5 {
+            break;
+        }
+        if entropy > target {
+            lo = beta;
+            beta = if hi.is_infinite() {
+                beta * 2.0
+            } else {
+                (beta + hi) / 2.0
+            };
+        } else {
+            hi = beta;
+            beta = (beta + lo) / 2.0;
+        }
+    }
+    let mut row: Vec<f64> = d2.iter().map(|d| (-d * beta).exp()).collect();
+    if let Some(i) = skip {
+        row[i] = 0.0;
+    }
+    let s = row.iter().sum::<f64>().max(1e-300);
+    row.iter_mut().for_each(|v| *v /= s);
+    row
+}
+
+const TSNE_LANES: usize = 8;
+
+/// Exact forces on point `i`. `y` holds the coordinates one dimension after the other, each padded
+/// to `m` values; `mask` is 0 for the padding. Writes `Σ p w (yᵢ - yⱼ)` to `attr` and
+/// `Σ w² (yᵢ - yⱼ)` to `rep` with `w = 1 / (1 + |yᵢ - yⱼ|²)`, and returns `Σ w` over `j ≠ i`.
+#[inline(always)]
+fn exact_forces(
+    i: usize,
+    y: &[f64],
+    p: &[f64],
+    mask: &[f64],
+    attr: &mut [f64],
+    rep: &mut [f64],
+) -> f64 {
+    const L: usize = TSNE_LANES;
+    let m = mask.len();
+    let dim = attr.len();
+    let mut total = [0.0f64; L];
+    // sums per dimension and lane; four dimensions at a time
+    for (d0, (attr, rep)) in attr.chunks_mut(4).zip(rep.chunks_mut(4)).enumerate() {
+        let (mut sa, mut sr) = ([[0.0f64; L]; 4], [[0.0f64; L]; 4]);
+        for j in (0..m).step_by(L) {
+            let mut w = [1.0f64; L];
+            for col in y.chunks_exact(m).take(dim) {
+                let yi = col[i];
+                for (w, v) in w.iter_mut().zip(&col[j..j + L]) {
+                    *w += (yi - v) * (yi - v);
+                }
+            }
+            for (w, k) in w.iter_mut().zip(&mask[j..j + L]) {
+                *w = k / *w;
+            }
+            if d0 == 0 {
+                for (t, w) in total.iter_mut().zip(&w) {
+                    *t += w;
+                }
+            }
+            let p = &p[j..j + L];
+            for k in 0..attr.len() {
+                let col = &y[(4 * d0 + k) * m..][..m];
+                let (yi, col) = (col[i], &col[j..j + L]);
+                for l in 0..L {
+                    let f = w[l] * (yi - col[l]);
+                    sa[k][l] += p[l] * f;
+                    sr[k][l] += w[l] * f;
+                }
+            }
+        }
+        for k in 0..attr.len() {
+            attr[k] = sa[k].iter().sum();
+            rep[k] = sr[k].iter().sum();
+        }
+    }
+    total.iter().sum::<f64>() - 1.0
+}
+
+/// A group of nearby points of [`CellTree`].
+struct TreeCell {
+    centre: [f64; 3],
+    /// Points `start..end` in tree order.
+    start: usize,
+    end: usize,
+    width: f64,
+    /// Children are consecutive; none for a leaf.
+    first_child: usize,
+    children: usize,
+}
+
+/// A quadtree (octree in three dimensions) over the embedding, rebuilt in every iteration.
+struct CellTree {
+    cells: Vec<TreeCell>,
+    /// Original index of every point, in tree order.
+    order: Vec<usize>,
+    points: Vec<[f64; 3]>,
+}
+
+impl CellTree {
+    const LEAF: usize = 8;
+
+    fn new(points: Vec<[f64; 3]>) -> Self {
+        let n = points.len();
+        let mut tree = CellTree {
+            cells: vec![],
+            order: (0..n).collect(),
+            points,
+        };
+        let root = tree.cell(0, n);
+        tree.cells.push(root);
+        let mut scratch = Vec::with_capacity(n);
+        let mut at = 0;
+        while at < tree.cells.len() {
+            tree.split(at, &mut scratch);
+            at += 1;
+        }
+        tree
+    }
+    fn cell(&self, start: usize, end: usize) -> TreeCell {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut centre = [0.0; 3];
+        for p in &self.points[start..end] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+                centre[k] += p[k];
+            }
+        }
+        centre.iter_mut().for_each(|c| *c /= (end - start) as f64);
+        TreeCell {
+            centre,
+            start,
+            end,
+            width: (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max),
+            first_child: 0,
+            children: 0,
+        }
+    }
+    fn split(&mut self, at: usize, scratch: &mut Vec<(usize, usize, [f64; 3])>) {
+        let (start, end) = (self.cells[at].start, self.cells[at].end);
+        if end - start <= Self::LEAF {
+            return;
+        }
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in &self.points[start..end] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let mid: [f64; 3] = std::array::from_fn(|k| lo[k] + (hi[k] - lo[k]) / 2.0);
+        let part = |p: &[f64; 3]| {
+            (0..3)
+                .map(|k| usize::from(p[k] > mid[k]) << k)
+                .sum::<usize>()
+        };
+        let mut counts = [0usize; 8];
+        scratch.clear();
+        for (o, p) in self.order[start..end].iter().zip(&self.points[start..end]) {
+            let k = part(p);
+            counts[k] += 1;
+            scratch.push((k, *o, *p));
+        }
+        if counts.contains(&(end - start)) {
+            return; // coinciding points
+        }
+        let mut offsets = [start; 8];
+        for k in 1..8 {
+            offsets[k] = offsets[k - 1] + counts[k - 1];
+        }
+        let mut next = offsets;
+        for &(k, o, p) in scratch.iter() {
+            self.order[next[k]] = o;
+            self.points[next[k]] = p;
+            next[k] += 1;
+        }
+        self.cells[at].first_child = self.cells.len();
+        for k in 0..8 {
+            if counts[k] > 0 {
+                let child = self.cell(offsets[k], next[k]);
+                self.cells.push(child);
+                self.cells[at].children += 1;
+            }
+        }
+    }
+    /// `Σ w² (y - yⱼ)` and `Σ w` over the other points, for the point at position `t`.
+    fn repulsion(&self, t: usize, angle: f64, stack: &mut Vec<usize>) -> ([f64; 3], f64) {
+        let y = self.points[t];
+        let (mut force, mut total) = ([0.0; 3], 0.0);
+        let mut add = |c: &[f64; 3], count: f64| {
+            let d: [f64; 3] = std::array::from_fn(|k| y[k] - c[k]);
+            let w = 1.0 / (1.0 + d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            total += count * w;
+            for k in 0..3 {
+                force[k] += count * w * w * d[k];
+            }
+        };
+        stack.clear();
+        stack.push(0);
+        while let Some(at) = stack.pop() {
+            let c = &self.cells[at];
+            let own = (c.start..c.end).contains(&t);
+            let d2: f64 = (0..3).map(|k| (y[k] - c.centre[k]).powi(2)).sum();
+            if !own && c.width * c.width < angle * angle * d2 {
+                add(&c.centre, (c.end - c.start) as f64);
+            } else if c.children > 0 {
+                stack.extend(c.first_child..c.first_child + c.children);
+            } else {
+                for (j, p) in (c.start..c.end).zip(&self.points[c.start..c.end]) {
+                    if j != t {
+                        add(p, 1.0);
+                    }
+                }
+            }
+        }
+        (force, total)
+    }
+}
+
+/// Sparse symmetric affinities: neighbours and values of every point.
+type SparseRows = Vec<Vec<(usize, f64)>>;
+
 impl TSNE {
     pub fn fit_transform(&mut self, x: &Matrix) -> Result<Matrix> {
         dsml_core::validation::check_finite(x, "X")?;
         let n = x.nrows();
-        if n > 5000 {
-            return Err(DsmlError::resource(
-                "exact t-SNE is O(n²); n > 5000 — reduce with PCA / subsample first",
+        if n < 2 || self.n_components == 0 {
+            return Err(DsmlError::invalid(
+                "t-SNE needs at least two points and one component",
             ));
         }
-        let perp = self.perplexity.min((n - 1) as f64 / 3.0).max(1.0);
-        use dsml_core::parallel::par_chunks_mut;
-        let mut d2 = Matrix::zeros(n, n);
-        par_chunks_mut(d2.as_mut_slice(), n, |i, row| {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = dsml_core::matrix::sq_euclidean(x.row(i), x.row(j));
-            }
-        });
-        // conditional P with binary search on beta for target entropy (rows in parallel)
-        let target = perp.ln();
-        let mut p = Matrix::zeros(n, n);
-        par_chunks_mut(p.as_mut_slice(), n, |i, prow| {
-            let (mut lo, mut hi, mut beta) = (0.0, f64::INFINITY, 1.0);
-            for _ in 0..100 {
-                let mut sum = 0.0;
-                let mut h = 0.0;
-                for j in 0..n {
-                    if i != j {
-                        let v = (-d2.get(i, j) * beta).exp();
-                        sum += v;
-                        h += beta * d2.get(i, j) * v;
-                    }
-                }
-                let entropy = sum.max(1e-300).ln() + h / sum.max(1e-300);
-                if (entropy - target).abs() < 1e-5 {
-                    break;
-                }
-                if entropy > target {
-                    lo = beta;
-                    beta = if hi.is_infinite() {
-                        beta * 2.0
-                    } else {
-                        (beta + hi) / 2.0
-                    };
-                } else {
-                    hi = beta;
-                    beta = (beta + lo) / 2.0;
-                }
-            }
-            let row: Vec<f64> = (0..n)
-                .map(|j| {
-                    if i == j {
-                        0.0
-                    } else {
-                        (-d2.get(i, j) * beta).exp()
-                    }
-                })
+        match self.method.as_str() {
+            "" | "exact" => self.fit_exact(x),
+            "barnes_hut" => self.fit_barnes_hut(x),
+            other => Err(DsmlError::param(
+                "method",
+                format!("unknown '{other}' (exact, barnes_hut)"),
+            )),
+        }
+    }
+
+    fn fit_exact(&mut self, x: &Matrix) -> Result<Matrix> {
+        use dsml_core::parallel::{par_chunks_mut, scoped_pool};
+        use std::sync::Arc;
+        let n = x.nrows();
+        if n > 5000 {
+            return Err(DsmlError::resource(
+                "exact t-SNE is O(n²); for n > 5000 set method = \"barnes_hut\", or reduce with PCA / subsample first",
+            ));
+        }
+        let target = self.target_entropy(n);
+        // conditional P (rows in parallel), then the symmetric one with rows padded to `m`
+        let mut cond = Matrix::zeros(n, n);
+        par_chunks_mut(cond.as_mut_slice(), n, |i, row| {
+            let d2: Vec<f64> = (0..n)
+                .map(|j| dsml_core::matrix::sq_euclidean(x.row(i), x.row(j)))
                 .collect();
-            let s: f64 = row.iter().sum::<f64>().max(1e-300);
-            for (pv, rv) in prow.iter_mut().zip(&row) {
-                *pv = rv / s;
+            row.copy_from_slice(&perplexity_row(&d2, Some(i), target));
+        });
+        let m = n.next_multiple_of(TSNE_LANES);
+        let mut p = Matrix::zeros(n, m);
+        par_chunks_mut(p.as_mut_slice(), m, |i, row| {
+            for (j, v) in row[..n].iter_mut().enumerate() {
+                *v = ((cond.get(i, j) + cond.get(j, i)) / (2.0 * n as f64)).max(1e-12);
             }
         });
-        let p = Matrix::from_fn(n, n, |i, j| {
-            ((p.get(i, j) + p.get(j, i)) / (2.0 * n as f64)).max(1e-12)
+        drop(cond);
+        let mask: Vec<f64> = (0..m).map(|j| f64::from(u8::from(j < n))).collect();
+        let dim = self.n_components;
+        let threads = crate::common::threads_for(n * n * dim);
+        let tasks = (4 * threads).min(n);
+        let part = n.div_ceil(tasks);
+        let work = |(y, start): (Arc<Vec<f64>>, usize)| {
+            let rows = part.min(n - start);
+            // per point: attraction, repulsion, sum
+            let mut out = vec![0.0; rows * (2 * dim + 1)];
+            dsml_core::simd::vectorize(|| {
+                for (i, out) in (start..).zip(out.chunks_exact_mut(2 * dim + 1)) {
+                    let (attr, rest) = out.split_at_mut(dim);
+                    let (rep, sum) = rest.split_at_mut(dim);
+                    sum[0] = exact_forces(i, &y, p.row(i), &mask, attr, rep);
+                }
+            });
+            out
+        };
+        let y = scoped_pool(threads, work, |pool| {
+            self.descend(n, |y, exag, grad| {
+                let mut columns = vec![0.0; dim * m];
+                for (i, row) in y.rows_iter().enumerate() {
+                    for (c, v) in row.iter().enumerate() {
+                        columns[c * m + i] = *v;
+                    }
+                }
+                let columns = Arc::new(columns);
+                let starts = (0..n).step_by(part);
+                let out = pool.run(starts.map(|s| (columns.clone(), s)).collect());
+                let points = || out.iter().flat_map(|o| o.chunks_exact(2 * dim + 1));
+                let total: f64 = points().map(|o| o[2 * dim]).sum();
+                for (i, o) in points().enumerate() {
+                    for (c, g) in grad.row_mut(i).iter_mut().enumerate() {
+                        *g = 4.0 * (exag * o[c] - o[dim + c] / total);
+                    }
+                }
+                total
+            })
         });
+        let (y, total) = y;
+        let kl = dsml_core::parallel::par_range(n, threads, |i| {
+            (0..n)
+                .filter(|&j| j != i)
+                .map(|j| {
+                    let d2 = dsml_core::matrix::sq_euclidean(y.row(i), y.row(j));
+                    let q = (1.0 / (1.0 + d2) / total).max(1e-12);
+                    p.get(i, j) * (p.get(i, j) / q).ln()
+                })
+                .sum::<f64>()
+        });
+        self.kl_divergence_ = kl.into_iter().sum();
+        Ok(y)
+    }
+
+    fn fit_barnes_hut(&mut self, x: &Matrix) -> Result<Matrix> {
+        use std::sync::Arc;
+        let (n, dim) = (x.nrows(), self.n_components);
+        if dim > 3 {
+            return Err(DsmlError::param(
+                "n_components",
+                "Barnes–Hut t-SNE supports up to 3 components",
+            ));
+        }
+        if !(self.angle > 0.0 && self.angle <= 1.0) {
+            return Err(DsmlError::param("angle", "must be in (0, 1]"));
+        }
+        let p = self.sparse_affinities(x)?;
+        let threads = crate::common::threads_for(n * 1000);
+        let part = n.div_ceil((8 * threads).min(n));
+        let angle = self.angle;
+        let work = |(tree, start): (Arc<(CellTree, Matrix)>, usize)| {
+            let (tree, y) = &*tree;
+            let mut stack = vec![];
+            let mut out = Vec::with_capacity(part);
+            for t in start..(start + part).min(n) {
+                let i = tree.order[t];
+                let (rep, sum) = tree.repulsion(t, angle, &mut stack);
+                let mut attr = [0.0; 3];
+                for &(j, p) in &p[i] {
+                    let w = p / (1.0 + dsml_core::matrix::sq_euclidean(y.row(i), y.row(j)));
+                    for c in 0..dim {
+                        attr[c] += w * (y.get(i, c) - y.get(j, c));
+                    }
+                }
+                out.push((i, attr, rep, sum));
+            }
+            out
+        };
+        let (y, total) = dsml_core::parallel::scoped_pool(threads, work, |pool| {
+            self.descend(n, |y, exag, grad| {
+                let point = |r: &[f64]| std::array::from_fn(|k| r.get(k).copied().unwrap_or(0.0));
+                let tree = CellTree::new(y.rows_iter().map(point).collect());
+                let shared = Arc::new((tree, y.clone()));
+                let starts = (0..n).step_by(part);
+                let out = pool.run(starts.map(|s| (shared.clone(), s)).collect());
+                let total: f64 = out.iter().flatten().map(|o| o.3).sum();
+                for (i, attr, rep, _) in out.iter().flatten() {
+                    for (c, g) in grad.row_mut(*i).iter_mut().enumerate() {
+                        *g = 4.0 * (exag * attr[c] - rep[c] / total);
+                    }
+                }
+                total
+            })
+        });
+        let kl = p.iter().enumerate().map(|(i, row)| {
+            row.iter()
+                .map(|&(j, p)| {
+                    let d2 = dsml_core::matrix::sq_euclidean(y.row(i), y.row(j));
+                    p * (p / (1.0 / (1.0 + d2) / total).max(1e-12)).ln()
+                })
+                .sum::<f64>()
+        });
+        self.kl_divergence_ = kl.sum();
+        Ok(y)
+    }
+
+    fn target_entropy(&self, n: usize) -> f64 {
+        self.perplexity.min((n - 1) as f64 / 3.0).max(1.0).ln()
+    }
+
+    /// Affinities between every point and its `3 · perplexity` nearest neighbours, symmetrised.
+    fn sparse_affinities(&self, x: &Matrix) -> Result<SparseRows> {
+        let n = x.nrows();
+        let target = self.target_entropy(n);
+        let k = ((3.0 * target.exp()) as usize).clamp(1, n - 1);
+        let mut nn = NearestNeighbors::new("euclidean");
+        nn.fit(x)?;
+        // one more than needed: the point itself, wherever duplicates put it
+        let near = nn.kneighbors(x, k + 1, false)?;
+        let threads = crate::common::threads_for(n * k * 100);
+        let rows = dsml_core::parallel::par_range(n, threads, |i| {
+            let others = near[i].iter().filter(|(_, j)| *j != i).take(k);
+            let (d2, ids): (Vec<f64>, Vec<usize>) = others.map(|(d, j)| (d * d, *j)).unzip();
+            let p = perplexity_row(&d2, None, target);
+            ids.into_iter().zip(p).collect::<Vec<_>>()
+        });
+        let mut sym: SparseRows = vec![Vec::with_capacity(2 * k); n];
+        for (i, row) in rows.iter().enumerate() {
+            for &(j, p) in row {
+                sym[i].push((j, p / (2.0 * n as f64)));
+                sym[j].push((i, p / (2.0 * n as f64)));
+            }
+        }
+        for row in &mut sym {
+            row.sort_by_key(|e| e.0);
+            row.dedup_by(|b, a| {
+                let same = a.0 == b.0;
+                if same {
+                    a.1 += b.1;
+                }
+                same
+            });
+        }
+        Ok(sym)
+    }
+
+    /// Gradient descent with momentum and adaptive gains from a small random start.
+    /// `gradient(y, exaggeration, out)` returns the normaliser of the low-dimensional affinities.
+    fn descend(
+        &self,
+        n: usize,
+        mut gradient: impl FnMut(&Matrix, f64, &mut Matrix) -> f64,
+    ) -> (Matrix, f64) {
         let mut rng = Rng::from_option(self.random_state);
         let dim = self.n_components;
         let mut y = Matrix::from_fn(n, dim, |_, _| 1e-4 * rng.normal());
         let mut upd = Matrix::zeros(n, dim);
         let mut gains = Matrix::filled(n, dim, 1.0);
-        // Student-t kernel rows, reused every iteration; slot n of each row holds its sum
-        let w = n + 1;
-        let mut num = vec![0.0; n * w];
+        let mut grad = Matrix::zeros(n, dim);
         for it in 0..self.max_iter {
-            let exag = if it < 250 {
-                self.early_exaggeration
+            let (exag, mom) = if it < 250 {
+                (self.early_exaggeration, 0.5)
             } else {
-                1.0
+                (1.0, 0.8)
             };
-            let mom = if it < 250 { 0.5 } else { 0.8 };
-            let ys = y.as_slice();
-            par_chunks_mut(&mut num, w, |i, row| {
-                let yi = &ys[i * dim..(i + 1) * dim];
-                let mut sum = 0.0;
-                for (j, v) in row[..n].iter_mut().enumerate() {
-                    *v = if j == i {
-                        0.0
-                    } else {
-                        1.0 / (1.0
-                            + dsml_core::matrix::sq_euclidean(yi, &ys[j * dim..(j + 1) * dim]))
-                    };
-                    sum += *v;
-                }
-                row[n] = sum;
-            });
-            let qsum: f64 = (0..n).map(|i| num[i * w + n]).sum();
-            let mut grad = Matrix::zeros(n, dim);
-            let (num_ref, p_ref) = (&num, &p);
-            par_chunks_mut(grad.as_mut_slice(), dim, |i, gi| {
-                let (nrow, prow) = (&num_ref[i * w..i * w + n], p_ref.row(i));
-                let yi = &ys[i * dim..(i + 1) * dim];
-                for j in 0..n {
-                    if j == i {
-                        continue;
-                    }
-                    let q = (nrow[j] / qsum).max(1e-12);
-                    let m = 4.0 * (exag * prow[j] - q) * nrow[j];
-                    for (c, g) in gi.iter_mut().enumerate() {
-                        *g += m * (yi[c] - ys[j * dim + c]);
-                    }
-                }
-            });
-            for i in 0..n {
-                for c in 0..dim {
-                    let g = grad.get(i, c);
-                    let same = (g > 0.0) == (upd.get(i, c) > 0.0);
-                    let ng = if same {
-                        (gains.get(i, c) * 0.8).max(0.01)
-                    } else {
-                        gains.get(i, c) + 0.2
-                    };
-                    gains.set(i, c, ng);
-                    let u = mom * upd.get(i, c) - self.learning_rate * ng * g;
-                    upd.set(i, c, u);
-                    y.set(i, c, y.get(i, c) + u);
-                }
+            gradient(&y, exag, &mut grad);
+            let state = upd.as_mut_slice().iter_mut().zip(gains.as_mut_slice());
+            let values = y.as_mut_slice().iter_mut().zip(grad.as_slice());
+            for ((y, &g), (u, gain)) in values.zip(state) {
+                *gain = if (g > 0.0) == (*u > 0.0) {
+                    (*gain * 0.8).max(0.01)
+                } else {
+                    *gain + 0.2
+                };
+                *u = mom * *u - self.learning_rate * *gain * g;
+                *y += *u;
             }
             let mean = y.col_means();
-            y = center(&y, &mean);
-            if it == self.max_iter - 1 {
-                self.kl_divergence_ = (0..n)
-                    .flat_map(|i| (0..n).map(move |j| (i, j)))
-                    .filter(|(i, j)| i != j)
-                    .map(|(i, j)| {
-                        p.get(i, j) * (p.get(i, j) / (num[i * w + j] / qsum).max(1e-12)).ln()
-                    })
-                    .sum();
+            for row in y.as_mut_slice().chunks_exact_mut(dim) {
+                row.iter_mut().zip(&mean).for_each(|(v, m)| *v -= m);
             }
         }
-        Ok(y)
+        // the normaliser of the final positions
+        let total = gradient(&y, 1.0, &mut grad);
+        (y, total)
     }
 }
 
@@ -1058,6 +1548,29 @@ pub fn locally_linear_embedding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocked_qr_and_exact_svd() {
+        let mut rng = Rng::new(3);
+        let x = Matrix::from_fn(20_000, 12, |i, j| {
+            rng.normal() * (j + 1) as f64 + (i % 7) as f64
+        });
+        let (q, r) = tall_qr(&x).unwrap();
+        let close = |a: &Matrix, b: &Matrix, tol: f64| {
+            a.as_slice()
+                .iter()
+                .zip(b.as_slice())
+                .all(|(a, b)| (a - b).abs() < tol)
+        };
+        assert!(close(&q.matmul(&r).unwrap(), &x, 1e-9));
+        let id = Matrix::from_fn(12, 12, |i, j| f64::from(u8::from(i == j)));
+        assert!(close(&crate::common::cross_product(&q, &q), &id, 1e-12));
+        // the sample covers all 12 columns: exact singular values, with u s vt = x
+        let (u, s, vt) = randomized_svd(&x, 12, 10, 5, &mut rng).unwrap();
+        let want = linalg::svd(&x).unwrap().s;
+        assert!(s.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-8));
+        let us = Matrix::from_fn(20_000, 12, |i, j| u.get(i, j) * s[j]);
+        assert!(close(&us.matmul(&vt).unwrap(), &x, 1e-8));
+    }
     #[test]
     fn pca_family() {
         let mut rng = Rng::new(0);
@@ -1164,5 +1677,98 @@ mod tests {
                 .shape(),
             (100, 2)
         );
+    }
+
+    #[test]
+    fn tsne_forces_match_the_definition() {
+        let mut rng = Rng::new(5);
+        for (n, dim) in [(2, 1), (37, 2), (64, 3), (41, 6)] {
+            let y = Matrix::from_fn(n, dim, |_, _| 5.0 * rng.normal());
+            let m = n.next_multiple_of(TSNE_LANES);
+            let p: Vec<f64> = (0..m)
+                .map(|j| if j < n { rng.next_f64() } else { 0.0 })
+                .collect();
+            let mask: Vec<f64> = (0..m).map(|j| f64::from(u8::from(j < n))).collect();
+            let mut columns = vec![0.0; dim * m];
+            for i in 0..n {
+                (0..dim).for_each(|c| columns[c * m + i] = y.get(i, c));
+            }
+            for i in [0, n / 2, n - 1] {
+                let (mut attr, mut rep) = (vec![0.0; dim], vec![0.0; dim]);
+                let total = exact_forces(i, &columns, &p, &mask, &mut attr, &mut rep);
+                let w =
+                    |j: usize| 1.0 / (1.0 + dsml_core::matrix::sq_euclidean(y.row(i), y.row(j)));
+                let others = || (0..n).filter(|&j| j != i);
+                assert!((total - others().map(w).sum::<f64>()).abs() < 1e-12);
+                for c in 0..dim {
+                    let d = |j: usize| y.get(i, c) - y.get(j, c);
+                    let a: f64 = others().map(|j| p[j] * w(j) * d(j)).sum();
+                    let r: f64 = others().map(|j| w(j) * w(j) * d(j)).sum();
+                    assert!((attr[c] - a).abs() < 1e-12 && (rep[c] - r).abs() < 1e-12);
+                }
+            }
+        }
+        // the tree: nearly exact for a tiny angle, close for the default; duplicates are fine
+        let points: Vec<[f64; 3]> = (0..600)
+            .map(|i| match i % 20 {
+                0 => [1.0, 2.0, 0.0],
+                _ => [9.0 * rng.normal(), 9.0 * rng.normal(), 0.0],
+            })
+            .collect();
+        let tree = CellTree::new(points.clone());
+        let mut seen = tree.order.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..600).collect::<Vec<_>>());
+        for (angle, tol) in [(1e-6, 1e-12), (0.5, 0.03)] {
+            let (mut error, mut size) = (0.0, 0.0);
+            for t in 0..600 {
+                let y = points[tree.order[t]];
+                let (force, total) = tree.repulsion(t, angle, &mut vec![]);
+                let (mut want, mut sum) = ([0.0; 3], -1.0);
+                for q in &points {
+                    let d: [f64; 3] = std::array::from_fn(|k| y[k] - q[k]);
+                    let w = 1.0 / (1.0 + d.iter().map(|d| d * d).sum::<f64>());
+                    sum += w;
+                    (0..3).for_each(|k| want[k] += w * w * d[k]);
+                }
+                assert!((total - sum).abs() <= 2.0 * tol * sum, "{total} vs {sum}");
+                for k in 0..3 {
+                    error += (force[k] - want[k]).powi(2);
+                    size += want[k].powi(2);
+                }
+            }
+            assert!(error.sqrt() <= tol * size.sqrt(), "{error} of {size}");
+        }
+    }
+
+    #[test]
+    fn barnes_hut_tsne_separates_clusters_like_the_exact_method() {
+        let mut rng = Rng::new(2);
+        let n = 600;
+        let x = Matrix::from_fn(n, 10, |i, j| {
+            rng.normal() + if j == i % 3 { 12.0 } else { 0.0 }
+        });
+        let mut kl = vec![];
+        for method in ["exact", "barnes_hut"] {
+            let mut t = TSNE {
+                method: method.into(),
+                max_iter: 500,
+                ..Default::default()
+            };
+            let y = t.fit_transform(&x).unwrap();
+            let mut nn = NearestNeighbors::new("euclidean");
+            nn.fit(&y).unwrap();
+            let near = nn.kneighbors(&y, 1, true).unwrap();
+            let same = (0..n).filter(|&i| near[i][0].1 % 3 == i % 3).count();
+            assert!(same >= n - 3, "{method}: {same}");
+            kl.push(t.kl_divergence_);
+        }
+        assert!((kl[0] - kl[1]).abs() < 0.15 * kl[0], "{kl:?}");
+        let mut t = TSNE {
+            method: "barnes_hut".into(),
+            n_components: 4,
+            ..Default::default()
+        };
+        assert!(t.fit_transform(&x).is_err());
     }
 }

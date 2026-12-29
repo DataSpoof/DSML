@@ -4,6 +4,7 @@
 //! otherwise) used across DSML.
 
 use crate::common::*;
+use dsml_core::matrix::{PackedF32, View};
 use dsml_core::parallel::{default_threads, par_range};
 use dsml_core::simd;
 use dsml_core::{DsmlError, Estimator, Matrix, Result};
@@ -36,117 +37,230 @@ pub fn distance(metric: &str, p: f64, a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-/// KD-tree over the rows of a matrix (Euclidean metric).
-#[derive(Clone, Debug, dsml_derive::State)]
+/// Points per leaf of a [`KdTree`].
+const LEAF: usize = 24;
+/// Points of a leaf stored together, one coordinate after the other, so that their distances
+/// are computed at the same time.
+const LANES: usize = 8;
+
+/// KD-tree for Euclidean nearest-neighbour queries. Leaves hold up to 24 points. Every node
+/// knows the bounding box of its points and is skipped when the box is farther away than the
+/// neighbours found so far.
+#[derive(Clone, Debug)]
 pub struct KdTree {
     data: Matrix,
-    // nodes: (point index, split dim, left, right) with usize::MAX = none
-    nodes: Vec<(usize, usize, usize, usize)>,
-    root: usize,
+    /// Row numbers in tree order.
+    idx: Vec<u32>,
+    /// The rows in tree order, in groups of [`LANES`] with all values of one coordinate together.
+    /// Every leaf starts a new group.
+    points: Vec<f64>,
+    nodes: Vec<KdNode>,
+    /// Lower, then upper corner of the box of every node.
+    boxes: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KdNode {
+    start: u32,
+    end: u32,
+    /// The children are `child` and `child + 1`; 0 marks a leaf.
+    child: u32,
+    /// First group of a leaf in `points`.
+    group: u32,
+}
+
+/// Only the data is saved; loading builds the tree again.
+impl dsml_core::state::Stateful for KdTree {
+    fn to_state(&self) -> Result<dsml_core::state::State> {
+        let data = dsml_core::state::Stateful::to_state(&self.data)?;
+        Ok(dsml_core::state::State::Map(vec![("data".into(), data)]))
+    }
+    fn from_state(s: &dsml_core::state::State) -> Result<Self> {
+        Ok(KdTree::new(dsml_core::state::get_field(s, "data")?))
+    }
 }
 
 impl KdTree {
     pub fn new(data: Matrix) -> Self {
-        let mut idx: Vec<usize> = (0..data.nrows()).collect();
-        let mut nodes = Vec::with_capacity(data.nrows());
-        let root = Self::build(&data, &mut idx[..], 0, &mut nodes);
-        KdTree { data, nodes, root }
-    }
-    fn build(
-        data: &Matrix,
-        idx: &mut [usize],
-        depth: usize,
-        nodes: &mut Vec<(usize, usize, usize, usize)>,
-    ) -> usize {
-        if idx.is_empty() {
-            return usize::MAX;
+        let (n, d) = data.shape();
+        let mut t = KdTree {
+            idx: (0..n as u32).collect(),
+            points: Vec::with_capacity(n * d * 5 / 4),
+            nodes: vec![KdNode {
+                start: 0,
+                end: n as u32,
+                child: 0,
+                group: 0,
+            }],
+            boxes: vec![],
+            data,
+        };
+        let mut next = 0;
+        while next < t.nodes.len() {
+            t.split(next);
+            next += 1;
         }
-        // split on the dimension of largest spread
-        let d = data.ncols();
-        let dim = (0..d)
-            .max_by(|&a, &b| {
-                let spread = |c: usize| {
-                    idx.iter()
-                        .map(|&i| data.get(i, c))
-                        .fold(f64::NEG_INFINITY, f64::max)
-                        - idx
-                            .iter()
-                            .map(|&i| data.get(i, c))
-                            .fold(f64::INFINITY, f64::min)
-                };
-                spread(a).partial_cmp(&spread(b)).expect("finite")
-            })
-            .unwrap_or(depth % d.max(1));
-        idx.sort_by(|&a, &b| {
-            data.get(a, dim)
-                .partial_cmp(&data.get(b, dim))
-                .expect("finite")
-        });
-        let mid = idx.len() / 2;
-        let id = nodes.len();
-        nodes.push((idx[mid], dim, usize::MAX, usize::MAX));
-        let (l, r) = idx.split_at_mut(mid);
-        let left = Self::build(data, l, depth + 1, nodes);
-        let right = Self::build(data, &mut r[1..], depth + 1, nodes);
-        nodes[id].2 = left;
-        nodes[id].3 = right;
-        id
+        t
+    }
+    /// Compute the box of a node and give it two children or, if it is small, its points.
+    fn split(&mut self, node: usize) {
+        let d = self.data.ncols();
+        let (start, end) = (
+            self.nodes[node].start as usize,
+            self.nodes[node].end as usize,
+        );
+        let idx = &mut self.idx[start..end];
+        let (mut lo, mut hi) = (vec![f64::INFINITY; d], vec![f64::NEG_INFINITY; d]);
+        for &i in &*idx {
+            let row = self.data.row(i as usize);
+            for ((lo, hi), v) in lo.iter_mut().zip(&mut hi).zip(row) {
+                *lo = lo.min(*v);
+                *hi = hi.max(*v);
+            }
+        }
+        let widest = (0..d).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])));
+        let flat = widest.map_or(true, |c| hi[c] <= lo[c]);
+        self.boxes.extend(&lo);
+        self.boxes.extend(&hi);
+        if idx.len() > LEAF && !flat {
+            let (dim, mid) = (widest.unwrap_or(0), idx.len() / 2);
+            let data = &self.data;
+            idx.select_nth_unstable_by(mid, |&a, &b| {
+                let (va, vb) = (data.get(a as usize, dim), data.get(b as usize, dim));
+                va.total_cmp(&vb).then(a.cmp(&b))
+            });
+            let child = self.nodes.len() as u32;
+            let mid = (start + mid) as u32;
+            self.nodes[node].child = child;
+            for (start, end) in [(start as u32, mid), (mid, end as u32)] {
+                self.nodes.push(KdNode {
+                    start,
+                    end,
+                    child: 0,
+                    group: 0,
+                });
+            }
+            return;
+        }
+        self.nodes[node].group = self.points.len().checked_div(d * LANES).unwrap_or(0) as u32;
+        for group in idx.chunks(LANES) {
+            for c in 0..d {
+                for l in 0..LANES {
+                    // missing points are infinitely far away
+                    let v = group.get(l).map(|&i| self.data.get(i as usize, c));
+                    self.points.push(v.unwrap_or(f64::INFINITY));
+                }
+            }
+        }
+    }
+    /// Squared distance from `q` to the box of a node.
+    #[inline(always)]
+    fn box_distance(&self, node: u32, q: &[f64]) -> f64 {
+        let d = q.len();
+        let (lo, hi) = self.boxes[node as usize * 2 * d..][..2 * d].split_at(d);
+        let mut s = 0.0;
+        for ((q, lo), hi) in q.iter().zip(lo).zip(hi) {
+            let below = if *lo > *q { *lo - *q } else { 0.0 };
+            let above = if *q > *hi { *q - *hi } else { 0.0 };
+            s += (below + above) * (below + above);
+        }
+        s
+    }
+    /// Call `found(squared distance, row)` for the points of a leaf.
+    #[inline(always)]
+    fn scan(&self, node: KdNode, q: &[f64], mut found: impl FnMut(f64, usize)) {
+        let size = q.len() * LANES;
+        let idx = &self.idx[node.start as usize..node.end as usize];
+        let points = &self.points[node.group as usize * size..];
+        for (rows, group) in idx.chunks(LANES).zip(points.chunks_exact(size.max(1))) {
+            let mut dist = [0.0f64; LANES];
+            for (q, c) in q.iter().zip(group.chunks_exact(LANES)) {
+                for (s, v) in dist.iter_mut().zip(c) {
+                    let diff = q - v;
+                    *s += diff * diff;
+                }
+            }
+            for (d, i) in dist.iter().zip(rows) {
+                found(*d, *i as usize);
+            }
+        }
     }
     /// k nearest neighbours: (squared distance, index) sorted ascending.
     pub fn query(&self, q: &[f64], k: usize) -> Vec<(f64, usize)> {
-        let mut heap: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
-        self.search(self.root, q, k, &mut heap);
-        heap.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite"));
-        heap
-    }
-    fn search(&self, node: usize, q: &[f64], k: usize, best: &mut Vec<(f64, usize)>) {
-        if node == usize::MAX {
-            return;
+        if k == 0 || self.idx.is_empty() {
+            return vec![];
         }
-        let (pi, dim, l, r) = self.nodes[node];
-        let d2 = dsml_core::matrix::sq_euclidean(q, self.data.row(pi));
-        let worst = |b: &Vec<(f64, usize)>| b.iter().map(|v| v.0).fold(f64::NEG_INFINITY, f64::max);
-        if best.len() < k {
-            best.push((d2, pi));
-        } else if d2 < worst(best) {
-            let wi = best
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).expect("finite"))
-                .map(|v| v.0)
-                .expect("non-empty");
-            best[wi] = (d2, pi);
+        let mut best: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
+        // nodes still to visit with their distance, nearest on top
+        let mut open: Vec<(f64, u32)> = vec![(0.0, 0)];
+        simd::vectorize(|| {
+            let mut worst = f64::INFINITY;
+            while let Some((dist, id)) = open.pop() {
+                if dist > worst {
+                    continue;
+                }
+                let node = self.nodes[id as usize];
+                if node.child > 0 {
+                    let (a, b) = (node.child, node.child + 1);
+                    let (da, db) = (self.box_distance(a, q), self.box_distance(b, q));
+                    let (near, far) = if da <= db {
+                        ((da, a), (db, b))
+                    } else {
+                        ((db, b), (da, a))
+                    };
+                    if far.0 <= worst {
+                        open.push(far);
+                    }
+                    open.push(near);
+                    continue;
+                }
+                self.scan(node, q, |d2, i| {
+                    if d2 < worst || best.len() < k {
+                        let at = best.partition_point(|b| b.0 <= d2);
+                        best.insert(at, (d2, i));
+                        best.truncate(k);
+                        if best.len() == k {
+                            worst = best[k - 1].0;
+                        }
+                    }
+                });
+            }
+        });
+        // the same rounding as everywhere else
+        for b in &mut best {
+            b.0 = dsml_core::matrix::sq_euclidean(q, self.data.row(b.1));
         }
-        let diff = q[dim] - self.data.get(pi, dim);
-        let (near, far) = if diff <= 0.0 { (l, r) } else { (r, l) };
-        self.search(near, q, k, best);
-        if best.len() < k || diff * diff < worst(best) {
-            self.search(far, q, k, best);
-        }
+        best.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        best
     }
     /// All points within `radius` (Euclidean).
     pub fn query_radius(&self, q: &[f64], radius: f64) -> Vec<(f64, usize)> {
         let mut out = Vec::new();
         let r2 = radius * radius;
-        let mut st = vec![self.root];
-        while let Some(n) = st.pop() {
-            if n == usize::MAX {
-                continue;
+        // candidates with some slack for rounding, then an exact check
+        let limit = r2 * (1.0 + 1e-9) + 1e-300;
+        let mut open = vec![0u32];
+        simd::vectorize(|| {
+            while let Some(id) = open.pop() {
+                if self.idx.is_empty() || self.box_distance(id, q) > limit {
+                    continue;
+                }
+                let node = self.nodes[id as usize];
+                if node.child > 0 {
+                    open.extend([node.child, node.child + 1]);
+                    continue;
+                }
+                self.scan(node, q, |d2, i| {
+                    if d2 <= limit {
+                        let d2 = dsml_core::matrix::sq_euclidean(q, self.data.row(i));
+                        if d2 <= r2 {
+                            out.push((d2.sqrt(), i));
+                        }
+                    }
+                });
             }
-            let (pi, dim, l, r) = self.nodes[n];
-            let d2 = dsml_core::matrix::sq_euclidean(q, self.data.row(pi));
-            if d2 <= r2 {
-                out.push((d2.sqrt(), pi));
-            }
-            let diff = q[dim] - self.data.get(pi, dim);
-            if diff <= radius {
-                st.push(l);
-            }
-            if diff >= -radius {
-                st.push(r);
-            }
-        }
-        out.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite"));
+        });
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         out
     }
 }
@@ -344,6 +458,180 @@ impl BallTree {
 /// Training rows per tile in the matrix-multiply neighbour search.
 const GEMM_TILE: usize = 512;
 
+/// The training data in single precision, for a first scan that is twice as fast as one in double
+/// precision and still never loses a neighbour: a rounding-error bound tells which points could be
+/// among the nearest, and their distances are then computed in double precision.
+///
+/// The data are centred and scaled to norms of at most 1. For a query `q` and a point `x` with
+/// `d` coordinates, the computed `|x|² - 2 q·x` is within `(d + 4) u (|q| + |x|)²` of the true
+/// value (`u = 2⁻²⁴`), which is at most `slack (|q|² + |x|²)` with some room to spare.
+struct SingleScan {
+    mean: Vec<f64>,
+    scale: f64,
+    slack: f32,
+    /// Transposed tiles of [`GEMM_TILE`] rows.
+    tiles: Vec<PackedF32>,
+    /// `|x|² (1 - slack)` and `|x|² (1 + slack)`.
+    low: Vec<f32>,
+    high: Vec<f32>,
+}
+
+/// Squared norms of (centred, scaled) queries up to this keep the scan far from overflow.
+const MAX_QUERY_NORM2: f32 = 1e12;
+
+impl SingleScan {
+    fn new(x: &Matrix) -> Self {
+        let d = x.ncols();
+        let mean = x.col_means();
+        let norm2 = |row: &[f64]| row.iter().zip(&mean).map(|(v, m)| (v - m) * (v - m)).sum();
+        let largest = x.rows_iter().map(norm2).fold(0.0, f64::max).sqrt();
+        let scale = if largest > 0.0 { 1.0 / largest } else { 1.0 };
+        let mut scan = SingleScan {
+            mean,
+            scale,
+            slack: 2.0 * (d as f32 + 16.0) * (f32::EPSILON / 2.0),
+            tiles: vec![],
+            low: Vec::with_capacity(x.nrows()),
+            high: Vec::with_capacity(x.nrows()),
+        };
+        for start in (0..x.nrows()).step_by(GEMM_TILE) {
+            let end = (start + GEMM_TILE).min(x.nrows());
+            let (rows, norms) = scan.convert(x, start, end);
+            let view = View::transposed(&rows, d);
+            scan.tiles.push(PackedF32::new(view, d, end - start));
+            for n in norms {
+                scan.low.push(n * (1.0 - scan.slack));
+                scan.high.push(n * (1.0 + scan.slack));
+            }
+        }
+        scan
+    }
+    /// Rows `start..end` centred and scaled, and their squared norms.
+    fn convert(&self, x: &Matrix, start: usize, end: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut rows = Vec::with_capacity((end - start) * x.ncols());
+        let mut norms = Vec::with_capacity(end - start);
+        for i in start..end {
+            let mut norm = 0.0;
+            for (v, m) in x.row(i).iter().zip(&self.mean) {
+                let v = (v - m) * self.scale;
+                norm += v * v;
+                rows.push(v as f32);
+            }
+            norms.push(norm as f32);
+        }
+        (rows, norms)
+    }
+    /// For each of the rows `start..end` of `q`: the indices of all points that can be among the
+    /// `k` nearest. `None` if a query is too far out for single precision.
+    fn candidates(&self, q: &Matrix, start: usize, end: usize, k: usize) -> Option<Vec<Vec<u32>>> {
+        let (rows, norms) = self.convert(q, start, end);
+        if !norms.iter().all(|n| *n <= MAX_QUERY_NORM2) {
+            return None;
+        }
+        let m = end - start;
+        let mut found: Vec<Candidates> =
+            norms.iter().map(|n| Candidates::new(k, self, *n)).collect();
+        let mut dots = vec![0.0f32; m * GEMM_TILE];
+        for (t, tile) in self.tiles.iter().enumerate() {
+            let base = t * GEMM_TILE;
+            let len = (self.low.len() - base).min(GEMM_TILE);
+            let dots = &mut dots[..m * len];
+            dots.fill(0.0);
+            tile.add_product(&rows, dots, m);
+            let (low, high) = (&self.low[base..base + len], &self.high[base..base + len]);
+            simd::vectorize(|| {
+                for (dots, found) in dots.chunks_exact(len).zip(&mut found) {
+                    found.scan(base, dots, low, high);
+                }
+            });
+        }
+        Some(found.into_iter().map(Candidates::finish).collect())
+    }
+}
+
+/// Points that can be among the `k` nearest to one query: upper bound, lower bound and index.
+struct Candidates {
+    k: usize,
+    /// Points whose lower bound exceeds this are farther than `k` others.
+    limit: f32,
+    margin: f32,
+    capacity: usize,
+    best: Vec<(f32, f32, u32)>,
+}
+
+impl Candidates {
+    fn new(k: usize, scan: &SingleScan, norm: f32) -> Self {
+        let capacity = 2 * k + 64;
+        Candidates {
+            k,
+            limit: f32::INFINITY,
+            // the query's share of the errors of two distances, and underflow
+            margin: 2.0 * scan.slack * norm + 1e-30,
+            capacity,
+            best: Vec::with_capacity(capacity),
+        }
+    }
+    #[inline(always)]
+    fn scan(&mut self, base: usize, dots: &[f32], low: &[f32], high: &[f32]) {
+        const L: usize = 16;
+        for (b, ((dots, low), high)) in dots
+            .chunks(L)
+            .zip(low.chunks(L))
+            .zip(high.chunks(L))
+            .enumerate()
+        {
+            let limit = self.limit;
+            let any = dots
+                .iter()
+                .zip(low)
+                .fold(false, |any, (g, l)| any | (l - 2.0 * g <= limit));
+            if !any {
+                continue;
+            }
+            for (j, ((g, l), h)) in dots.iter().zip(low).zip(high).enumerate() {
+                let lower = l - 2.0 * g;
+                if lower <= self.limit {
+                    self.best
+                        .push((h - 2.0 * g, lower, (base + b * L + j) as u32));
+                    if self.best.len() >= self.capacity {
+                        self.prune();
+                    }
+                }
+            }
+        }
+    }
+    #[inline(never)]
+    fn prune(&mut self) {
+        if self.best.len() <= self.k {
+            return;
+        }
+        let kth = self
+            .best
+            .select_nth_unstable_by(self.k - 1, |a, b| a.0.total_cmp(&b.0))
+            .1
+             .0;
+        self.limit = kth + self.margin;
+        let limit = self.limit;
+        self.best.retain(|b| b.1 <= limit);
+        // many points at nearly the same distance: do not prune after every one of them
+        self.capacity = self.capacity.max(2 * self.best.len());
+    }
+    fn finish(mut self) -> Vec<u32> {
+        self.prune();
+        self.best.into_iter().map(|b| b.2).collect()
+    }
+}
+
+/// A [`SingleScan`] built on first use.
+#[derive(Clone, Default)]
+struct ScanCache(std::sync::OnceLock<std::sync::Arc<SingleScan>>);
+
+impl std::fmt::Debug for ScanCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScanCache")
+    }
+}
+
 /// Unsupervised neighbour search.
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct NearestNeighbors {
@@ -357,6 +645,8 @@ pub struct NearestNeighbors {
     /// loading).
     #[state(skip)]
     gemm_cache: std::sync::OnceLock<(Vec<Matrix>, Vec<f64>)>,
+    #[state(skip)]
+    scan: ScanCache,
 }
 
 impl NearestNeighbors {
@@ -368,6 +658,7 @@ impl NearestNeighbors {
             kd: None,
             ball: None,
             gemm_cache: std::sync::OnceLock::new(),
+            scan: ScanCache::default(),
         }
     }
     pub fn fit(&mut self, x: &Matrix) -> Result<()> {
@@ -386,6 +677,7 @@ impl NearestNeighbors {
         };
         self.data = x.clone();
         self.gemm_cache = std::sync::OnceLock::new();
+        self.scan = ScanCache::default();
         Ok(())
     }
     pub fn n_samples(&self) -> usize {
@@ -409,6 +701,9 @@ impl NearestNeighbors {
             return Err(DsmlError::shape("kneighbors", self.data.ncols(), q.ncols()));
         }
         let kk = (k + usize::from(skip_self)).min(self.data.nrows());
+        if kk == 0 {
+            return Ok(vec![vec![]; q.nrows()]);
+        }
         let threads = if q.nrows() * self.data.nrows() > 20_000 {
             default_threads()
         } else {
@@ -426,39 +721,37 @@ impl NearestNeighbors {
             res
         };
         if self.uses_gemm() {
-            let n = self.data.nrows();
-            // rank by the matrix-multiply distance, keeping a few spare candidates, then
-            // recompute those exactly so results match direct computation
-            let take = (kk + 4).min(n);
-            let out = self.gemm_scan(
-                q,
-                threads,
-                || Vec::with_capacity(take + 1),
-                |best: &Vec<(f64, usize)>| {
-                    if best.len() == take {
-                        best[take - 1].0
-                    } else {
-                        f64::INFINITY
+            let scan = self
+                .scan
+                .0
+                .get_or_init(|| std::sync::Arc::new(SingleScan::new(&self.data)));
+            // large chunks: every chunk streams the whole training set once
+            let chunk = q.nrows().div_ceil(threads).clamp(32, 256);
+            let parts = par_range(q.nrows().div_ceil(chunk), threads, |c| {
+                let (start, end) = (c * chunk, ((c + 1) * chunk).min(q.nrows()));
+                let found = scan.candidates(q, start, end, kk);
+                let all = || (0..self.data.nrows() as u32).collect::<Vec<u32>>();
+                let nearest = |r: usize| {
+                    let row = q.row(r);
+                    let ids = found.as_ref().map_or_else(all, |f| f[r - start].clone());
+                    let exact = ids.into_iter().map(|i| {
+                        let i = i as usize;
+                        (euclidean(row, self.data.row(i)), i)
+                    });
+                    let mut exact: Vec<(f64, usize)> = exact.collect();
+                    let order = |a: &(f64, usize), b: &(f64, usize)| {
+                        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+                    };
+                    if kk < exact.len() {
+                        exact.select_nth_unstable_by(kk - 1, order);
+                        exact.truncate(kk);
                     }
-                },
-                |best: &mut Vec<(f64, usize)>, i, d| {
-                    if best.len() == take && d >= best[take - 1].0 {
-                        return;
-                    }
-                    let pos = best.partition_point(|p| p.0 <= d);
-                    best.insert(pos, (d, i));
-                    best.truncate(take);
-                },
-                |row, best| {
-                    let mut exact: Vec<(f64, usize)> = best
-                        .into_iter()
-                        .map(|(_, i)| (euclidean(row, self.data.row(i)), i))
-                        .collect();
-                    exact.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                    exact.truncate(kk);
+                    exact.sort_by(order);
                     finish(exact)
-                },
-            );
+                };
+                (start..end).map(nearest).collect::<Vec<_>>()
+            });
+            let out = parts.into_iter().flatten().collect();
             return Ok(out);
         }
         Ok(par_range(q.nrows(), threads, |r| {
@@ -492,7 +785,11 @@ impl NearestNeighbors {
     fn uses_gemm(&self) -> bool {
         let euclid = matches!(self.metric.as_str(), "euclidean" | "l2")
             || (self.metric == "minkowski" && self.p == 2.0);
-        euclid && self.kd.is_none() && self.ball.is_none() && self.data.nrows() > 64
+        euclid
+            && self.kd.is_none()
+            && self.ball.is_none()
+            && self.data.nrows() > 64
+            && self.data.nrows() <= u32::MAX as usize
     }
 
     /// Tiled matrix-multiply scan. For every query row, `visit(state, i, d2)` sees the
@@ -974,5 +1271,47 @@ mod tests {
         nc.shrink_threshold = Some(0.2);
         nc.fit(&x, &y).unwrap();
         assert!(nc.score(&x, &y).unwrap() > 0.9);
+    }
+
+    /// The scan in single precision must return exactly what computing every distance in double
+    /// precision does, also for data chosen to defeat it.
+    #[test]
+    fn single_precision_scan_never_loses_a_neighbour() {
+        let mut rng = dsml_core::Rng::new(9);
+        let (n, d) = (3000, 24);
+        for case in 0..7 {
+            let x = Matrix::from_fn(n, d, |i, j| match case {
+                0 => rng.normal(),
+                // far from the origin
+                1 => 1e9 + rng.normal(),
+                // one huge outlier, which costs the others their precision
+                2 if i == 7 => 1e8,
+                2 => rng.normal(),
+                // distances that differ by less than single precision resolves
+                3 => f64::from(u8::from(i % d == j)) + 1e-9 * rng.normal(),
+                // duplicates
+                4 => ((i / 50) * (j + 1) % 13) as f64,
+                5 => 1e-200 * rng.normal(),
+                _ => 1e150 * rng.normal(),
+            });
+            let q = Matrix::from_fn(70, d, |i, j| match i % 3 {
+                0 => x.get(i * 11, j),
+                1 => 0.5 * (x.get(i, j) + x.get(2 * i + 1, j)),
+                _ => x.get(i, j) * if i == 5 { 1e9 } else { 1.0 },
+            });
+            let mut nn = NearestNeighbors::new("euclidean");
+            nn.fit(&x).unwrap();
+            assert!(nn.uses_gemm());
+            for k in [1, 10, 200] {
+                let got = nn.kneighbors(&q, k, false).unwrap();
+                for (r, got) in got.iter().enumerate() {
+                    let mut want: Vec<(f64, usize)> =
+                        (0..n).map(|i| (euclidean(q.row(r), x.row(i)), i)).collect();
+                    want.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    want.truncate(k);
+                    assert_eq!(got, &want, "case {case}, query {r}, k {k}");
+                }
+            }
+        }
     }
 }

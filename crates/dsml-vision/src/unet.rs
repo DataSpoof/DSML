@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn upsample_is_nearest_and_differentiable() {
         let tape = Tape::new();
-        let x = tape.constant(Tensor::new(&[1, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap());
+        let x = tape.leaf(Tensor::new(&[1, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap());
         let u = upsample2(x);
         assert_eq!(u.shape(), vec![1, 1, 4, 4]);
         assert_eq!(

@@ -650,10 +650,17 @@ fn infer_column(cells: Vec<Cow<'_, str>>, na: &[&str]) -> Column {
     )
 }
 
-/// Cells of one column within one parse chunk: numbers parsed on the fly (NaN for
-/// NA; the flag records whether any cell was a real value), or raw text.
-enum ColAcc<'a> {
-    Num(Vec<f64>, bool),
+/// Cells of one column within one parse chunk: numbers written to their place in the final
+/// column as they are parsed (NaN for NA; the flag records whether any cell was a real value),
+/// or raw text.
+enum ColAcc<'a, 'o> {
+    Num(&'o mut [f64], bool),
+    Text(Vec<Cow<'a, str>>),
+}
+
+/// What is left of a [`ColAcc`] when its chunk is done.
+enum Parsed<'a> {
+    Num(bool),
     Text(Vec<Cow<'a, str>>),
 }
 
@@ -685,7 +692,130 @@ impl NaRule<'_> {
     }
 }
 
-/// Like [`parse_span`], but numbers are parsed as the records are read, so numeric
+/// Largest `k` for which [`fast_number`] divides by `10^k`.
+const MAX_SCALE: usize = 27;
+
+/// For each `k`: `floor(2^b / 5^k)` with `b` chosen so that the top bit is set, and `b`.
+const INVERSE_POW5: [(u128, i32); MAX_SCALE + 1] = {
+    let mut t = [(0, 0); MAX_SCALE + 1];
+    let (mut k, mut p) = (0, 1u128);
+    while k <= MAX_SCALE {
+        // binary long division; `rem < p < 2^63` throughout
+        let (mut q, mut rem, mut b) = (0u128, 1u128, 0);
+        if rem >= p {
+            q = 1;
+            rem -= p;
+        }
+        while q >> 127 == 0 {
+            rem <<= 1;
+            q <<= 1;
+            if rem >= p {
+                q |= 1;
+                rem -= p;
+            }
+            b += 1;
+        }
+        t[k] = (q, b);
+        p *= 5;
+        k += 1;
+    }
+    t
+};
+
+/// `w / 10^k`, correctly rounded, or `None` when 128 bits cannot decide the rounding.
+#[inline(always)]
+fn scaled(w: u64, k: usize) -> Option<f64> {
+    if w == 0 {
+        return Some(0.0);
+    }
+    let (inv, b) = INVERSE_POW5[k];
+    let lz = w.leading_zeros();
+    let n = (w << lz) as u128;
+    // the exact product, in units of 2^64, lies in [h, h + 2)
+    let h = n * (inv >> 64) + ((n * (inv as u64 as u128)) >> 64);
+    let drop = 75 - h.leading_zeros();
+    let (frac, half) = (h & ((1 << drop) - 1), 1u128 << (drop - 1));
+    if frac <= half && frac + 2 > half {
+        return None;
+    }
+    let m = (h >> drop) as u64 + u64::from(frac > half);
+    let e = drop as i32 + 64 - lz as i32 - b - k as i32;
+    // `m` includes the implicit bit, and a carry out of it raises the exponent as it should
+    Some(f64::from_bits((((e + 1074) as u64) << 52) + m))
+}
+
+/// Eight ASCII digits as a number, if `v` (little-endian) holds nothing else.
+#[inline(always)]
+fn eight_digits(v: u64) -> Option<u64> {
+    let d = v ^ 0x3030_3030_3030_3030;
+    if (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080 != 0 {
+        return None;
+    }
+    let d = d.wrapping_mul(10).wrapping_add(d >> 8) & 0x00FF_00FF_00FF_00FF;
+    let d = d.wrapping_mul(100).wrapping_add(d >> 16) & 0x0000_FFFF_0000_FFFF;
+    Some(d.wrapping_mul(10_000).wrapping_add(d >> 32) & 0xFFFF_FFFF)
+}
+
+#[inline(always)]
+fn digits(b: &[u8], mut i: usize, w: &mut u64) -> usize {
+    while let Some(c) = b.get(i..i + 8) {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let Some(v) = eight_digits(v) else { break };
+        *w = w.wrapping_mul(100_000_000).wrapping_add(v);
+        i += 8;
+    }
+    while i < b.len() && b[i].is_ascii_digit() {
+        *w = w.wrapping_mul(10).wrapping_add((b[i] - b'0') as u64);
+        i += 1;
+    }
+    i
+}
+
+/// Parse a number at the start of `b[i..]`; returns it (the same value as `str::parse`) and
+/// the index after it. `None` for anything unusual, which `str::parse` then handles.
+#[inline(always)]
+fn fast_number(b: &[u8], mut i: usize) -> Option<(f64, usize)> {
+    let negative = b.get(i) == Some(&b'-');
+    i += usize::from(negative);
+    let mut w = 0u64;
+    let end = digits(b, i, &mut w);
+    let (mut count, mut scale) = (end - i, 0);
+    i = end;
+    if b.get(i) == Some(&b'.') {
+        let end = digits(b, i + 1, &mut w);
+        scale = (end - i - 1) as i32;
+        count += end - i - 1;
+        i = end;
+    }
+    // up to 19 digits always fit `w`; leading zeros do not count
+    if count > 19 {
+        let start = i - count - usize::from(scale > 0);
+        let zeros = b[start..i].iter().take_while(|c| matches!(c, b'0' | b'.'));
+        count -= zeros.filter(|&&c| c == b'0').count();
+    }
+    if count == 0 || count > 19 {
+        return None;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        let minus = b.get(i) == Some(&b'-');
+        i += usize::from(minus || b.get(i) == Some(&b'+'));
+        let mut e = 0;
+        let end = digits(b, i, &mut e);
+        if end == i || end - i > 3 {
+            return None;
+        }
+        scale -= if minus { -(e as i32) } else { e as i32 };
+        i = end;
+    }
+    if !(0..=MAX_SCALE as i32).contains(&scale) {
+        return None;
+    }
+    let v = scaled(w, scale as usize)?;
+    Some((if negative { -v } else { v }, i))
+}
+
+/// Like [`parse_span`] for text without quotes, but numbers are parsed as the records are read, so numeric
 /// columns never hold per-cell strings. Columns in `text_cols` keep their raw cells;
 /// returns `Ok(Err(c))` when column `c` turns out to be text (the caller re-parses
 /// the chunk with `c` marked as text).
@@ -693,88 +823,154 @@ fn parse_span_typed<'a>(
     text: &'a str,
     (start, end): (usize, usize),
     line0: usize,
-    ncols: usize,
     opt: &CsvOptions,
     rule: &NaRule<'_>,
     text_cols: &[bool],
-) -> Result<std::result::Result<Vec<ColAcc<'a>>, usize>> {
+    out: &mut [&mut [f64]],
+) -> Result<std::result::Result<(usize, Vec<Parsed<'a>>), usize>> {
     let span = &text[..end];
-    let guess = (end - start) / (8 * ncols).max(1);
-    let mut cols: Vec<ColAcc<'a>> = text_cols
+    let ncols = out.len();
+    let mut cols: Vec<ColAcc<'a, '_>> = text_cols
         .iter()
-        .map(|&t| {
+        .zip(out)
+        .map(|(&t, out)| {
             if t {
-                ColAcc::Text(Vec::with_capacity(guess))
+                ColAcc::Text(Vec::with_capacity(out.len()))
             } else {
-                ColAcc::Num(Vec::with_capacity(guess), false)
+                ColAcc::Num(out, false)
             }
         })
         .collect();
-    let mut fields = Vec::with_capacity(ncols);
+    let mut row = 0;
+    let (b, d) = (span.as_bytes(), opt.delimiter);
+    let fast = !rule.numeric_marker && opt.max_field_len >= 64 && !b"0123456789.eE+-".contains(&d);
+    let at_end = |i: usize| {
+        i == b.len() || b[i] == d || b[i] == b'\n' || (b[i] == b'\r' && cr_run_ends_line(b, i))
+    };
     let (mut i, mut line) = (start, line0);
-    while i < end {
+    'records: while i < end {
         line += 1;
-        let rec_line = line;
-        i = parse_one(span, i, opt, &mut line, &mut fields)?;
-        if fields.len() == 1 && fields[0].is_empty() {
+        let record = i;
+        if b[i] != d && at_end(i) {
+            i = skip_eol(b, i);
             continue; // blank line
         }
-        if fields.len() != ncols {
-            return Err(DsmlError::invalid(format!(
-                "CSV line {}: expected {ncols} fields, found {}",
-                line.max(rec_line),
-                fields.len()
-            )));
-        }
-        for (c, (acc, f)) in cols.iter_mut().zip(fields.drain(..)).enumerate() {
+        for (c, acc) in cols.iter_mut().enumerate() {
+            if let (true, ColAcc::Num(v, any)) = (fast, &mut *acc) {
+                if let Some((x, j)) = fast_number(b, i).filter(|&(_, j)| at_end(j)) {
+                    v[row] = x;
+                    *any = true;
+                    i = j;
+                    if c + 1 < ncols && i < end && b[i] == d {
+                        i += 1;
+                        continue;
+                    }
+                    if c + 1 == ncols && (i == end || b[i] != d) {
+                        i = skip_eol(b, i);
+                        row += 1;
+                        continue 'records;
+                    }
+                    return Err(bad_record(span, record, line, ncols, opt));
+                }
+            }
+            let j = field_end(b, i, d);
+            let f = &span[i..j];
+            if f.len() > opt.max_field_len {
+                return Err(bad_record(span, record, line, ncols, opt));
+            }
             match acc {
-                ColAcc::Text(v) => v.push(f),
-                ColAcc::Num(v, any) => match rule.number(&f) {
+                ColAcc::Text(v) => v.push(Cow::Borrowed(f)),
+                ColAcc::Num(v, any) => match rule.number(f) {
                     Some(x) => {
                         *any |= !x.is_nan() || !rule.is_na(f.trim());
-                        v.push(x);
+                        v[row] = x;
                     }
                     None => return Ok(Err(c)),
                 },
             }
+            i = j;
+            let more = i < end && b[i] == d;
+            if more != (c + 1 < ncols) {
+                return Err(bad_record(span, record, line, ncols, opt));
+            }
+            i += usize::from(more);
         }
+        i = skip_eol(b, i);
+        row += 1;
     }
-    Ok(Ok(cols))
+    let cols = cols.into_iter().map(|acc| match acc {
+        ColAcc::Num(_, any) => Parsed::Num(any),
+        ColAcc::Text(v) => Parsed::Text(v),
+    });
+    Ok(Ok((row, cols.collect())))
 }
 
-/// Fast path of [`parse_text`] for quote-free bodies: chunks are parsed in parallel
-/// straight into typed columns. Returns `None` when a column is numeric in some
-/// chunks and text in others (the caller then uses the general path, which keeps
-/// the original text of every cell).
+/// The error for a record that is too long or has the wrong number of fields.
+#[cold]
+fn bad_record(
+    span: &str,
+    record: usize,
+    mut line: usize,
+    ncols: usize,
+    opt: &CsvOptions,
+) -> DsmlError {
+    let mut fields = Vec::new();
+    match parse_one(span, record, opt, &mut line, &mut fields) {
+        Err(e) => e,
+        Ok(_) => DsmlError::invalid(format!(
+            "CSV line {line}: expected {ncols} fields, found {}",
+            fields.len()
+        )),
+    }
+}
+
+/// Fast path of [`parse_text`] for quote-free bodies: chunks (of at most `lines[k]` records)
+/// are parsed in parallel straight into the final columns. Returns `None` when a column is
+/// numeric in some chunks and text in others (the caller then uses the general path, which
+/// keeps the original text of every cell), or when most lines are blank.
 #[allow(clippy::too_many_arguments)]
 fn parse_typed(
     text: &str,
     spans: &[(usize, usize)],
     line0: &[usize],
-    header: Vec<String>,
+    lines: &[usize],
+    header: &[String],
     opt: &CsvOptions,
     rule: &NaRule<'_>,
 ) -> Result<Option<DataFrame>> {
     let ncols = header.len();
-    let jobs: Vec<usize> = (0..spans.len()).collect();
-    let parts = par_map(&jobs, default_threads(), |&k| -> Result<Vec<ColAcc<'_>>> {
+    let total: usize = lines.iter().sum();
+    // a record has at least one byte per column, so this bounds the memory by the file size
+    if ncols == 0 || total.saturating_mul(ncols) > 2 * text.len() {
+        return Ok(None);
+    }
+    let mut numbers: Vec<Vec<f64>> = (0..ncols).map(|_| vec![0.0; total]).collect();
+    let mut places: Vec<Vec<&mut [f64]>> =
+        lines.iter().map(|_| Vec::with_capacity(ncols)).collect();
+    for column in &mut numbers {
+        let mut rest = &mut column[..];
+        for (place, &n) in places.iter_mut().zip(lines) {
+            let (head, tail) = rest.split_at_mut(n);
+            place.push(head);
+            rest = tail;
+        }
+    }
+    let jobs: Vec<_> = places.into_iter().map(std::sync::Mutex::new).collect();
+    let index: Vec<usize> = (0..spans.len()).collect();
+    let parts = par_map(&index, default_threads(), |&k| {
+        let mut out = jobs[k].lock().unwrap_or_else(|e| e.into_inner());
         let mut text_cols = vec![false; ncols];
         loop {
-            match parse_span_typed(text, spans[k], line0[k], ncols, opt, rule, &text_cols)? {
-                Ok(cols) => return Ok(cols),
+            match parse_span_typed(text, spans[k], line0[k], opt, rule, &text_cols, &mut out)? {
+                Ok(part) => return Ok(part),
                 Err(c) => text_cols[c] = true,
             }
         }
     });
-    let mut parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
-    let rows: usize = parts
-        .iter()
-        .map(|p| match p.first() {
-            Some(ColAcc::Num(v, _)) => v.len(),
-            Some(ColAcc::Text(v)) => v.len(),
-            None => 0,
-        })
-        .sum();
+    drop(jobs);
+    let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+    let counts: Vec<usize> = parts.iter().map(|p| p.0).collect();
+    let rows: usize = counts.iter().sum();
     if rows > opt.max_rows {
         return Err(DsmlError::resource(format!(
             "CSV has more than {} rows; use CsvChunks for streaming",
@@ -782,56 +978,64 @@ fn parse_typed(
         )));
     }
     // regroup chunk pieces by column
-    let mut by_col: Vec<Vec<ColAcc<'_>>> = (0..ncols)
+    let mut by_col: Vec<Vec<Parsed<'_>>> = (0..ncols)
         .map(|_| Vec::with_capacity(parts.len()))
         .collect();
-    for part in parts.iter_mut() {
-        for (c, acc) in part.drain(..).enumerate() {
-            by_col[c].push(acc);
+    for (_, part) in parts {
+        for (pieces, p) in by_col.iter_mut().zip(part) {
+            pieces.push(p);
         }
     }
     let mixed = by_col.iter().any(|pieces| {
         let text = pieces
             .iter()
-            .filter(|a| matches!(a, ColAcc::Text(_)))
+            .filter(|a| matches!(a, Parsed::Text(_)))
             .count();
         text > 0 && text < pieces.len()
     });
     if mixed {
         return Ok(None);
     }
-    let slots: Vec<std::sync::Mutex<Vec<ColAcc<'_>>>> =
-        by_col.into_iter().map(std::sync::Mutex::new).collect();
+    let slots: Vec<_> = by_col
+        .into_iter()
+        .zip(numbers)
+        .map(std::sync::Mutex::new)
+        .collect();
     let columns = par_map(&slots, default_threads(), |m| {
-        let pieces = std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut nums = Vec::with_capacity(rows);
+        let (pieces, mut nums) = std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()));
         let mut cells = Vec::new();
         let mut any = false;
         let mut numeric = true;
-        for acc in pieces {
-            match acc {
-                ColAcc::Num(v, a) => {
-                    nums.extend_from_slice(&v);
-                    any |= a;
-                }
-                ColAcc::Text(v) => {
+        for piece in pieces {
+            match piece {
+                Parsed::Num(a) => any |= a,
+                Parsed::Text(v) => {
                     numeric = false;
                     cells.extend(v);
                 }
             }
         }
-        if numeric {
-            if any {
-                Column::Numeric(nums)
-            } else {
-                Column::Categorical(vec![None; nums.len()])
-            }
-        } else {
-            infer_column(cells, rule.na)
+        if !numeric {
+            return infer_column(cells, rule.na);
         }
+        if !any {
+            return Column::Categorical(vec![None; rows]);
+        }
+        if rows < total {
+            // close the gaps that blank lines left
+            let (mut from, mut to) = (0, 0);
+            for (&n, &used) in lines.iter().zip(&counts) {
+                nums.copy_within(from..from + used, to);
+                from += n;
+                to += used;
+            }
+            nums.truncate(rows);
+            nums.shrink_to_fit();
+        }
+        Column::Numeric(nums)
     });
     Ok(Some(DataFrame::from_columns(
-        header.into_iter().zip(columns).collect(),
+        header.iter().cloned().zip(columns).collect(),
     )?))
 }
 
@@ -854,41 +1058,39 @@ fn parse_text(text: &str, opt: &CsvOptions) -> Result<DataFrame> {
         (0, 0)
     };
     // spans of whole records: parallel only when no quote can hide a newline
-    let quote_free = !b[body_start..].contains(&b'"');
-    let mut spans = vec![];
-    if quote_free && b.len() - body_start > 2 * PARSE_CHUNK {
+    let mut spans = vec![(body_start, b.len())];
+    let mut lines = vec![];
+    if b.len() - body_start > 2 * PARSE_CHUNK {
+        spans.clear();
         let mut s = body_start;
         while s < b.len() {
             let target = (s + PARSE_CHUNK).min(b.len());
-            let e = if target == b.len() {
-                b.len()
-            } else {
-                b[target..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .map_or(b.len(), |p| target + p + 1)
-            };
+            let e = b[target..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(b.len(), |p| target + p + 1);
             spans.push((s, e));
             s = e;
         }
-    } else {
-        spans.push((body_start, b.len()));
+        // newlines in each span, unless it has quotes
+        let newlines = par_map(&spans, default_threads(), |&(s, e)| {
+            let b = &b[s..e];
+            let count = || b.iter().filter(|&&c| c == b'\n').count();
+            (!b.contains(&b'"')).then(count)
+        });
+        match newlines.into_iter().collect::<Option<Vec<usize>>>() {
+            Some(n) => lines = n,
+            None => spans = vec![(body_start, b.len())],
+        }
     }
     // physical line number before each span
-    let newlines: Vec<usize> = par_map(
-        &spans,
-        if spans.len() > 1 {
-            default_threads()
-        } else {
-            1
-        },
-        |&(s, e)| b[s..e].iter().filter(|&&c| c == b'\n').count(),
-    );
-    let mut line0 = Vec::with_capacity(spans.len());
-    let mut acc = body_line;
-    for n in &newlines {
-        line0.push(acc);
-        acc += n;
+    let mut line0 = vec![body_line];
+    for n in &lines {
+        line0.push(line0[line0.len() - 1] + n);
+    }
+    // the last record may lack its newline
+    if let (Some(n), true) = (lines.last_mut(), b.last() != Some(&b'\n')) {
+        *n += 1;
     }
     let na: Vec<&str> = opt.na_values.iter().map(|s| s.as_str()).collect();
     if spans.len() > 1 {
@@ -896,7 +1098,7 @@ fn parse_text(text: &str, opt: &CsvOptions) -> Result<DataFrame> {
             na: &na,
             numeric_marker: na.iter().any(|m| m.trim().parse::<f64>().is_ok()),
         };
-        if let Some(df) = parse_typed(text, &spans, &line0, header.clone(), opt, &rule)? {
+        if let Some(df) = parse_typed(text, &spans, &line0, &lines, &header, opt, &rule)? {
             return Ok(df);
         }
     }
@@ -1107,5 +1309,116 @@ mod tests {
         let mut out = Vec::new();
         write_csv(&df, &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().contains("'=cmd()"));
+    }
+
+    #[test]
+    fn fast_numbers_equal_the_standard_parser() {
+        let check = |t: &str| {
+            if let Some((v, end)) = fast_number(t.as_bytes(), 0) {
+                assert_eq!(end, t.len(), "{t}");
+                let want: f64 = t.parse().unwrap();
+                assert_eq!(v.to_bits(), want.to_bits(), "{t}");
+                return 1;
+            }
+            0
+        };
+        for t in [
+            "0",
+            "-0",
+            "0.0",
+            "1",
+            "-1.5",
+            "1.",
+            ".5",
+            "12345678",
+            "9007199254740993",
+            "9007199254740992.5",
+            "18014398509481985",
+            "9999999999999999999",
+            "1e-5",
+            "2.5E-7",
+            "0.1",
+            "0.3",
+            "1.7976931348623157",
+            "0.000000000000000001",
+            "4.35",
+            "100e-2",
+        ] {
+            check(t);
+        }
+        for t in [
+            "",
+            "-",
+            ".",
+            "abc",
+            "1e",
+            "1e+",
+            "nan",
+            "12345678901234567890",
+            "+1",
+            "1e300",
+        ] {
+            assert!(fast_number(t.as_bytes(), 0).is_none(), "{t}");
+        }
+        let mut rng = dsml_core::Rng::new(3);
+        let mut used = 0;
+        for i in 0..200_000u32 {
+            let v = (rng.next_f64() - 0.5) * 10f64.powi(i as i32 % 16 - 8);
+            used += check(&format!("{v}"));
+            check(&format!("{v:e}"));
+            // decimals halfway between two doubles, and their neighbours
+            let odd = (1u64 << 53) + (rng.next_f64() * (1u64 << 53) as f64) as u64 / 2 * 2 + 1;
+            check(&format!("{odd}"));
+            check(&format!("{odd}.0"));
+            check(&format!("{odd}.1"));
+            check(&format!("{}.{:03}", i, i % 1000));
+        }
+        assert!(used > 150_000, "{used}");
+    }
+
+    #[test]
+    fn large_quote_free_files_match_the_general_parser() {
+        let mut text = String::from("a,b,c\n");
+        let mut rng = dsml_core::Rng::new(1);
+        for i in 0..90_000 {
+            let eol = ["\n", "\r\n", "\n\n"][i % 3];
+            let a = [
+                format!("{}", rng.next_f64()),
+                "NA".into(),
+                " 7 ".into(),
+                "+3".into(),
+            ];
+            text += &format!(
+                "{},{:e},t{}{eol}",
+                a[(i % 11).min(4) % 4],
+                rng.next_f64() * 1e9,
+                i % 5
+            );
+        }
+        assert!(text.len() > 2 * PARSE_CHUNK);
+        assert!(text.contains("\n\n"));
+        let opt = CsvOptions::default();
+        let fast = parse_text(&text, &opt).unwrap();
+        // one quoted cell sends the whole file down the general path
+        let general = parse_text(&text.replacen("t0", "\"t0\"", 1), &opt).unwrap();
+        assert_eq!(fast.nrows(), 90_000);
+        for c in ["a", "b", "c"] {
+            match (fast.column(c).unwrap(), general.column(c).unwrap()) {
+                (Column::Numeric(x), Column::Numeric(y)) => {
+                    assert!(x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits()))
+                }
+                (Column::Categorical(x), Column::Categorical(y)) => assert_eq!(x, y),
+                _ => panic!("column types differ"),
+            }
+        }
+        for (extra, want) in [
+            ("1,2\n", "found 2"),
+            ("1,2,3,4\n", "found 4"),
+            ("1,2,\n", ""),
+        ] {
+            let e = parse_text(&(text.clone() + extra), &opt).map(|_| ()).err();
+            assert_eq!(e.is_some(), !want.is_empty(), "{extra}");
+            assert!(e.map_or(true, |e| e.to_string().contains(want)));
+        }
     }
 }

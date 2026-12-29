@@ -1,5 +1,9 @@
 //! Dense, contiguous, row-major `f32` n-dimensional arrays with NumPy-style broadcasting.
 
+use dsml_core::matrix::{sgemm_view, View};
+use dsml_core::scratch::{self, Scratch};
+use dsml_core::simd::vectorize;
+use dsml_core::vmath;
 use dsml_core::{DsmlError, Matrix, Result, Rng};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,7 +81,6 @@ pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
 /// (`[N, 1]`) and per-channel values (`[1, C, 1, 1]` against `[N, C, H, W]`).
 #[derive(Clone, Copy)]
 struct Bcast {
-    outer: usize,
     mid: usize,
     inner: usize,
 }
@@ -96,14 +99,12 @@ impl Bcast {
         if (first..=last).any(|d| s(d) != big[d]) {
             return None;
         }
-        let outer = big[..first].iter().product();
         let mid = if first > last {
             1
         } else {
             big[first..=last].iter().product()
         };
         Some(Bcast {
-            outer,
             mid,
             inner: big[last + 1..].iter().product(),
         })
@@ -138,6 +139,15 @@ pub fn broadcast_map(in_shape: &[usize], out_shape: &[usize]) -> Vec<usize> {
 /// products. Results do not depend on the thread count.
 pub fn gemm_f32(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
     dsml_core::matrix::sgemm(a, b, out, m, k, n);
+}
+
+/// The `r × c` matrix in `d`, which holds its transpose if `swapped`.
+fn view(d: &[f32], r: usize, c: usize, swapped: bool) -> View<'_> {
+    if swapped {
+        View::transposed(d, r)
+    } else {
+        View::rows(d, c)
+    }
 }
 
 impl Tensor {
@@ -220,39 +230,64 @@ impl Tensor {
         Tensor::new(shape, self.data.clone())
     }
     pub fn map(&self, f: impl Fn(f32) -> f32) -> Tensor {
+        let mut data = scratch::take(self.data.len());
+        vectorize(|| {
+            for (o, v) in data.iter_mut().zip(&self.data) {
+                *o = f(*v);
+            }
+        });
         Tensor {
             shape: self.shape.clone(),
-            data: self.data.iter().map(|v| f(*v)).collect(),
+            data,
+        }
+    }
+    /// A clone whose memory comes from (and may go back to) the buffers kept for reuse.
+    pub(crate) fn copy(&self) -> Tensor {
+        Tensor {
+            shape: self.shape.clone(),
+            data: scratch::copy_of(&self.data),
         }
     }
     /// Elementwise binary op with broadcasting.
     pub fn zip(&self, o: &Tensor, f: impl Fn(f32, f32) -> f32) -> Result<Tensor> {
         if self.shape == o.shape {
+            let mut data = scratch::take(self.data.len());
+            vectorize(|| {
+                for ((o, a), b) in data.iter_mut().zip(&self.data).zip(&o.data) {
+                    *o = f(*a, *b);
+                }
+            });
             return Ok(Tensor {
                 shape: self.shape.clone(),
-                data: self
-                    .data
-                    .iter()
-                    .zip(&o.data)
-                    .map(|(a, b)| f(*a, *b))
-                    .collect(),
+                data,
             });
         }
         // common broadcasts without index maps (see `Bcast`)
         let fast = |big: &Tensor, small: &Tensor, big_first: bool| -> Option<Tensor> {
             let b = Bcast::of(&small.shape, &big.shape)?;
-            let mut data = Vec::with_capacity(big.data.len());
-            for o in 0..b.outer {
-                for (m, &sv) in small.data.iter().enumerate().take(b.mid) {
-                    let at = (o * b.mid + m) * b.inner;
-                    let src = &big.data[at..at + b.inner];
-                    if big_first {
-                        data.extend(src.iter().map(|&x| f(x, sv)));
-                    } else {
-                        data.extend(src.iter().map(|&x| f(sv, x)));
+            let mut data = scratch::take(big.data.len());
+            let block = b.mid * b.inner;
+            vectorize(|| {
+                let blocks = data
+                    .chunks_exact_mut(block)
+                    .zip(big.data.chunks_exact(block));
+                for (dst, src) in blocks {
+                    if b.inner == 1 {
+                        for ((o, x), sv) in dst.iter_mut().zip(src).zip(&small.data) {
+                            *o = if big_first { f(*x, *sv) } else { f(*sv, *x) };
+                        }
+                        continue;
+                    }
+                    let rows = dst.chunks_exact_mut(b.inner).zip(src.chunks_exact(b.inner));
+                    for ((dst, src), &sv) in rows.zip(&small.data) {
+                        if big_first {
+                            dst.iter_mut().zip(src).for_each(|(o, x)| *o = f(*x, sv));
+                        } else {
+                            dst.iter_mut().zip(src).for_each(|(o, x)| *o = f(sv, *x));
+                        }
                     }
                 }
-            }
+            });
             Some(Tensor {
                 shape: big.shape.clone(),
                 data,
@@ -280,14 +315,20 @@ impl Tensor {
         let mut out = Tensor::zeros(shape);
         if let Some(b) = Bcast::of(shape, &self.shape) {
             // same summation order as the index-map loop below (flat order)
-            for o in 0..b.outer {
-                for (m, acc) in out.data.iter_mut().enumerate().take(b.mid) {
-                    let at = (o * b.mid + m) * b.inner;
-                    for g in &self.data[at..at + b.inner] {
-                        *acc += g;
+            let block = b.mid * b.inner;
+            vectorize(|| {
+                for src in self.data.chunks_exact(block) {
+                    if b.inner == 1 {
+                        out.data.iter_mut().zip(src).for_each(|(a, g)| *a += g);
+                        continue;
+                    }
+                    for (acc, row) in out.data.iter_mut().zip(src.chunks_exact(b.inner)) {
+                        for g in row {
+                            *acc += g;
+                        }
                     }
                 }
-            }
+            });
             return out;
         }
         let map = broadcast_map(shape, &self.shape);
@@ -306,7 +347,7 @@ impl Tensor {
         self.map(|v| v * s)
     }
     pub fn sum(&self) -> f32 {
-        self.data.iter().sum()
+        vectorize(|| vmath::sum_slice(&self.data))
     }
     pub fn mean(&self) -> f32 {
         self.sum() / self.numel().max(1) as f32
@@ -315,14 +356,16 @@ impl Tensor {
     pub fn sum_axis(&self, axis: usize, keepdim: bool) -> Tensor {
         let (outer, d, inner) = self.split_axis(axis);
         let mut out = vec![0.0; outer * inner];
-        for o in 0..outer {
-            for k in 0..d {
-                let base = (o * d + k) * inner;
-                for i in 0..inner {
-                    out[o * inner + i] += self.data[base + i];
+        vectorize(|| {
+            for o in 0..outer {
+                let dst = &mut out[o * inner..(o + 1) * inner];
+                for k in 0..d {
+                    let base = (o * d + k) * inner;
+                    let src = &self.data[base..base + inner];
+                    dst.iter_mut().zip(src).for_each(|(a, b)| *a += b);
                 }
             }
-        }
+        });
         let mut shape = self.shape.clone();
         if keepdim {
             shape[axis] = 1
@@ -363,7 +406,7 @@ impl Tensor {
         let new_shape: Vec<usize> = perm.iter().map(|&p| self.shape[p]).collect();
         let nd = perm.len();
         let total = self.numel();
-        let mut out = vec![0.0; total];
+        let mut out = scratch::take(total);
         if total == 0 || nd == 0 {
             out.copy_from_slice(&self.data);
             return Ok(Tensor {
@@ -435,12 +478,23 @@ impl Tensor {
     }
     /// Batched matmul: [.., m, k] x [.., k, n] (batch dims broadcast; 2-D rhs shared).
     pub fn matmul(&self, o: &Tensor) -> Result<Tensor> {
+        self.matmul_t(o, false, false)
+    }
+    /// [`Tensor::matmul`] with the last two axes of either factor swapped, without a copy.
+    pub fn matmul_t(&self, o: &Tensor, swap_self: bool, swap_o: bool) -> Result<Tensor> {
         let (a, b) = (self, o);
         if a.ndim() < 2 || b.ndim() < 2 {
             return Err(DsmlError::invalid("matmul needs >= 2-D tensors"));
         }
-        let (m, k) = (a.shape[a.ndim() - 2], a.shape[a.ndim() - 1]);
-        let (k2, n) = (b.shape[b.ndim() - 2], b.shape[b.ndim() - 1]);
+        let dims = |t: &Tensor, swap: bool| {
+            let (r, c) = (t.shape[t.ndim() - 2], t.shape[t.ndim() - 1]);
+            if swap {
+                (c, r)
+            } else {
+                (r, c)
+            }
+        };
+        let ((m, k), (k2, n)) = (dims(a, swap_self), dims(b, swap_o));
         if k != k2 {
             return Err(DsmlError::shape("matmul inner dim", k, k2));
         }
@@ -448,54 +502,60 @@ impl Tensor {
         let bb = &b.shape[..b.ndim() - 2];
         let bs = broadcast_shape(ba, bb)?;
         let nb = numel(&bs);
+        let mut out = scratch::zeroed(nb * m * n);
+        let mut shape = bs.clone();
+        shape.extend([m, n]);
+        if b.ndim() == 2 && !swap_self && m * k > 0 {
+            // one right-hand factor for all batches: a single product with more rows
+            let b = view(&b.data, k, n, swap_o);
+            sgemm_view(View::rows(&a.data, k), b, &mut out, n, (nb * m, k, n));
+            return Ok(Tensor { shape, data: out });
+        }
         let (ma, mb) = (broadcast_map(ba, &bs), broadcast_map(bb, &bs));
-        let mut out = vec![0.0f32; nb * m * n];
+        let one = move |ad: &[f32], bd: &[f32], ia: usize, ib: usize, ob: &mut [f32]| {
+            let (av, bv) = (&ad[ia * m * k..(ia + 1) * m * k], &bd[ib * k * n..]);
+            let bv = view(&bv[..k * n], k, n, swap_o);
+            sgemm_view(view(av, m, k, swap_self), bv, ob, n, (m, k, n));
+        };
         // many small products (attention heads, per-sample convolutions): one per pool job,
         // since each is too small for sgemm's own parallelism; every product is independent
         if nb > 1 && m * k * n < 2_000_000 && nb * m * k * n >= 1 << 18 && m * n > 0 {
-            let (ad, bd) = (
-                std::sync::Arc::new(a.data.clone()),
-                std::sync::Arc::new(b.data.clone()),
-            );
+            let ad = std::sync::Arc::new(Scratch(scratch::copy_of(&a.data)));
+            let bd = std::sync::Arc::new(Scratch(scratch::copy_of(&b.data)));
             let (ma, mb) = (std::sync::Arc::new(ma), std::sync::Arc::new(mb));
-            let per = nb.div_ceil(dsml_core::parallel::default_threads().max(1));
-            let groups: Vec<usize> = (0..nb).step_by(per.max(1)).collect();
-            let parts = dsml_core::parallel::pool_map(groups, move |g0| {
-                let g1 = (g0 + per).min(nb);
-                let mut o = vec![0.0f32; (g1 - g0) * m * n];
-                for (bi, ob) in (g0..g1).zip(o.chunks_mut(m * n)) {
-                    let (ao, bo) = (ma[bi] * m * k, mb[bi] * k * n);
-                    gemm_f32(&ad[ao..ao + m * k], &bd[bo..bo + k * n], ob, m, k, n);
+            let per = nb
+                .div_ceil(dsml_core::parallel::default_threads().max(1))
+                .max(1);
+            let groups: Vec<(usize, Vec<f32>)> = (0..nb)
+                .step_by(per)
+                .map(|g0| (g0, scratch::zeroed(((g0 + per).min(nb) - g0) * m * n)))
+                .collect();
+            let parts = dsml_core::parallel::pool_map(groups, move |(g0, mut o)| {
+                for (bi, ob) in (g0..).zip(o.chunks_mut(m * n)) {
+                    one(&ad, &bd, ma[bi], mb[bi], ob);
                 }
                 o
             });
-            for (dst, src) in out.chunks_mut(per.max(1) * m * n).zip(parts) {
+            for (dst, src) in out.chunks_mut(per * m * n).zip(parts) {
                 dst.copy_from_slice(&src);
+                scratch::give(src);
             }
-        } else if m * n > 0 {
+        } else if m * n > 0 && k > 0 {
             for (bi, o) in out.chunks_mut(m * n).enumerate() {
-                let (ao, bo) = (ma[bi] * m * k, mb[bi] * k * n);
-                gemm_f32(&a.data[ao..ao + m * k], &b.data[bo..bo + k * n], o, m, k, n);
+                one(&a.data, &b.data, ma[bi], mb[bi], o);
             }
         }
-        let mut shape = bs;
-        shape.push(m);
-        shape.push(n);
         Ok(Tensor { shape, data: out })
     }
     /// Softmax over the last axis (numerically stable).
     pub fn softmax_last(&self) -> Tensor {
         let d = *self.shape.last().unwrap_or(&1);
-        let mut out = self.clone();
-        for r in out.data.chunks_mut(d.max(1)) {
-            let mx = r.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let mut z = 0.0;
-            for v in r.iter_mut() {
-                *v = (*v - mx).exp();
-                z += *v;
+        let mut out = self.copy();
+        vectorize(|| {
+            for r in out.data.chunks_mut(d.max(1)) {
+                vmath::softmax_row(r);
             }
-            r.iter_mut().for_each(|v| *v /= z);
-        }
+        });
         out
     }
     /// Contiguous slice along `axis`.
@@ -541,7 +601,12 @@ impl Tensor {
         Ok(Tensor { shape, data })
     }
     pub fn all_finite(&self) -> bool {
-        self.data.iter().all(|v| v.is_finite())
+        // v · 0 is 0 for finite values and NaN otherwise
+        vectorize(|| {
+            let blocks = self.data.chunks(1024);
+            let mut sums = blocks.map(|c| c.iter().fold(0u32, |a, v| a | (v * 0.0).to_bits() << 1));
+            sums.all(|bits| bits == 0)
+        })
     }
     pub fn approx_eq(&self, o: &Tensor, tol: f32) -> bool {
         self.shape == o.shape
@@ -595,6 +660,33 @@ mod tests {
                 red[j] += g;
             }
             assert_eq!(a.reduce_to(small).data, red, "reduce {big:?} -> {small:?}");
+        }
+    }
+
+    #[test]
+    fn all_finite_sees_every_position() {
+        for at in [0, 5, 1023, 1024, 2999] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut t = Tensor::full(&[3000], -1.5);
+                assert!(t.all_finite());
+                t.data[at] = bad;
+                assert!(!t.all_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn swapped_products_match_explicit_transposes() {
+        let mut rng = Rng::new(9);
+        for batch in [&[][..], &[3], &[2, 40]] {
+            let shape = |r, c| [batch, &[r, c][..]].concat();
+            let a = Tensor::randn(&shape(17, 40), 1.0, &mut rng);
+            let b = Tensor::randn(&shape(40, 23), 1.0, &mut rng);
+            let want = a.matmul(&b).unwrap();
+            let (at, bt) = (a.t().unwrap(), b.t().unwrap());
+            assert!(at.matmul_t(&b, true, false).unwrap().approx_eq(&want, 1e-4));
+            assert!(a.matmul_t(&bt, false, true).unwrap().approx_eq(&want, 1e-4));
+            assert!(at.matmul_t(&bt, true, true).unwrap().approx_eq(&want, 1e-4));
         }
     }
 

@@ -258,6 +258,132 @@ fn kmeans_run(
 // ================================================================ KMeans
 /// K-means clustering.
 ///
+/// Lloyd's algorithm in single precision: distances of blocks of points to all centres come from
+/// matrix products.
+struct SingleKMeans {
+    mean: Vec<f64>,
+    /// Centred data.
+    x: Vec<f32>,
+    d: usize,
+}
+
+impl SingleKMeans {
+    const BLOCK: usize = 512;
+
+    fn new(x: &Matrix) -> Self {
+        let (mean, d) = (x.col_means(), x.ncols());
+        let mut data = vec![0.0f32; x.nrows() * d];
+        par_chunks_mut(&mut data, KM_BLOCK * d, |b, out| {
+            for (i, out) in (b * KM_BLOCK..).zip(out.chunks_exact_mut(d)) {
+                for ((o, v), m) in out.iter_mut().zip(x.row(i)).zip(&mean) {
+                    *o = (v - m) as f32;
+                }
+            }
+        });
+        SingleKMeans { mean, x: data, d }
+    }
+
+    fn run(&self, mut c: Matrix, max_iter: usize, tol: f64) -> (Matrix, usize) {
+        use dsml_core::matrix::{PackedF32, View};
+        let (d, k) = (self.d, c.nrows());
+        let n = self.x.len() / d;
+        for j in 0..k {
+            c.row_mut(j)
+                .iter_mut()
+                .zip(&self.mean)
+                .for_each(|(v, m)| *v -= m);
+        }
+        type Centres = std::sync::Arc<(PackedF32, Vec<f32>)>;
+        // sums and counts of the points of every cluster, and the point farthest from its centre
+        let work = |(centres, block): (Centres, usize)| {
+            let (packed, norms) = &*centres;
+            let mut sums = vec![0.0f64; k * d];
+            let mut counts = vec![0usize; k];
+            let mut far = (f32::NEG_INFINITY, 0);
+            let mut dots = vec![0.0f32; Self::BLOCK * k];
+            let rows = block * KM_BLOCK..((block + 1) * KM_BLOCK).min(n);
+            for start in rows.clone().step_by(Self::BLOCK) {
+                let m = Self::BLOCK.min(rows.end - start);
+                let x = &self.x[start * d..(start + m) * d];
+                let dots = &mut dots[..m * k];
+                dots.fill(0.0);
+                packed.add_product(x, dots, m);
+                simd::vectorize(|| {
+                    for (i, (x, dots)) in x.chunks_exact(d).zip(dots.chunks_exact(k)).enumerate() {
+                        let mut best = (f32::INFINITY, 0);
+                        for (j, (g, norm)) in dots.iter().zip(norms).enumerate() {
+                            let v = norm - 2.0 * g;
+                            if v < best.0 {
+                                best = (v, j);
+                            }
+                        }
+                        let j = best.1;
+                        counts[j] += 1;
+                        for (s, v) in sums[j * d..(j + 1) * d].iter_mut().zip(x) {
+                            *s += *v as f64;
+                        }
+                        let d2 = best.0 + x.iter().map(|v| v * v).sum::<f32>();
+                        if d2 > far.0 {
+                            far = (d2, start + i);
+                        }
+                    }
+                });
+            }
+            (sums, counts, far)
+        };
+        let threads = if km_parallel(n, k, d) {
+            default_threads()
+        } else {
+            1
+        };
+        let mut iterations = 0;
+        dsml_core::parallel::scoped_pool(threads, work, |pool| {
+            while iterations < max_iter {
+                iterations += 1;
+                let single: Vec<f32> = c.as_slice().iter().map(|v| *v as f32).collect();
+                let norms = c.rows_iter().map(|r| simd::dot(r, r) as f32).collect();
+                let packed = PackedF32::new(View::transposed(&single, d), d, k);
+                let centres = std::sync::Arc::new((packed, norms));
+                let blocks = 0..n.div_ceil(KM_BLOCK);
+                let parts = pool.run(blocks.map(|b| (centres.clone(), b)).collect());
+                let mut sums = vec![0.0; k * d];
+                let mut counts = vec![0usize; k];
+                let mut far = (f32::NEG_INFINITY, 0);
+                for (s, ct, f) in parts {
+                    sums.iter_mut().zip(&s).for_each(|(a, b)| *a += b);
+                    counts.iter_mut().zip(&ct).for_each(|(a, b)| *a += b);
+                    if f.0 > far.0 {
+                        far = f;
+                    }
+                }
+                let mut moved = 0.0;
+                for j in 0..k {
+                    let new: Vec<f64> = if counts[j] > 0 {
+                        let sum = &sums[j * d..(j + 1) * d];
+                        sum.iter().map(|s| s / counts[j] as f64).collect()
+                    } else {
+                        // empty cluster: re-seed at the point farthest from its centre
+                        let at = far.1 * d;
+                        self.x[at..at + d].iter().map(|v| *v as f64).collect()
+                    };
+                    moved += simd::sq_dist(c.row(j), &new);
+                    c.row_mut(j).copy_from_slice(&new);
+                }
+                if moved <= tol {
+                    break;
+                }
+            }
+        });
+        for j in 0..k {
+            c.row_mut(j)
+                .iter_mut()
+                .zip(&self.mean)
+                .for_each(|(v, m)| *v += m);
+        }
+        (c, iterations)
+    }
+}
+
 /// Exact k-means with k-means++ seeding. `algorithm` selects the solver: `"lloyd"`
 /// (full distance scan each iteration) or `"hamerly"` (the default for `"auto"`;
 /// `"elkan"` is accepted as an alias), which gives the same clustering while
@@ -273,6 +399,11 @@ pub struct KMeans {
     /// `"auto"` (= `"hamerly"`), `"hamerly"`, `"elkan"` (alias of `"hamerly"`) or `"lloyd"`.
     #[state(default)]
     pub algorithm: String,
+    /// Compute the iterations in single precision (off by default). Points almost equally close
+    /// to two centres may then go to the other one, so the result can differ slightly; the inertia
+    /// is still computed in double precision. `algorithm` is ignored.
+    #[state(default)]
+    pub single_precision: bool,
     pub cluster_centers_: Matrix,
     pub inertia_: f64,
     pub n_iter_: usize,
@@ -286,6 +417,7 @@ impl KMeans {
             tol: 1e-4,
             random_state: Some(0),
             algorithm: "auto".into(),
+            single_precision: false,
             cluster_centers_: Matrix::zeros(0, 0),
             inertia_: 0.0,
             n_iter_: 0,
@@ -317,11 +449,15 @@ impl KMeans {
         } else {
             1
         };
+        let single = self.single_precision.then(|| SingleKMeans::new(x));
         let mut best: Option<(Matrix, f64, usize)> = None;
         for run in 0..self.n_init.max(1) {
             let mut rng = base.fork(run as u64);
             let c0 = kmeans_pp(x, self.n_clusters, &mut rng);
-            let (c, it) = kmeans_run(x, c0, self.max_iter, tol, hamerly);
+            let (c, it) = match &single {
+                Some(single) => single.run(c0, self.max_iter, tol),
+                None => kmeans_run(x, c0, self.max_iter, tol, hamerly),
+            };
             let cr = &c;
             let inertia: f64 = par_range(x.nrows().div_ceil(KM_BLOCK), threads, |b| {
                 (b * KM_BLOCK..((b + 1) * KM_BLOCK).min(x.nrows()))
@@ -1307,9 +1443,14 @@ impl Clusterer for Birch {
         if self.subcluster_centers_.nrows() == 0 {
             return Err(DsmlError::not_fitted("Birch"));
         }
-        Ok(x.rows_iter()
-            .map(|r| self.subcluster_labels[nearest(&self.subcluster_centers_, r).0])
-            .collect())
+        let threads = if x.len() * self.subcluster_centers_.nrows() > 1_000_000 {
+            default_threads()
+        } else {
+            1
+        };
+        Ok(par_range(x.nrows(), threads, |i| {
+            self.subcluster_labels[nearest(&self.subcluster_centers_, x.row(i)).0]
+        }))
     }
 }
 
@@ -1331,6 +1472,37 @@ pub struct GaussianMixture {
     pub lower_bound_: f64,
     chol_inv: Vec<Matrix>,
     log_det: Vec<f64>,
+}
+/// Sums over the samples for the M step of a mixture with `k` components in `d` dimensions, with
+/// δ = x − current mean of the component.
+struct MixtureSums {
+    log_likelihood: f64,
+    /// Σ r per component.
+    weight: Vec<f64>,
+    /// Σ r δ, `k × d`.
+    sx: Vec<f64>,
+    /// Σ r δ δᵀ, `k × d × d`.
+    sxx: Vec<f64>,
+}
+impl MixtureSums {
+    fn zeros(k: usize, d: usize) -> Self {
+        MixtureSums {
+            log_likelihood: 0.0,
+            weight: vec![0.0; k],
+            sx: vec![0.0; k * d],
+            sxx: vec![0.0; k * d * d],
+        }
+    }
+    fn add(&mut self, o: &MixtureSums) {
+        self.log_likelihood += o.log_likelihood;
+        for (a, b) in [
+            (&mut self.weight, &o.weight),
+            (&mut self.sx, &o.sx),
+            (&mut self.sxx, &o.sxx),
+        ] {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        }
+    }
 }
 impl GaussianMixture {
     pub fn new(n_components: usize) -> Self {
@@ -1361,21 +1533,136 @@ impl GaussianMixture {
         }
         Ok(())
     }
+    /// Rows handled together; fixed, so that sums do not depend on the number of threads.
+    const BLOCK: usize = 2048;
+
+    /// log p(x, component) for the rows `x` (row-major) into `out`, one row per sample. `diffs`
+    /// receives x − mean for every component, one after the other.
+    fn log_joint_block(&self, x: &[f64], out: &mut [f64], diffs: &mut [f64]) {
+        use dsml_core::matrix::PackedB;
+        let (k, d) = (self.n_components, self.means_.ncols());
+        let rows = x.len() / d;
+        let mut z = vec![0.0; rows * d];
+        for (c, diff) in diffs.chunks_mut(rows * d).enumerate() {
+            let mean = self.means_.row(c);
+            dsml_core::simd::vectorize(|| {
+                for (o, x) in diff.chunks_exact_mut(d).zip(x.chunks_exact(d)) {
+                    for ((o, x), m) in o.iter_mut().zip(x).zip(mean) {
+                        *o = x - m;
+                    }
+                }
+            });
+            // z = L⁻¹ (x − mean) for all rows
+            z.fill(0.0);
+            let linv_t = self.chol_inv[c].transpose();
+            PackedB::new(linv_t.as_slice(), d, d, d).add_product(diff, d, rows, d, &mut z, d);
+            let constant = self.weights_[c].max(1e-300).ln()
+                - 0.5 * (d as f64 * (2.0 * std::f64::consts::PI).ln() + self.log_det[c]);
+            dsml_core::simd::vectorize(|| {
+                for (o, z) in out.chunks_exact_mut(k).zip(z.chunks_exact(d)) {
+                    let mut s = [0.0; 4];
+                    for c in z.chunks(4) {
+                        s.iter_mut().zip(c).for_each(|(s, v)| *s += v * v);
+                    }
+                    o[c] = constant - 0.5 * s.iter().sum::<f64>();
+                }
+            });
+        }
+    }
     /// log p(x, component) per sample/component.
     fn log_joint(&self, x: &Matrix) -> Matrix {
-        let d = x.ncols() as f64;
-        Matrix::from_fn(x.nrows(), self.n_components, |r, k| {
-            let diff: Vec<f64> = x
-                .row(r)
-                .iter()
-                .zip(self.means_.row(k))
-                .map(|(a, b)| a - b)
-                .collect();
-            let z = self.chol_inv[k].matvec(&diff).expect("shape");
-            let maha: f64 = z.iter().map(|v| v * v).sum();
-            self.weights_[k].max(1e-300).ln()
-                - 0.5 * (d * (2.0 * std::f64::consts::PI).ln() + self.log_det[k] + maha)
-        })
+        let (k, d) = (self.n_components, x.ncols());
+        let mut out = Matrix::zeros(x.nrows(), k);
+        par_chunks_mut(out.as_mut_slice(), Self::BLOCK * k, |b, out| {
+            let rows = out.len() / k;
+            let x = &x.as_slice()[b * Self::BLOCK * d..][..rows * d];
+            self.log_joint_block(x, out, &mut vec![0.0; rows * d * k]);
+        });
+        out
+    }
+    /// One pass over the data: the E step, or the given labels as hard responsibilities, and the
+    /// sums for the M step, relative to the current means.
+    fn accumulate(&self, x: &Matrix, labels: Option<&[i64]>) -> MixtureSums {
+        use dsml_core::matrix::PackedB;
+        let (n, d) = x.shape();
+        let k = self.n_components;
+        let diagonal = matches!(self.covariance_type.as_str(), "diag" | "spherical");
+        let threads = if n * d * k > 100_000 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        let parts = dsml_core::parallel::par_range(n.div_ceil(Self::BLOCK), threads, |b| {
+            let from = b * Self::BLOCK;
+            let rows = Self::BLOCK.min(n - from);
+            let x = &x.as_slice()[from * d..(from + rows) * d];
+            let mut resp = vec![0.0; rows * k];
+            let mut diffs = vec![0.0; rows * d * k];
+            let mut sums = MixtureSums::zeros(k, d);
+            match labels {
+                Some(labels) => {
+                    for (r, l) in resp.chunks_mut(k).zip(&labels[from..]) {
+                        r[*l as usize] = 1.0;
+                    }
+                    for (c, diff) in diffs.chunks_mut(rows * d).enumerate() {
+                        for (o, x) in diff.chunks_mut(d).zip(x.chunks(d)) {
+                            let m = self.means_.row(c);
+                            (0..d).for_each(|j| o[j] = x[j] - m[j]);
+                        }
+                    }
+                }
+                None => {
+                    self.log_joint_block(x, &mut resp, &mut diffs);
+                    dsml_core::simd::vectorize(|| {
+                        for r in resp.chunks_exact_mut(k) {
+                            let mx = r.iter().fold(f64::NEG_INFINITY, |a, v| a.max(*v));
+                            let mut z = 0.0;
+                            for v in r.iter_mut() {
+                                *v = dsml_core::vmath::exp_f64(*v - mx);
+                                z += *v;
+                            }
+                            r.iter_mut().for_each(|v| *v /= z);
+                            sums.log_likelihood += mx + z.ln();
+                        }
+                    });
+                }
+            }
+            let mut weighted = vec![0.0; d * rows];
+            for (c, diff) in diffs.chunks(rows * d).enumerate() {
+                let sxx = &mut sums.sxx[c * d * d..(c + 1) * d * d];
+                let sx = &mut sums.sx[c * d..(c + 1) * d];
+                dsml_core::simd::vectorize(|| {
+                    for (i, diff) in diff.chunks_exact(d).enumerate() {
+                        let r = resp[i * k + c];
+                        sums.weight[c] += r;
+                        for (s, v) in sx.iter_mut().zip(diff) {
+                            *s += r * v;
+                        }
+                        if diagonal {
+                            for (j, v) in diff.iter().enumerate() {
+                                sxx[j * d + j] += r * v * v;
+                            }
+                        }
+                    }
+                });
+                if !diagonal {
+                    // Σ r (x − m)(x − m)ᵀ as a matrix product
+                    for (i, diff) in diff.chunks_exact(d).enumerate() {
+                        let r = resp[i * k + c];
+                        diff.iter()
+                            .enumerate()
+                            .for_each(|(j, v)| weighted[j * rows + i] = r * v);
+                    }
+                    PackedB::new(diff, d, rows, d).add_product(&weighted, rows, d, d, sxx, d);
+                }
+            }
+            sums
+        });
+        let mut total = MixtureSums::zeros(k, d);
+        for p in &parts {
+            total.add(p);
+        }
+        total
     }
     pub fn fit(&mut self, x: &Matrix) -> Result<()> {
         check(x)?;
@@ -1406,55 +1693,42 @@ impl GaussianMixture {
         km.n_init = if n <= 20_000 { 10 } else { 1 };
         let lab = km.fit_predict(x)?;
         let diagonal = matches!(self.covariance_type.as_str(), "diag" | "spherical");
-        let mut resp = Matrix::from_fn(n, k, |i, c| if lab[i] as usize == c { 1.0 } else { 0.0 });
+        self.means_ = Matrix::from_fn(k, d, |c, j| km.cluster_centers_.get(c, j));
+        let mut sums = self.accumulate(x, Some(&lab));
         let mut prev = f64::NEG_INFINITY;
         self.converged_ = false;
         for _ in 0..self.max_iter {
             // M step
-            let nk: Vec<f64> = (0..k)
-                .map(|c| resp.col(c).iter().sum::<f64>() + 1e-10)
-                .collect();
+            let nk: Vec<f64> = sums.weight.iter().map(|v| v + 1e-10).collect();
             self.weights_ = nk.iter().map(|v| v / n as f64).collect();
-            self.means_ = Matrix::from_fn(k, d, |c, j| {
-                (0..n).map(|i| resp.get(i, c) * x.get(i, j)).sum::<f64>() / nk[c]
+            // the sums are relative to the old means: how far each mean moves
+            let step = Matrix::from_fn(k, d, |c, j| {
+                // the small constant in nk pulls an empty component to the origin
+                (sums.sx[c * d + j] - 1e-10 * self.means_.get(c, j)) / nk[c]
             });
             self.covariances_ = (0..k)
                 .map(|c| {
-                    let mut cov = Matrix::zeros(d, d);
-                    for i in 0..n {
-                        let r = resp.get(i, c);
-                        if r == 0.0 {
-                            continue;
+                    let move_ = step.row(c);
+                    let mut cov = Matrix::from_fn(d, d, |a, b| {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        let v = sums.sxx[(c * d + lo) * d + hi];
+                        if diagonal && a != b {
+                            return 0.0;
                         }
-                        for a in 0..d {
-                            let da = x.get(i, a) - self.means_.get(c, a);
-                            for b in a..d {
-                                if diagonal && a != b {
-                                    continue;
-                                }
-                                let v =
-                                    cov.get(a, b) + r * da * (x.get(i, b) - self.means_.get(c, b));
-                                cov.set(a, b, v);
-                            }
-                        }
-                    }
-                    for a in 0..d {
-                        for b in a..d {
-                            let v =
-                                cov.get(a, b) / nk[c] + if a == b { self.reg_covar } else { 0.0 };
-                            cov.set(a, b, v);
-                            cov.set(b, a, v);
-                        }
-                    }
+                        let (ma, mb) = (move_[lo], move_[hi]);
+                        // Σ r (δ − m)(δ − m)ᵀ from the sums over δ = x − old mean
+                        let (sa, sb) = (sums.sx[c * d + lo], sums.sx[c * d + hi]);
+                        let v = v - ma * sb - sa * mb + sums.weight[c] * ma * mb;
+                        v / nk[c] + if a == b { self.reg_covar } else { 0.0 }
+                    });
                     if self.covariance_type == "spherical" {
                         let v = cov.diag().iter().sum::<f64>() / d as f64;
-                        for a in 0..d {
-                            cov.set(a, a, v);
-                        }
+                        (0..d).for_each(|a| cov.set(a, a, v));
                     }
                     cov
                 })
                 .collect();
+            self.means_ = self.means_.add(&step)?;
             if self.covariance_type == "tied" {
                 let shared = Matrix::from_fn(d, d, |a, b| {
                     (0..k)
@@ -1464,17 +1738,9 @@ impl GaussianMixture {
                 self.covariances_ = vec![shared; k];
             }
             self.prepare()?;
-            // E step
-            let lj = self.log_joint(x);
-            let mut ll = 0.0;
-            for i in 0..n {
-                let lse = dsml_numerical::special::logsumexp(lj.row(i));
-                ll += lse;
-                for c in 0..k {
-                    resp.set(i, c, (lj.get(i, c) - lse).exp());
-                }
-            }
-            let lb = ll / n as f64;
+            // E step, and the sums for the next M step
+            sums = self.accumulate(x, None);
+            let lb = sums.log_likelihood / n as f64;
             self.lower_bound_ = lb;
             if (lb - prev).abs() < self.tol {
                 self.converged_ = true;
@@ -1919,5 +2185,24 @@ mod tests {
             self.fit(x).unwrap();
             self
         }
+    }
+
+    #[test]
+    fn single_precision_kmeans_matches_double() {
+        let mut rng = Rng::new(4);
+        let x = Matrix::from_fn(20_000, 12, |i, j| {
+            1e4 + rng.normal() + if i % 6 == j { 6.0 } else { 0.0 }
+        });
+        let mut a = KMeans::new(6);
+        a.n_init = 2;
+        a.algorithm = "lloyd".into();
+        let mut b = a.clone();
+        b.single_precision = true;
+        a.fit(&x).unwrap();
+        b.fit(&x).unwrap();
+        assert!((a.inertia_ - b.inertia_).abs() < 1e-5 * a.inertia_);
+        let (p, q) = (a.predict(&x).unwrap(), b.predict(&x).unwrap());
+        let same = p.iter().zip(&q).filter(|(p, q)| p == q).count();
+        assert!(same > 19_950, "{same}");
     }
 }

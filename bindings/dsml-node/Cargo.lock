@@ -112,6 +112,7 @@ dependencies = [
  "dsml-core",
  "dsml-derive",
  "dsml-numerical",
+ "dsml-security",
  "dsml-serialization",
  "dsml-tensor",
 ]

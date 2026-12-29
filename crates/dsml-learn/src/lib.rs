@@ -24,6 +24,7 @@ pub mod pipeline;
 pub mod preprocessing;
 pub mod registry;
 pub mod semi_supervised;
+mod smo;
 pub mod svm;
 pub mod text;
 pub mod tree;

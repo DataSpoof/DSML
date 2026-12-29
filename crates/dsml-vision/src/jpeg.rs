@@ -12,7 +12,7 @@
 //! quantisation tables. Greyscale for 1–2 channel images and YCbCr for 3–4 (alpha is dropped).
 
 use crate::image::{Image, MAX_PIXELS};
-use dsml_core::{DsmlError, Result};
+use dsml_core::{simd, DsmlError, Result};
 
 /// `ZIGZAG[k]` is the natural (row-major) index of the k-th coefficient in zig-zag order.
 const ZIGZAG: [usize; 64] = [
@@ -25,11 +25,11 @@ fn bad(msg: &str) -> DsmlError {
     DsmlError::serialization(format!("invalid JPEG: {msg}"))
 }
 
+/// `t[u][x] = C(u)/2 · cos((2x+1)uπ/16)`, the basis functions of the 8-point DCT.
 fn cos_table() -> [[f32; 8]; 8] {
-    // T[x][u] = C(u)/2 · cos((2x+1)uπ/16)
     let mut t = [[0f32; 8]; 8];
-    for (x, row) in t.iter_mut().enumerate() {
-        for (u, v) in row.iter_mut().enumerate() {
+    for (u, row) in t.iter_mut().enumerate() {
+        for (x, v) in row.iter_mut().enumerate() {
             let c = if u == 0 {
                 std::f32::consts::FRAC_1_SQRT_2
             } else {
@@ -41,49 +41,65 @@ fn cos_table() -> [[f32; 8]; 8] {
     t
 }
 
-/// Separable 2-D inverse DCT of a natural-order 8×8 block.
-fn idct(coef: &[f32; 64], t: &[[f32; 8]; 8], out: &mut [f32; 64]) {
-    let mut tmp = [0f32; 64];
-    for v in 0..8 {
-        for x in 0..8 {
-            let mut s = 0.0;
-            for u in 0..8 {
-                s += t[x][u] * coef[v * 8 + u];
-            }
-            tmp[v * 8 + x] = s;
-        }
-    }
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut s = 0.0;
-            for v in 0..8 {
-                s += t[y][v] * tmp[v * 8 + x];
-            }
-            out[y * 8 + x] = s;
-        }
+/// `out += a · row`.
+#[inline(always)]
+fn add_row(out: &mut [f32; 8], a: f32, row: &[f32; 8]) {
+    for (o, r) in out.iter_mut().zip(row) {
+        *o += a * r;
     }
 }
 
-/// Separable 2-D forward DCT (natural order in and out).
-fn fdct(px: &[f32; 64], t: &[[f32; 8]; 8], out: &mut [f32; 64]) {
-    let mut tmp = [0f32; 64];
-    for y in 0..8 {
+/// Separable 2-D inverse DCT of the product of quantised coefficients and their quantisation steps
+/// (both in natural order).
+#[inline(always)]
+fn idct(coef: &[i16], q: &[f32; 64], t: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut rows = [[0f32; 8]; 8];
+    let mut used = [false; 8];
+    for (v, (c, q)) in coef.chunks_exact(8).zip(q.chunks_exact(8)).enumerate() {
         for u in 0..8 {
-            let mut s = 0.0;
-            for x in 0..8 {
-                s += t[x][u] * px[y * 8 + x];
+            // most coefficients are zero
+            if c[u] != 0 {
+                used[v] = true;
+                add_row(&mut rows[v], c[u] as f32 * q[u], &t[u]);
             }
-            tmp[y * 8 + u] = s;
         }
     }
+    let mut out = [[0f32; 8]; 8];
     for v in 0..8 {
-        for u in 0..8 {
-            let mut s = 0.0;
-            for y in 0..8 {
-                s += t[y][v] * tmp[y * 8 + u];
+        if used[v] {
+            for (out, a) in out.iter_mut().zip(&t[v]) {
+                add_row(out, *a, &rows[v]);
             }
-            out[v * 8 + u] = s;
         }
+    }
+    out
+}
+
+/// Separable 2-D forward DCT; `out[v][u]`.
+#[inline(always)]
+fn fdct(px: &[[f32; 8]; 8], t: &[[f32; 8]; 8], tt: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut rows = [[0f32; 8]; 8];
+    for (row, px) in rows.iter_mut().zip(px) {
+        for (p, basis) in px.iter().zip(tt) {
+            add_row(row, *p, basis);
+        }
+    }
+    let mut out = [[0f32; 8]; 8];
+    for (out, basis) in out.iter_mut().zip(t) {
+        for (a, row) in basis.iter().zip(&rows) {
+            add_row(out, *a, row);
+        }
+    }
+    out
+}
+
+/// Rows of blocks per parallel task: all of them for small images.
+fn rows_per_task(pixels: usize, rows: usize) -> usize {
+    let threads = dsml_core::parallel::default_threads();
+    if pixels < 1 << 18 || dsml_core::parallel::in_worker() {
+        rows.max(1)
+    } else {
+        rows.div_ceil(2 * threads).max(1)
     }
 }
 
@@ -93,7 +109,12 @@ struct HuffTable {
     valptr: [i32; 17],
     mincode: [i32; 17],
     vals: Vec<u8>,
+    /// For the next [`FAST_BITS`] bits: code length · 256 + value, or 0 for longer codes.
+    fast: Vec<u16>,
 }
+
+/// Codes of up to this many bits are decoded with one table look-up.
+const FAST_BITS: u32 = 9;
 
 impl HuffTable {
     fn new(bits: &[u8; 16], vals: &[u8]) -> Result<HuffTable> {
@@ -116,11 +137,21 @@ impl HuffTable {
             }
             code <<= 1;
         }
+        let mut fast = vec![0u16; 1 << FAST_BITS];
+        for len in 1..=FAST_BITS as usize {
+            let spare = FAST_BITS as usize - len;
+            for code in mincode[len]..=maxcode[len] {
+                let value = vals[(valptr[len] + code - mincode[len]) as usize];
+                let start = (code as usize) << spare;
+                fast[start..start + (1 << spare)].fill((len as u16) << 8 | value as u16);
+            }
+        }
         Ok(HuffTable {
             maxcode,
             valptr,
             mincode,
             vals: vals.to_vec(),
+            fast,
         })
     }
 }
@@ -128,54 +159,94 @@ impl HuffTable {
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    buf: u32,
+    /// The lowest `nbits` bits are the next ones, first bit highest.
+    buf: u64,
     nbits: u32,
     padded: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn bit(&mut self) -> Result<u32> {
-        if self.nbits == 0 {
-            let mut byte = 0u8;
-            if self.pos < self.data.len() {
-                let b = self.data[self.pos];
-                if b == 0xFF {
-                    match self.data.get(self.pos + 1) {
-                        Some(0) => {
-                            byte = 0xFF;
-                            self.pos += 2;
-                        }
-                        _ => self.padded += 1, // a marker: feed zeros without consuming it
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        BitReader {
+            data,
+            pos,
+            buf: 0,
+            nbits: 0,
+            padded: 0,
+        }
+    }
+    /// Top the buffer up to more than 48 bits. After the entropy-coded data (at a marker, which is
+    /// not consumed) come zeros.
+    #[inline(always)]
+    fn refill(&mut self) -> Result<()> {
+        if self.nbits <= 16 {
+            if let Some(b) = self.data.get(self.pos..self.pos + 8) {
+                let word = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                // six bytes at once, if none of them can be 0xFF (which needs care)
+                let inverted = !word;
+                let zero = inverted.wrapping_sub(0x0101_0101_0101_0101) & word;
+                if zero & 0x8080_8080_8080_8080 == 0 {
+                    self.buf = self.buf << 48 | word >> 16;
+                    self.pos += 6;
+                    self.nbits += 48;
+                    return Ok(());
+                }
+            }
+        }
+        while self.nbits <= 48 {
+            let mut byte = 0;
+            match self.data.get(self.pos) {
+                Some(0xFF) => match self.data.get(self.pos + 1) {
+                    Some(0) => {
+                        byte = 0xFF;
+                        self.pos += 2;
                     }
-                } else {
+                    _ => self.padded += 1,
+                },
+                Some(&b) => {
                     byte = b;
                     self.pos += 1;
                 }
-            } else {
-                self.padded += 1;
+                None => self.padded += 1,
             }
             if self.padded > 1024 {
                 return Err(bad("entropy-coded data is truncated"));
             }
-            self.buf = byte as u32;
-            self.nbits = 8;
+            self.buf = self.buf << 8 | byte as u64;
+            self.nbits += 8;
         }
-        self.nbits -= 1;
-        Ok((self.buf >> self.nbits) & 1)
+        Ok(())
     }
+    fn bit(&mut self) -> Result<u32> {
+        Ok(self.receive(1)? as u32)
+    }
+    /// The next `n ≤ 16` bits.
+    #[inline(always)]
     fn receive(&mut self, n: u32) -> Result<i32> {
-        let mut v = 0i32;
-        for _ in 0..n {
-            v = (v << 1) | self.bit()? as i32;
+        if self.nbits < n {
+            self.refill()?;
         }
-        Ok(v)
+        self.nbits -= n;
+        Ok((self.buf >> self.nbits) as i32 & ((1 << n) - 1))
     }
+    #[inline(always)]
     fn decode(&mut self, h: &HuffTable) -> Result<u8> {
-        let mut code = 0i32;
-        for len in 1..=16 {
-            code = (code << 1) | self.bit()? as i32;
-            if code <= h.maxcode[len] {
-                return Ok(h.vals[(h.valptr[len] + code - h.mincode[len]) as usize]);
+        // enough for the longest code and the 16 bits that can follow it
+        if self.nbits < 32 {
+            self.refill()?;
+        }
+        let next = (self.buf >> (self.nbits - FAST_BITS)) as usize & ((1 << FAST_BITS) - 1);
+        let e = h.fast[next];
+        if e != 0 {
+            self.nbits -= (e >> 8) as u32;
+            return Ok(e as u8);
+        }
+        for len in FAST_BITS + 1..=16 {
+            let code = (self.buf >> (self.nbits - len)) as i32 & ((1 << len) - 1);
+            let l = len as usize;
+            if code <= h.maxcode[l] {
+                self.nbits -= len;
+                return Ok(h.vals[(h.valptr[l] + code - h.mincode[l]) as usize]);
             }
         }
         Err(bad("invalid Huffman code"))
@@ -195,6 +266,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[inline(always)]
 fn extend(v: i32, t: u32) -> i32 {
     if t == 0 {
         0
@@ -214,8 +286,35 @@ struct Component {
     pw: usize,
     ph: usize,
     pred: i32,
-    /// Quantised coefficients (natural order), 64 per block; progressive mode only.
-    coefs: Vec<i32>,
+    /// Quantised coefficients (natural order), 64 per block.
+    coefs: Vec<i16>,
+    /// Quantisation steps (natural order), from the first scan of the component.
+    q: Option<[f32; 64]>,
+}
+
+impl Component {
+    /// Compute the samples from the coefficients.
+    fn reconstruct(&mut self, t: &[[f32; 8]; 8]) {
+        let (coefs, pw) = (std::mem::take(&mut self.coefs), self.pw);
+        // a component without any scan stays at zero
+        let Some(q) = self.q else { return };
+        let task = rows_per_task(self.plane.len(), self.ph / 8);
+        dsml_core::parallel::par_chunks_mut(&mut self.plane, task * 8 * pw, |i, plane| {
+            simd::vectorize(|| {
+                let coefs = coefs[i * task * 8 * pw..].chunks_exact(8 * pw);
+                for (rows, coefs) in plane.chunks_exact_mut(8 * pw).zip(coefs) {
+                    for (bx, coef) in coefs.chunks_exact(64).enumerate() {
+                        let block = idct(coef, &q, t);
+                        for (row, px) in rows.chunks_exact_mut(pw).zip(&block) {
+                            for (o, v) in row[bx * 8..bx * 8 + 8].iter_mut().zip(px) {
+                                *o = (v + 128.0).clamp(0.0, 255.0);
+                            }
+                        }
+                    }
+                }
+            })
+        });
+    }
 }
 
 /// One scan of a progressive JPEG.
@@ -244,8 +343,8 @@ fn prog_block(
             if t > 11 {
                 return Err(bad("bad DC category"));
             }
-            c.pred += extend(r.receive(t)?, t);
-            co[0] = c.pred << s.al;
+            c.pred = c.pred.wrapping_add(extend(r.receive(t)?, t));
+            co[0] = (c.pred << s.al) as i16;
         } else if r.bit()? == 1 {
             co[0] |= 1 << s.al;
         }
@@ -276,18 +375,18 @@ fn prog_block(
             if k > 63 {
                 return Err(bad("AC coefficient index out of range"));
             }
-            co[ZIGZAG[k]] = extend(r.receive(size)?, size) * (1 << s.al);
+            co[ZIGZAG[k]] = (extend(r.receive(size)?, size) * (1 << s.al)) as i16;
             k += 1;
         }
         return Ok(());
     }
     // AC refinement (successive approximation).
-    let p1 = 1i32 << s.al;
-    let m1 = -1i32 << s.al;
+    let p1 = 1i16 << s.al;
+    let m1 = -1i16 << s.al;
     let mut k = s.ss;
-    let refine = |r: &mut BitReader, v: &mut i32| -> Result<()> {
+    let refine = |r: &mut BitReader, v: &mut i16| -> Result<()> {
         if r.bit()? == 1 && *v & p1 == 0 {
-            *v += if *v >= 0 { p1 } else { m1 };
+            *v = v.wrapping_add(if *v >= 0 { p1 } else { m1 });
         }
         Ok(())
     };
@@ -295,7 +394,7 @@ fn prog_block(
         while k <= s.se {
             let rs = r.decode(act)?;
             let (mut run, size) = ((rs >> 4) as i32, rs & 15);
-            let mut val = 0i32;
+            let mut val = 0i16;
             if size != 0 {
                 val = if r.bit()? == 1 { p1 } else { m1 };
             } else if run != 15 {
@@ -472,6 +571,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
                         ph: 0,
                         pred: 0,
                         coefs: vec![],
+                        q: None,
                     });
                 }
                 hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
@@ -481,9 +581,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
                     c.pw = mcux * c.h * 8;
                     c.ph = mcuy * c.v * 8;
                     c.plane = vec![0.0; c.pw * c.ph];
-                    if progressive {
-                        c.coefs = vec![0; c.pw * c.ph];
-                    }
+                    c.coefs = vec![0; c.pw * c.ph];
                 }
             }
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
@@ -521,6 +619,17 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
                     if td > 3 || ta > 3 {
                         return Err(bad("bad table selector"));
                     }
+                    let c = &mut comps[ci];
+                    if c.q.is_none() {
+                        let tab = qt[c.tq]
+                            .as_ref()
+                            .ok_or_else(|| bad("missing quantisation table"))?;
+                        let mut q = [0f32; 64];
+                        for (&z, &step) in ZIGZAG.iter().zip(tab) {
+                            q[z] = step as f32;
+                        }
+                        c.q = Some(q);
+                    }
                     scan.push((ci, td, ta));
                 }
                 if progressive {
@@ -541,13 +650,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
                         ah,
                         al,
                     };
-                    let mut reader = BitReader {
-                        data: bytes,
-                        pos: p,
-                        buf: 0,
-                        nbits: 0,
-                        padded: 0,
-                    };
+                    let mut reader = BitReader::new(bytes, p);
                     for c in comps.iter_mut() {
                         c.pred = 0;
                     }
@@ -625,42 +728,33 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
                     continue;
                 }
                 // entropy-coded segment runs until the next non-RST marker
-                let mut reader = BitReader {
-                    data: bytes,
-                    pos: p,
-                    buf: 0,
-                    nbits: 0,
-                    padded: 0,
-                };
+                let mut reader = BitReader::new(bytes, p);
                 for c in comps.iter_mut() {
                     c.pred = 0;
                 }
-                let mut coef = [0f32; 64];
-                let mut block = [0f32; 64];
-                let mut decode_block = |reader: &mut BitReader,
-                                        c: &mut Component,
-                                        td: usize,
-                                        ta: usize,
-                                        bx: usize,
-                                        by: usize|
+                let decode_block = |reader: &mut BitReader,
+                                    c: &mut Component,
+                                    td: usize,
+                                    ta: usize,
+                                    bx: usize,
+                                    by: usize|
                  -> Result<()> {
-                    let q = qt[c.tq]
-                        .as_ref()
-                        .ok_or_else(|| bad("missing quantisation table"))?;
                     let dct = dc[td]
                         .as_ref()
                         .ok_or_else(|| bad("missing DC Huffman table"))?;
                     let act = ac[ta]
                         .as_ref()
                         .ok_or_else(|| bad("missing AC Huffman table"))?;
-                    coef.fill(0.0);
+                    let at = (by * (c.pw / 8) + bx) * 64;
+                    let coef = &mut c.coefs[at..at + 64];
+                    coef.fill(0);
                     let tcat = reader.decode(dct)? as u32;
                     if tcat > 11 {
                         return Err(bad("bad DC category"));
                     }
                     let diff = extend(reader.receive(tcat)?, tcat);
-                    c.pred += diff;
-                    coef[0] = c.pred as f32 * q[0] as f32;
+                    c.pred = c.pred.wrapping_add(diff);
+                    coef[0] = c.pred as i16;
                     let mut k = 1;
                     while k < 64 {
                         let rs = reader.decode(act)?;
@@ -676,15 +770,8 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
                         if k > 63 {
                             return Err(bad("AC coefficient index out of range"));
                         }
-                        coef[ZIGZAG[k]] = extend(reader.receive(s)?, s) as f32 * q[k] as f32;
+                        coef[ZIGZAG[k]] = extend(reader.receive(s)?, s) as i16;
                         k += 1;
-                    }
-                    idct(&coef, &t, &mut block);
-                    for y in 0..8 {
-                        let row = (by * 8 + y) * c.pw + bx * 8;
-                        for x in 0..8 {
-                            c.plane[row + x] = (block[y * 8 + x] + 128.0).clamp(0.0, 255.0);
-                        }
                     }
                     Ok(())
                 };
@@ -745,63 +832,56 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
     if !decoded_any {
         return Err(bad("no image data"));
     }
-    if progressive {
-        let (mut nat, mut block) = ([0f32; 64], [0f32; 64]);
-        for c in comps.iter_mut() {
-            let q = qt[c.tq]
-                .as_ref()
-                .ok_or_else(|| bad("missing quantisation table"))?;
-            let stride = c.pw / 8;
-            for (b, co) in c.coefs.chunks_exact(64).enumerate() {
-                for k in 0..64 {
-                    nat[ZIGZAG[k]] = co[ZIGZAG[k]] as f32 * q[k] as f32;
-                }
-                idct(&nat, &t, &mut block);
-                let (bx, by) = (b % stride, b / stride);
-                for y in 0..8 {
-                    let row = (by * 8 + y) * c.pw + bx * 8;
-                    for x in 0..8 {
-                        c.plane[row + x] = (block[y * 8 + x] + 128.0).clamp(0.0, 255.0);
+    for c in &mut comps {
+        c.reconstruct(&t);
+    }
+    let colour = comps.len() == 3;
+    let channels = if colour { 3 } else { 1 };
+    let rgb = adobe_transform == Some(0);
+    let mut data = vec![0.0f32; width * height * channels];
+    let task = rows_per_task(width * height, height);
+    dsml_core::parallel::par_chunks_mut(&mut data, task * width * channels, |i, out| {
+        // one row of every component at full resolution
+        let mut full = vec![vec![0.0f32; width]; comps.len()];
+        for (r, out) in out.chunks_exact_mut(width * channels).enumerate() {
+            let y = i * task + r;
+            for (row, c) in full.iter_mut().zip(&comps) {
+                let line = &c.plane[(y * c.v / vmax) * c.pw..][..c.pw];
+                if c.h == hmax {
+                    row.copy_from_slice(&line[..width]);
+                } else {
+                    for (x, o) in row.iter_mut().enumerate() {
+                        *o = line[x * c.h / hmax];
                     }
                 }
             }
+            if !colour {
+                out.iter_mut()
+                    .zip(&full[0])
+                    .for_each(|(o, v)| *o = v / 255.0);
+                continue;
+            }
+            simd::vectorize(|| {
+                let level = |v: f32| (v.clamp(0.0, 255.0) + 0.5).floor() / 255.0;
+                let samples = full[0].iter().zip(&full[1]).zip(&full[2]);
+                for (o, ((&a, &b), &c)) in out.chunks_exact_mut(3).zip(samples) {
+                    let (r, g, bl) = if rgb {
+                        (a, b, c)
+                    } else {
+                        (
+                            a + 1.402 * (c - 128.0),
+                            a - 0.344_136 * (b - 128.0) - 0.714_136 * (c - 128.0),
+                            a + 1.772 * (b - 128.0),
+                        )
+                    };
+                    o[0] = level(r);
+                    o[1] = level(g);
+                    o[2] = level(bl);
+                }
+            });
         }
-    }
-    let n = width * height;
-    let sample =
-        |c: &Component, x: usize, y: usize| c.plane[(y * c.v / vmax) * c.pw + x * c.h / hmax];
-    if comps.len() == 1 {
-        let data = (0..n)
-            .map(|i| sample(&comps[0], i % width, i / width) / 255.0)
-            .collect();
-        return Image::from_data(width, height, 1, data);
-    }
-    let rgb = adobe_transform == Some(0);
-    let mut data = Vec::with_capacity(n * 3);
-    for y in 0..height {
-        for x in 0..width {
-            let (a, b, c) = (
-                sample(&comps[0], x, y),
-                sample(&comps[1], x, y),
-                sample(&comps[2], x, y),
-            );
-            let (r, g, bl) = if rgb {
-                (a, b, c)
-            } else {
-                (
-                    a + 1.402 * (c - 128.0),
-                    a - 0.344_136 * (b - 128.0) - 0.714_136 * (c - 128.0),
-                    a + 1.772 * (b - 128.0),
-                )
-            };
-            data.extend(
-                [r, g, bl]
-                    .iter()
-                    .map(|v| v.round().clamp(0.0, 255.0) / 255.0),
-            );
-        }
-    }
-    Image::from_data(width, height, 3, data)
+    });
+    Image::from_data(width, height, channels, data)
 }
 
 // ---------------------------------------------------------------- encoder
@@ -865,30 +945,37 @@ fn encode_table(bits: &[u8; 16], vals: &[u8]) -> [(u16, u8); 256] {
 
 struct BitWriter {
     out: Vec<u8>,
-    buf: u32,
+    /// The lowest `nbits` bits are not written yet.
+    buf: u64,
     nbits: u32,
 }
 
 impl BitWriter {
+    /// Append the lowest `n ≤ 16` bits of `v`.
+    #[inline(always)]
     fn put(&mut self, v: u32, n: u32) {
-        for i in (0..n).rev() {
-            self.buf = (self.buf << 1) | ((v >> i) & 1);
-            self.nbits += 1;
-            if self.nbits == 8 {
-                let b = self.buf as u8;
-                self.out.push(b);
-                if b == 0xFF {
-                    self.out.push(0);
-                }
-                self.buf = 0;
-                self.nbits = 0;
+        self.buf = self.buf << n | v as u64;
+        self.nbits += n;
+        if self.nbits >= 32 {
+            self.write_bytes();
+        }
+    }
+    fn write_bytes(&mut self) {
+        while self.nbits >= 8 {
+            self.nbits -= 8;
+            let b = (self.buf >> self.nbits) as u8;
+            self.out.push(b);
+            if b == 0xFF {
+                self.out.push(0);
             }
         }
     }
     fn flush(&mut self) {
-        while self.nbits != 0 {
+        // fill the last byte with ones
+        while self.nbits % 8 != 0 {
             self.put(1, 1);
         }
+        self.write_bytes();
     }
 }
 
@@ -926,10 +1013,6 @@ pub fn encode_jpeg(img: &Image, quality: u8) -> Result<Vec<u8>> {
     let colour = img.channels >= 3;
     let nc = if colour { 3 } else { 1 };
     let (w, h) = (img.width, img.height);
-    let px = |x: usize, y: usize, c: usize| -> f32 {
-        let v = img.data[(y.min(h - 1) * w + x.min(w - 1)) * img.channels + c];
-        (if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }) * 255.0
-    };
     let qtabs = [scaled_q(&LUMA_Q, quality), scaled_q(&CHROMA_Q, quality)];
     let dc_t = [
         encode_table(&DC_LUMA_BITS, &DC_VALS),
@@ -982,59 +1065,91 @@ pub fn encode_jpeg(img: &Image, quality: u8) -> Result<Vec<u8>> {
         nbits: 0,
     };
     let mut pred = [0i32; 3];
-    let (mut blk, mut coef) = ([0f32; 64], [0f32; 64]);
-    for by in 0..h.div_ceil(8) {
-        for bx in 0..w.div_ceil(8) {
-            for (c, p) in pred.iter_mut().enumerate().take(nc) {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        let (xx, yy) = (bx * 8 + x, by * 8 + y);
-                        let v = if !colour {
-                            px(xx, yy, 0)
-                        } else {
-                            let (r, g, b) = (px(xx, yy, 0), px(xx, yy, 1), px(xx, yy, 2));
-                            match c {
-                                0 => 0.299 * r + 0.587 * g + 0.114 * b,
-                                1 => -0.168_736 * r - 0.331_264 * g + 0.5 * b + 128.0,
-                                _ => 0.5 * r - 0.418_688 * g - 0.081_312 * b + 128.0,
+    // quantised coefficients in zig-zag order, nc blocks for every 8×8 square
+    let (bw, bh) = (w.div_ceil(8), h.div_ceil(8));
+    let mut coefs = vec![0i16; bw * bh * nc * 64];
+    let task = rows_per_task(w * h, bh);
+    let mut tt = [[0f32; 8]; 8];
+    for (x, row) in tt.iter_mut().enumerate() {
+        *row = std::array::from_fn(|u| t[u][x]);
+    }
+    let steps = [0, 1].map(|i| {
+        let mut q = [[0f32; 8]; 8];
+        for (&z, &step) in ZIGZAG.iter().zip(&qtabs[i]) {
+            q[z / 8][z % 8] = step as f32;
+        }
+        q
+    });
+    let row_len = bw * nc * 64;
+    dsml_core::parallel::par_chunks_mut(&mut coefs, task * row_len, |i, coefs| {
+        simd::vectorize(|| {
+            let level = |v: f32| (if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }) * 255.0;
+            for (r, coefs) in coefs.chunks_exact_mut(row_len).enumerate() {
+                let by = i * task + r;
+                for (bx, coefs) in coefs.chunks_exact_mut(nc * 64).enumerate() {
+                    let mut px = [[[0f32; 8]; 8]; 3];
+                    for y in 0..8 {
+                        let row = &img.data[(by * 8 + y).min(h - 1) * w * img.channels..];
+                        for x in 0..8 {
+                            let p = &row[(bx * 8 + x).min(w - 1) * img.channels..];
+                            if !colour {
+                                px[0][y][x] = level(p[0]) - 128.0;
+                                continue;
                             }
-                        };
-                        blk[y * 8 + x] = v - 128.0;
+                            let (r, g, b) = (level(p[0]), level(p[1]), level(p[2]));
+                            px[0][y][x] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+                            px[1][y][x] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+                            px[2][y][x] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
+                        }
+                    }
+                    for (c, zz) in coefs.chunks_exact_mut(64).enumerate() {
+                        let mut d = fdct(&px[c], &t, &tt);
+                        for (d, q) in d.iter_mut().zip(&steps[usize::from(c > 0)]) {
+                            for (d, q) in d.iter_mut().zip(q) {
+                                let v = *d / q;
+                                *d = v + 0.5f32.copysign(v);
+                            }
+                        }
+                        for (zz, &z) in zz.iter_mut().zip(&ZIGZAG) {
+                            *zz = d[z / 8][z % 8] as i16;
+                        }
                     }
                 }
-                fdct(&blk, &t, &mut coef);
-                let ti = usize::from(c > 0);
-                let q = &qtabs[ti];
-                let zz: Vec<i32> = (0..64)
-                    .map(|k| (coef[ZIGZAG[k]] / q[k] as f32).round() as i32)
-                    .collect();
-                let diff = zz[0] - *p;
-                *p = zz[0];
-                let s = category(diff);
-                let (code, len) = dc_t[ti][s as usize];
+            }
+        })
+    });
+    for blocks in coefs.chunks_exact(nc * 64) {
+        for (c, (p, zz)) in pred.iter_mut().zip(blocks.chunks_exact(64)).enumerate() {
+            let ti = usize::from(c > 0);
+            let mut block = [0i32; 64];
+            block.iter_mut().zip(zz).for_each(|(b, v)| *b = *v as i32);
+            let zz = block;
+            let diff = zz[0] - *p;
+            *p = zz[0];
+            let s = category(diff);
+            let (code, len) = dc_t[ti][s as usize];
+            wr.put(code as u32, len as u32);
+            put_value(&mut wr, diff, s);
+            let mut run = 0;
+            for &v in &zz[1..] {
+                if v == 0 {
+                    run += 1;
+                    continue;
+                }
+                while run > 15 {
+                    let (code, len) = ac_t[ti][0xF0];
+                    wr.put(code as u32, len as u32);
+                    run -= 16;
+                }
+                let s = category(v);
+                let (code, len) = ac_t[ti][(run << 4 | s) as usize];
                 wr.put(code as u32, len as u32);
-                put_value(&mut wr, diff, s);
-                let mut run = 0;
-                for &v in &zz[1..] {
-                    if v == 0 {
-                        run += 1;
-                        continue;
-                    }
-                    while run > 15 {
-                        let (code, len) = ac_t[ti][0xF0];
-                        wr.put(code as u32, len as u32);
-                        run -= 16;
-                    }
-                    let s = category(v);
-                    let (code, len) = ac_t[ti][(run << 4 | s) as usize];
-                    wr.put(code as u32, len as u32);
-                    put_value(&mut wr, v, s);
-                    run = 0;
-                }
-                if run > 0 {
-                    let (code, len) = ac_t[ti][0x00];
-                    wr.put(code as u32, len as u32);
-                }
+                put_value(&mut wr, v, s);
+                run = 0;
+            }
+            if run > 0 {
+                let (code, len) = ac_t[ti][0x00];
+                wr.put(code as u32, len as u32);
             }
         }
     }

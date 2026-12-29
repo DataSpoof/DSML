@@ -7,7 +7,7 @@
 //! and the fixed Huffman code. It produces valid, interoperable streams, but does not compress as
 //! well as zlib's dynamic-Huffman encoder.
 
-use crate::{DsmlError, Result};
+use crate::{simd, DsmlError, Result};
 
 pub mod brotli;
 pub mod lz4;
@@ -32,8 +32,9 @@ fn too_big(limit: usize) -> DsmlError {
 
 // ---------------------------------------------------------------- checksums
 
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
+/// `CRC_TABLES[k][b]`: the CRC of byte `b` followed by `k` zero bytes.
+const fn crc_tables() -> [[u32; 256]; 16] {
+    let mut t = [[0u32; 256]; 16];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -46,12 +47,22 @@ const fn crc_table() -> [u32; 256] {
             };
             k += 1;
         }
-        t[i] = c;
+        t[0][i] = c;
         i += 1;
+    }
+    let mut k = 1;
+    while k < 16 {
+        let mut i = 0;
+        while i < 256 {
+            let c = t[k - 1][i];
+            t[k][i] = t[0][(c & 0xFF) as usize] ^ (c >> 8);
+            i += 1;
+        }
+        k += 1;
     }
     t
 }
-static CRC_TABLE: [u32; 256] = crc_table();
+static CRC_TABLES: [[u32; 256]; 16] = crc_tables();
 
 /// Incremental CRC-32 (IEEE 802.3, as used by PNG, gzip and zip).
 #[derive(Clone, Copy, Debug)]
@@ -69,8 +80,21 @@ impl Crc32 {
     }
     pub fn update(&mut self, data: &[u8]) {
         let mut c = self.0;
-        for &b in data {
-            c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+        let t = &CRC_TABLES;
+        // sixteen bytes per step: the contributions of the bytes are independent
+        let mut blocks = data.chunks_exact(16);
+        for b in &mut blocks {
+            let x = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            c = t[15][(x & 0xFF) as usize]
+                ^ t[14][(x >> 8 & 0xFF) as usize]
+                ^ t[13][(x >> 16 & 0xFF) as usize]
+                ^ t[12][(x >> 24) as usize];
+            for (k, &v) in b[4..].iter().enumerate() {
+                c ^= t[11 - k][v as usize];
+            }
+        }
+        for &b in blocks.remainder() {
+            c = t[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
         }
         self.0 = c;
     }
@@ -90,7 +114,20 @@ pub fn crc32(data: &[u8]) -> u32 {
 pub fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for chunk in data.chunks(5552) {
-        for &x in chunk {
+        // 32 bytes at a time: b grows by 32 a, plus each byte times its distance to the end
+        let mut blocks = chunk.chunks_exact(32);
+        simd::vectorize(|| {
+            for block in &mut blocks {
+                let (mut sum, mut weighted) = (0u32, 0u32);
+                for (i, &x) in block.iter().enumerate() {
+                    sum += x as u32;
+                    weighted += (32 - i as u32) * x as u32;
+                }
+                b += 32 * a + weighted;
+                a += sum;
+            }
+        });
+        for &x in blocks.remainder() {
             a += x as u32;
             b += a;
         }
@@ -118,15 +155,33 @@ impl<'a> BitReader<'a> {
             nbits: 0,
         }
     }
-    fn bits(&mut self, n: u32) -> Result<u32> {
-        while self.nbits < n {
-            let b = *self
-                .data
-                .get(self.pos)
-                .ok_or_else(|| corrupt("truncated deflate stream"))?;
+    /// Top the buffer up to at least 56 bits, or to all that is left. Bits above `nbits` may
+    /// already hold the next bytes; adding the same bytes again does not change them.
+    #[inline(always)]
+    fn refill(&mut self) {
+        if let Some(b) = self.data.get(self.pos..self.pos + 8) {
+            let word = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            self.buf |= word << self.nbits;
+            self.pos += ((63 - self.nbits) >> 3) as usize;
+            self.nbits |= 56;
+            return;
+        }
+        while self.nbits <= 56 {
+            let Some(&b) = self.data.get(self.pos) else {
+                return;
+            };
             self.pos += 1;
             self.buf |= (b as u64) << self.nbits;
             self.nbits += 8;
+        }
+    }
+    #[inline(always)]
+    fn bits(&mut self, n: u32) -> Result<u32> {
+        if self.nbits < n {
+            self.refill();
+            if self.nbits < n {
+                return Err(corrupt("truncated deflate stream"));
+            }
         }
         let v = (self.buf & ((1u64 << n) - 1)) as u32;
         self.buf >>= n;
@@ -144,9 +199,14 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Codes of up to this many bits are decoded with one table look-up.
+const FAST_BITS: u32 = 10;
+
 struct Huffman {
     count: [u16; 16],
     symbol: Vec<u16>,
+    /// For the next `FAST_BITS` bits: symbol · 16 + code length, or 0 for longer codes.
+    fast: Vec<u16>,
 }
 
 impl Huffman {
@@ -174,9 +234,42 @@ impl Huffman {
             }
         }
         count[0] = 0;
-        Ok(Huffman { count, symbol })
+        let mut fast = vec![0u16; 1 << FAST_BITS];
+        let (mut code, mut k) = (0usize, 0usize);
+        for len in 1..=FAST_BITS {
+            for _ in 0..count[len as usize] {
+                // the first bit of a code is its highest and arrives lowest in the buffer
+                let start = code.reverse_bits() >> (usize::BITS - len);
+                for i in (start..1 << FAST_BITS).step_by(1 << len) {
+                    fast[i] = symbol[k] << 4 | len as u16;
+                }
+                code += 1;
+                k += 1;
+            }
+            code <<= 1;
+        }
+        Ok(Huffman {
+            count,
+            symbol,
+            fast,
+        })
     }
+    #[inline(always)]
     fn decode(&self, br: &mut BitReader) -> Result<u16> {
+        if br.nbits < 15 {
+            br.refill();
+        }
+        let e = self.fast[(br.buf & ((1 << FAST_BITS) - 1)) as usize];
+        let len = (e & 15) as u32;
+        if len != 0 && len <= br.nbits {
+            br.buf >>= len;
+            br.nbits -= len;
+            return Ok(e >> 4);
+        }
+        self.decode_slow(br)
+    }
+    #[cold]
+    fn decode_slow(&self, br: &mut BitReader) -> Result<u16> {
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for len in 1..16 {
             code |= br.bits(1)? as i32;
@@ -249,9 +342,17 @@ fn inflate_codes(
                 return Err(too_big(limit));
             }
             let start = out.len() - d;
-            for k in 0..len {
-                let b = out[start + k];
-                out.push(b);
+            if d >= len {
+                out.extend_from_within(start..start + len);
+            } else if d == 1 {
+                let b = out[start];
+                out.resize(start + 1 + len, b);
+            } else {
+                // the copy repeats the last d bytes
+                for k in 0..len {
+                    let b = out[start + k];
+                    out.push(b);
+                }
             }
         }
     }
@@ -287,6 +388,10 @@ pub fn inflate_raw(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
                     .ok_or_else(|| corrupt("truncated stored block"))?;
                 out.extend_from_slice(&data[br.pos..end]);
                 br.pos = end;
+                if br.nbits == 0 {
+                    // forget the bytes read ahead
+                    br.buf = 0;
+                }
             }
             1 => {
                 let (l, d) = fixed_lengths();

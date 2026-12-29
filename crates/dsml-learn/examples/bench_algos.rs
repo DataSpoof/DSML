@@ -270,6 +270,9 @@ fn main() {
                 learning_rate: num(&p, "learning_rate", 200.0),
                 ..Default::default()
             };
+            if num(&p, "barnes_hut", 0.0) > 0.0 {
+                m.method = "barnes_hut".into();
+            }
             let t = Instant::now();
             let _ = m.fit_transform(&xtr).expect("tsne");
             out(t.elapsed().as_secs_f64(), 0.0, m.kl_divergence_);

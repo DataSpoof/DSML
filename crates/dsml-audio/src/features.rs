@@ -1,6 +1,6 @@
 //! Mel filterbanks, log-mel spectrograms and MFCCs.
 
-use crate::spectral::{power_spectrogram, Window};
+use crate::spectral::{map_power_frames, Window};
 
 pub fn hz_to_mel(f: f32) -> f32 {
     2595.0 * (1.0 + f / 700.0).log10()
@@ -70,49 +70,66 @@ impl MelConfig {
 
 /// Log-mel spectrogram: frames × n_mels (natural log with floor 1e-10).
 pub fn log_mel_spectrogram(x: &[f32], cfg: &MelConfig) -> Vec<Vec<f32>> {
-    let fb = mel_filterbank(cfg.n_mels, cfg.n_fft, cfg.sample_rate, cfg.fmin, cfg.fmax);
-    power_spectrogram(x, cfg.n_fft, cfg.hop, Window::Hann)
-        .iter()
-        .map(|frame| {
-            fb.iter()
-                .map(|f| {
-                    f.iter()
-                        .zip(frame)
-                        .map(|(a, b)| a * b)
-                        .sum::<f32>()
-                        .max(1e-10)
-                        .ln()
-                })
-                .collect()
-        })
-        .collect()
+    let bank = Bank::new(cfg);
+    map_power_frames(x, cfg.n_fft, cfg.hop, Window::Hann, |p| bank.log_mel(p))
+}
+
+/// The mel filters without their zeros: (first bin, weights).
+struct Bank(Vec<(usize, Vec<f32>)>);
+impl Bank {
+    fn new(cfg: &MelConfig) -> Self {
+        let full = mel_filterbank(cfg.n_mels, cfg.n_fft, cfg.sample_rate, cfg.fmin, cfg.fmax);
+        let trim = |f: Vec<f32>| {
+            let first = f.iter().position(|w| *w != 0.0).unwrap_or(0);
+            let end = f.iter().rposition(|w| *w != 0.0).map_or(0, |e| e + 1);
+            (first, f[first..end.max(first)].to_vec())
+        };
+        Bank(full.into_iter().map(trim).collect())
+    }
+    /// Log-mel energies of a power spectrum.
+    fn log_mel(&self, power: &[f32]) -> Vec<f32> {
+        let energy = |(first, w): &(usize, Vec<f32>)| {
+            let terms = w.iter().zip(&power[*first..]);
+            terms.map(|(a, b)| a * b).sum::<f32>()
+        };
+        self.0.iter().map(|f| energy(f).max(1e-10).ln()).collect()
+    }
+}
+
+/// Rows of the orthonormal DCT-II of length `n`, for the first `k` coefficients.
+fn dct_rows(n: usize, k: usize) -> Vec<Vec<f32>> {
+    let len = n as f32;
+    let row = |i: usize| {
+        (0..n)
+            .map(|j| (std::f32::consts::PI * i as f32 * (j as f32 + 0.5) / len).cos())
+            .collect()
+    };
+    (0..k.min(n)).map(row).collect()
+}
+fn dct_with(rows: &[Vec<f32>], x: &[f32]) -> Vec<f32> {
+    let n = x.len() as f32;
+    let value = |(i, row): (usize, &Vec<f32>)| {
+        let s: f32 = x.iter().zip(row).map(|(v, c)| v * c).sum();
+        s * if i == 0 {
+            (1.0 / n).sqrt()
+        } else {
+            (2.0 / n).sqrt()
+        }
+    };
+    rows.iter().enumerate().map(value).collect()
 }
 
 /// Orthonormal DCT-II of a vector, keeping the first `k` coefficients.
 pub fn dct2(x: &[f32], k: usize) -> Vec<f32> {
-    let n = x.len() as f32;
-    (0..k.min(x.len()))
-        .map(|i| {
-            let s: f32 = x
-                .iter()
-                .enumerate()
-                .map(|(j, v)| v * (std::f32::consts::PI * i as f32 * (j as f32 + 0.5) / n).cos())
-                .sum();
-            s * if i == 0 {
-                (1.0 / n).sqrt()
-            } else {
-                (2.0 / n).sqrt()
-            }
-        })
-        .collect()
+    dct_with(&dct_rows(x.len(), k), x)
 }
 
 /// MFCCs: frames × n_mfcc.
 pub fn mfcc(x: &[f32], cfg: &MelConfig, n_mfcc: usize) -> Vec<Vec<f32>> {
-    log_mel_spectrogram(x, cfg)
-        .iter()
-        .map(|f| dct2(f, n_mfcc))
-        .collect()
+    let (bank, rows) = (Bank::new(cfg), dct_rows(cfg.n_mels, n_mfcc));
+    map_power_frames(x, cfg.n_fft, cfg.hop, Window::Hann, |p| {
+        dct_with(&rows, &bank.log_mel(p))
+    })
 }
 
 /// Delta (first-order regression) features over ±`width` frames.

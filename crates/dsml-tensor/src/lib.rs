@@ -11,7 +11,9 @@
 //! CPU only; there is no GPU backend (see ROADMAP.md).
 
 pub mod autograd;
+mod fused;
 pub mod tensor;
 
 pub use autograd::{CsrF32, Grads, Tape, Var};
+pub use fused::Activation;
 pub use tensor::Tensor;

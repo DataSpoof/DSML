@@ -3,6 +3,7 @@
 use crate::text::words;
 use dsml_core::{DsmlError, Result, Rng};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct Word2Vec {
@@ -49,6 +50,7 @@ impl Default for Word2Vec {
     }
 }
 /// f32 dot product with eight accumulators (vectorisable).
+#[inline(always)]
 fn dot8(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
     let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
@@ -65,6 +67,25 @@ fn dot8(a: &[f32], b: &[f32]) -> f32 {
     }
     acc.iter().sum::<f32>() + tail
 }
+/// Read a row stored two values to an atomic.
+#[inline(always)]
+fn load_row(out: &mut [f32], row: &[AtomicU64]) {
+    for (o, a) in out.chunks_exact_mut(2).zip(row) {
+        let v = a.load(Relaxed);
+        o[0] = f32::from_bits(v as u32);
+        o[1] = f32::from_bits((v >> 32) as u32);
+    }
+}
+#[inline(always)]
+fn store_row(row: &[AtomicU64], v: &[f32]) {
+    for (a, v) in row.iter().zip(v.chunks_exact(2)) {
+        a.store(
+            v[0].to_bits() as u64 | (v[1].to_bits() as u64) << 32,
+            Relaxed,
+        );
+    }
+}
+#[inline(always)]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-15.0, 15.0)).exp())
 }
@@ -131,19 +152,27 @@ impl Word2Vec {
         let total_steps = (self.epochs * ids.iter().map(|s| s.len()).sum::<usize>()).max(1) as f32;
         // vectors live in relaxed atomics while training: with one worker this is ordinary
         // sequential SGD; with several it is lock-free Hogwild in safe code
-        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-        let to_atomic = |x: &[f32]| {
-            x.iter()
-                .map(|v| AtomicU32::new(v.to_bits()))
-                .collect::<Vec<_>>()
+        // (rows are padded to an even length, two values to an atomic)
+        let half = d.div_ceil(2);
+        let to_atomic = |x: &[f32]| -> Vec<AtomicU64> {
+            x.chunks(d.max(1))
+                .flat_map(|row| row.chunks(2))
+                .map(|v| {
+                    let high = v.get(1).map_or(0, |v| v.to_bits());
+                    AtomicU64::new(v[0].to_bits() as u64 | (high as u64) << 32)
+                })
+                .collect()
         };
         let (vecs, ctx) = (to_atomic(&self.vectors), to_atomic(&self.ctx));
         let progress = AtomicUsize::new(0);
         let workers = self.workers.max(1).min(ids.len().max(1));
         let (lr0, window, negative) = (self.lr, self.window.max(1), self.negative);
         let train = |part: &[Vec<usize>], mut rng: Rng| {
-            let (mut center_v, mut grad, mut cv) =
-                (vec![0.0f32; d], vec![0.0f32; d], vec![0.0f32; d]);
+            let (mut center_v, mut grad, mut cv) = (
+                vec![0.0f32; 2 * half],
+                vec![0.0f32; 2 * half],
+                vec![0.0f32; 2 * half],
+            );
             let mut sent: Vec<usize> = Vec::new();
             for _ in 0..self.epochs {
                 for s in part {
@@ -162,40 +191,41 @@ impl Word2Vec {
                         let lr = (lr0 * (1.0 - step / total_steps)).max(lr0 * 1e-4);
                         step += (s.len() as f32 / sent.len() as f32).max(1.0);
                         let win = 1 + rng.gen_range(window);
-                        let crow = &vecs[center * d..(center + 1) * d];
-                        for cpos in pos.saturating_sub(win)..(pos + win + 1).min(sent.len()) {
-                            if cpos == pos {
-                                continue;
-                            }
-                            let target = sent[cpos];
-                            for (c, a) in center_v.iter_mut().zip(crow) {
-                                *c = f32::from_bits(a.load(Relaxed));
-                            }
-                            grad.iter_mut().for_each(|g| *g = 0.0);
-                            for k in 0..=negative {
-                                let (t, label) = if k == 0 {
-                                    (target, 1.0)
-                                } else {
-                                    let t = table[rng.gen_range(table.len())];
-                                    if t == target {
-                                        continue;
+                        let crow = &vecs[center * half..(center + 1) * half];
+                        dsml_core::simd::vectorize(|| {
+                            for cpos in pos.saturating_sub(win)..(pos + win + 1).min(sent.len()) {
+                                if cpos == pos {
+                                    continue;
+                                }
+                                let target = sent[cpos];
+                                load_row(&mut center_v, crow);
+                                grad.iter_mut().for_each(|g| *g = 0.0);
+                                for k in 0..=negative {
+                                    let (t, label) = if k == 0 {
+                                        (target, 1.0)
+                                    } else {
+                                        let t = table[rng.gen_range(table.len())];
+                                        if t == target {
+                                            continue;
+                                        }
+                                        (t, 0.0)
+                                    };
+                                    let trow = &ctx[t * half..(t + 1) * half];
+                                    load_row(&mut cv, trow);
+                                    let g = lr * (label - sigmoid(dot8(&center_v, &cv)));
+                                    for ((e, c), v) in grad.iter_mut().zip(&mut cv).zip(&center_v) {
+                                        *e += g * *c;
+                                        *c += g * v;
                                     }
-                                    (t, 0.0)
-                                };
-                                let trow = &ctx[t * d..(t + 1) * d];
-                                for (c, a) in cv.iter_mut().zip(trow) {
-                                    *c = f32::from_bits(a.load(Relaxed));
+                                    store_row(trow, &cv);
                                 }
-                                let g = lr * (label - sigmoid(dot8(&center_v, &cv)));
-                                for j in 0..d {
-                                    grad[j] += g * cv[j];
-                                    trow[j].store((cv[j] + g * center_v[j]).to_bits(), Relaxed);
+                                load_row(&mut center_v, crow);
+                                for (c, g) in center_v.iter_mut().zip(&grad) {
+                                    *c += g;
                                 }
+                                store_row(crow, &center_v);
                             }
-                            for (a, g) in crow.iter().zip(&grad) {
-                                a.store((f32::from_bits(a.load(Relaxed)) + g).to_bits(), Relaxed);
-                            }
-                        }
+                        });
                     }
                 }
             }
@@ -212,10 +242,14 @@ impl Word2Vec {
                 }
             });
         }
-        let from_atomic = |x: Vec<AtomicU32>| {
-            x.into_iter()
-                .map(|a| f32::from_bits(a.into_inner()))
-                .collect()
+        let from_atomic = |x: Vec<AtomicU64>| {
+            let mut out = vec![0.0; v * d];
+            let mut row = vec![0.0; 2 * half];
+            for (out, a) in out.chunks_mut(d.max(1)).zip(x.chunks(half.max(1))) {
+                load_row(&mut row, a);
+                out.copy_from_slice(&row[..d]);
+            }
+            out
         };
         self.vectors = from_atomic(vecs);
         self.ctx = from_atomic(ctx);

@@ -17,14 +17,18 @@
 //! assert_eq!(c.data, vec![3.0; 4]);
 //! ```
 //!
-//! Covered kernels: matrix multiply (16×16 tiled), element-wise unary (relu, sigmoid,
+//! Covered kernels: matrix multiply (32×32 tiled), element-wise unary (relu, sigmoid,
 //! tanh, exp, neg) and binary (add, sub, mul, div) ops, row softmax, and fused
 //! FlashAttention-style scaled-dot-product attention (tiled K/V in workgroup memory with an
-//! online softmax; optional causal mask; head dimension ≤ 128). Every call
-//! uploads its inputs and reads the result back; there is no persistent device-resident
-//! tensor type or autograd on the GPU yet.
+//! online softmax; optional causal mask; head dimension ≤ 128).
+//!
+//! The [`Device`] calls upload their inputs and read the result back. To chain operations without
+//! copying, [`Gpu::upload`] a tensor once and use the `_resident` operations, which take and
+//! return [`GpuTensor`]s. [`train::GpuMlp`] keeps its data, weights and optimiser state on the
+//! GPU for the whole training run. There is no general autograd on the GPU yet.
 
 pub mod hist;
+mod resident;
 mod shaders;
 pub mod train;
 
@@ -71,6 +75,21 @@ fn gpu_err(what: &str, e: impl std::fmt::Display) -> DsmlError {
     DsmlError::resource(format!("GPU {what}: {e}"))
 }
 
+fn compile(device: &wgpu::Device, src: &str, name: &str) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(name),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
 /// A wgpu device with compiled DSML kernels.
 pub struct Gpu {
     device: wgpu::Device,
@@ -81,15 +100,41 @@ pub struct Gpu {
     binary: wgpu::ComputePipeline,
     softmax: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
+    bias: wgpu::ComputePipeline,
     max_binding: u64,
 }
 
 const MAX_GROUPS: u32 = 65_535;
 
+/// A tensor in GPU memory, for the `_resident` operations of the [`Gpu`] that made it.
+pub struct GpuTensor {
+    buf: wgpu::Buffer,
+    shape: Vec<usize>,
+}
+
+impl GpuTensor {
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
+
+/// One recorded kernel call.
+struct Pass<'a> {
+    pipeline: &'a wgpu::ComputePipeline,
+    bind: wgpu::BindGroup,
+    groups: (u32, u32),
+}
+
 impl Gpu {
     /// Open the highest-performance adapter. With `allow_software`, a software rasteriser
     /// (WARP, llvmpipe, SwiftShader) is accepted when no hardware GPU is present.
     pub fn new(allow_software: bool) -> Result<Gpu> {
+        // drivers can deadlock when several threads open the GPU at once
+        static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one_at_a_time = OPENING.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::default();
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -121,26 +166,14 @@ impl Gpu {
         }))
         .map_err(|e| gpu_err("device", e))?;
         let max_binding = device.limits().max_storage_buffer_binding_size;
-        let pipe = |src: &str, name: &str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(name),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let pipe = |src: &str, name: &str| compile(&device, src, name);
         Ok(Gpu {
             matmul: pipe(shaders::MATMUL, "matmul"),
             unary: pipe(shaders::UNARY, "unary"),
             binary: pipe(shaders::BINARY, "binary"),
             softmax: pipe(shaders::SOFTMAX_ROWS, "softmax"),
             attention: pipe(shaders::ATTENTION, "attention"),
+            bias: pipe(shaders::BIAS, "bias"),
             device,
             queue,
             info,
@@ -178,14 +211,16 @@ impl Gpu {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: &bytes,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             })
     }
     fn output(&self, n: usize) -> wgpu::Buffer {
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (n.max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -216,16 +251,13 @@ impl Gpu {
         }
     }
 
-    /// Bind `buffers` in order, dispatch, and read back `out_len` floats from `out`.
-    fn run(
+    /// Bind `buffers` in order for a call of `pipeline`.
+    fn pass<'a>(
         &self,
-        pipeline: &wgpu::ComputePipeline,
+        pipeline: &'a wgpu::ComputePipeline,
         buffers: &[&wgpu::Buffer],
         groups: (u32, u32),
-        out: &wgpu::Buffer,
-        out_len: usize,
-    ) -> Result<Vec<f32>> {
-        let layout = pipeline.get_bind_group_layout(0);
+    ) -> Pass<'a> {
         let entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
             .enumerate()
@@ -236,10 +268,35 @@ impl Gpu {
             .collect();
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &layout,
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        let size = (out_len.max(1) * 4) as u64;
+        Pass {
+            pipeline,
+            bind,
+            groups,
+        }
+    }
+
+    /// Queue `passes` in order, without waiting for them.
+    fn submit(&self, passes: &[Pass]) {
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            for p in passes {
+                pass.set_pipeline(p.pipeline);
+                pass.set_bind_group(0, &p.bind, &[]);
+                pass.dispatch_workgroups(p.groups.0, p.groups.1, 1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// Wait for the queued work and copy the first `len` floats of `buf` to the host.
+    fn read(&self, buf: &wgpu::Buffer, len: usize) -> Result<Vec<f32>> {
+        let size = (len.max(1) * 4) as u64;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -249,13 +306,7 @@ impl Gpu {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(groups.0, groups.1, 1);
-        }
-        enc.copy_buffer_to_buffer(out, 0, &staging, 0, size);
+        enc.copy_buffer_to_buffer(buf, 0, &staging, 0, size);
         self.queue.submit([enc.finish()]);
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -273,7 +324,7 @@ impl Gpu {
             .map_err(|e| gpu_err("map range", e))?;
         let v: Vec<f32> = data
             .chunks_exact(4)
-            .take(out_len)
+            .take(len)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         drop(data);
@@ -281,8 +332,25 @@ impl Gpu {
         Ok(v)
     }
 
+    /// Copy a tensor to GPU memory.
+    pub fn upload(&self, x: &Tensor) -> Result<GpuTensor> {
+        self.check_len(x.data.len())?;
+        Ok(GpuTensor {
+            buf: self.input(&x.data),
+            shape: x.shape.clone(),
+        })
+    }
+    /// Wait for the operations that produce `x` and copy it back.
+    pub fn download(&self, x: &GpuTensor) -> Result<Tensor> {
+        Tensor::new(&x.shape, self.read(&x.buf, x.numel())?)
+    }
+
     /// `[m, k] · [k, n]` matrix product.
     pub fn matmul(&self, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+        self.download(&self.matmul_resident(&self.upload(a)?, &self.upload(b)?)?)
+    }
+    /// [`Gpu::matmul`] on tensors in GPU memory.
+    pub fn matmul_resident(&self, a: &GpuTensor, b: &GpuTensor) -> Result<GpuTensor> {
         if a.shape.len() != 2 || b.shape.len() != 2 {
             return Err(DsmlError::invalid("GPU matmul takes 2-D tensors"));
         }
@@ -293,36 +361,40 @@ impl Gpu {
         for len in [m * k, k * n, m * n] {
             self.check_len(len)?;
         }
-        if m == 0 || n == 0 {
-            return Tensor::new(&[m, n], vec![]);
-        }
-        let gx = n.div_ceil(16) as u32;
-        let gy = m.div_ceil(16) as u32;
+        let gx = n.div_ceil(shaders::MATMUL_TILE) as u32;
+        let gy = m.div_ceil(shaders::MATMUL_TILE) as u32;
         if gx > MAX_GROUPS || gy > MAX_GROUPS {
             return Err(DsmlError::resource("matrix too large for one GPU dispatch"));
         }
-        let (ba, bb, bc) = (self.input(&a.data), self.input(&b.data), self.output(m * n));
-        let dims = self.uniform([m as u32, k as u32, n as u32, 0]);
-        let out = self.run(&self.matmul, &[&ba, &bb, &bc, &dims], (gx, gy), &bc, m * n)?;
-        Tensor::new(&[m, n], out)
+        let buf = self.output(m * n);
+        if m > 0 && n > 0 {
+            let dims = self.uniform([m as u32, k as u32, n as u32, 0]);
+            self.submit(&[self.pass(&self.matmul, &[&a.buf, &b.buf, &buf, &dims], (gx, gy))]);
+        }
+        Ok(GpuTensor {
+            buf,
+            shape: vec![m, n],
+        })
     }
 
     /// Element-wise unary op.
     pub fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor> {
-        let n = x.data.len();
-        self.check_len(n)?;
-        if n == 0 {
-            return Ok(x.clone());
-        }
+        self.download(&self.unary_resident(&self.upload(x)?, op)?)
+    }
+    /// [`Gpu::unary`] on a tensor in GPU memory.
+    pub fn unary_resident(&self, x: &GpuTensor, op: Unary) -> Result<GpuTensor> {
+        let n = x.numel();
         let (gx, gy) = Self::grid(n.div_ceil(256) as u32);
-        let (bx, by) = (self.input(&x.data), self.output(n));
         let p = self.uniform([n as u32, op as u32, gx * 256, 0]);
-        let out = self.run(&self.unary, &[&bx, &by, &p], (gx, gy), &by, n)?;
-        Tensor::new(&x.shape, out)
+        Ok(self.apply(&self.unary, &[&x.buf], &p, (gx, gy), &x.shape))
     }
 
     /// Element-wise binary op on tensors of identical shape.
     pub fn binary(&self, a: &Tensor, b: &Tensor, op: Binary) -> Result<Tensor> {
+        self.download(&self.binary_resident(&self.upload(a)?, &self.upload(b)?, op)?)
+    }
+    /// [`Gpu::binary`] on tensors in GPU memory.
+    pub fn binary_resident(&self, a: &GpuTensor, b: &GpuTensor, op: Binary) -> Result<GpuTensor> {
         if a.shape != b.shape {
             return Err(DsmlError::shape(
                 "GPU element-wise operands",
@@ -330,35 +402,48 @@ impl Gpu {
                 format!("{:?}", b.shape),
             ));
         }
-        let n = a.data.len();
-        self.check_len(n)?;
-        if n == 0 {
-            return Ok(a.clone());
-        }
+        let n = a.numel();
         let (gx, gy) = Self::grid(n.div_ceil(256) as u32);
-        let (ba, bb, by) = (self.input(&a.data), self.input(&b.data), self.output(n));
         let p = self.uniform([n as u32, op as u32, gx * 256, 0]);
-        let out = self.run(&self.binary, &[&ba, &bb, &by, &p], (gx, gy), &by, n)?;
-        Tensor::new(&a.shape, out)
+        Ok(self.apply(&self.binary, &[&a.buf, &b.buf], &p, (gx, gy), &a.shape))
     }
 
     /// Softmax over the last dimension.
     pub fn softmax(&self, x: &Tensor) -> Result<Tensor> {
+        self.download(&self.softmax_resident(&self.upload(x)?)?)
+    }
+    /// [`Gpu::softmax`] on a tensor in GPU memory.
+    pub fn softmax_resident(&self, x: &GpuTensor) -> Result<GpuTensor> {
         let cols = *x
             .shape
             .last()
             .ok_or_else(|| DsmlError::invalid("softmax of a scalar"))?;
-        let n = x.data.len();
-        self.check_len(n)?;
-        if n == 0 || cols == 0 {
-            return Ok(x.clone());
-        }
-        let rows = n / cols;
+        let rows = x.numel() / cols.max(1);
         let (gx, gy) = Self::grid(rows.div_ceil(64) as u32);
-        let (bx, by) = (self.input(&x.data), self.output(n));
         let p = self.uniform([rows as u32, cols as u32, gx * 64, 0]);
-        let out = self.run(&self.softmax, &[&bx, &by, &p], (gx, gy), &by, n)?;
-        Tensor::new(&x.shape, out)
+        Ok(self.apply(&self.softmax, &[&x.buf], &p, (gx, gy), &x.shape))
+    }
+
+    /// Run a kernel whose bindings are its inputs, one output of the given shape, and `params`.
+    fn apply(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        inputs: &[&wgpu::Buffer],
+        params: &wgpu::Buffer,
+        groups: (u32, u32),
+        shape: &[usize],
+    ) -> GpuTensor {
+        let n = shape.iter().product();
+        let buf = self.output(n);
+        if n > 0 {
+            let mut all = inputs.to_vec();
+            all.extend([&buf, params]);
+            self.submit(&[self.pass(pipeline, &all, groups)]);
+        }
+        GpuTensor {
+            buf,
+            shape: shape.to_vec(),
+        }
     }
 }
 
@@ -366,7 +451,18 @@ impl Gpu {
     /// Fused attention `softmax(Q Kᵀ / √d) V` per head. `q: [heads, T, d]`,
     /// `k, v: [heads, S, d]`; returns `[heads, T, d]`. See [`cpu_attention`] for the reference.
     pub fn attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Tensor> {
-        let (h, t, d, s) = attention_dims(q, k, v, causal)?;
+        let (q, k, v) = (self.upload(q)?, self.upload(k)?, self.upload(v)?);
+        self.download(&self.attention_resident(&q, &k, &v, causal)?)
+    }
+    /// [`Gpu::attention`] on tensors in GPU memory.
+    pub fn attention_resident(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        causal: bool,
+    ) -> Result<GpuTensor> {
+        let (h, t, d, s) = attention_dims(&q.shape, &k.shape, &v.shape, causal)?;
         if d > 128 {
             return Err(DsmlError::unsupported(
                 "GPU attention supports head dimensions up to 128",
@@ -375,9 +471,6 @@ impl Gpu {
         for len in [h * t * d, h * s * d] {
             self.check_len(len)?;
         }
-        if h == 0 || t == 0 || d == 0 {
-            return Tensor::new(&[h, t, d], vec![0.0; h * t * d]);
-        }
         let gx = t.div_ceil(16) as u32;
         if gx > MAX_GROUPS || h as u64 > MAX_GROUPS as u64 {
             return Err(DsmlError::resource(
@@ -385,12 +478,6 @@ impl Gpu {
             ));
         }
         let scale = 1.0f32 / (d as f32).sqrt();
-        let (bq, bk, bv, bo) = (
-            self.input(&q.data),
-            self.input(&k.data),
-            self.input(&v.data),
-            self.output(h * t * d),
-        );
         let p = self.uniform8([
             t as u32,
             s as u32,
@@ -401,35 +488,34 @@ impl Gpu {
             0,
             0,
         ]);
-        let out = self.run(
+        Ok(self.apply(
             &self.attention,
-            &[&bq, &bk, &bv, &bo, &p],
+            &[&q.buf, &k.buf, &v.buf],
+            &p,
             (gx, h as u32),
-            &bo,
-            h * t * d,
-        )?;
-        Tensor::new(&[h, t, d], out)
+            &[h, t, d],
+        ))
     }
 }
 
 fn attention_dims(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
+    q: &[usize],
+    k: &[usize],
+    v: &[usize],
     causal: bool,
 ) -> Result<(usize, usize, usize, usize)> {
-    if q.shape.len() != 3 || k.shape.len() != 3 || v.shape.len() != 3 {
+    if q.len() != 3 || k.len() != 3 || v.len() != 3 {
         return Err(DsmlError::invalid(
             "attention takes [heads, len, dim] tensors",
         ));
     }
-    let (h, t, d) = (q.shape[0], q.shape[1], q.shape[2]);
-    let s = k.shape[1];
-    if k.shape != [h, s, d] || v.shape != [h, s, d] {
+    let (h, t, d) = (q[0], q[1], q[2]);
+    let s = k[1];
+    if k != [h, s, d] || v != [h, s, d] {
         return Err(DsmlError::shape(
             "attention K/V",
             format!("[{h}, S, {d}]"),
-            format!("{:?} / {:?}", k.shape, v.shape),
+            format!("{k:?} / {v:?}"),
         ));
     }
     if causal && s < t {
@@ -442,7 +528,7 @@ fn attention_dims(
 
 /// CPU reference for [`Gpu::attention`] (materialises the scores).
 pub fn cpu_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Tensor> {
-    let (h, t, d, s) = attention_dims(q, k, v, causal)?;
+    let (h, t, d, s) = attention_dims(&q.shape, &k.shape, &v.shape, causal)?;
     let scale = 1.0 / (d as f32).sqrt();
     let mut out = vec![0f32; h * t * d];
     for hh in 0..h {

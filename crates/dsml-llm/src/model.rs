@@ -10,7 +10,7 @@ use dsml_deep::params::{Bound, ParamId};
 use dsml_deep::schedule::Schedule;
 use dsml_deep::ParamStore;
 use dsml_optimization::quant::{quantize_i8, QTensorI8};
-use dsml_tensor::{Tape, Tensor, Var};
+use dsml_tensor::{Activation, Tape, Tensor, Var};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq, dsml_derive::State)]
@@ -213,6 +213,9 @@ impl Gpt {
     /// its fake-quantised value in the forward pass while the gradient flows to the f32
     /// weight unchanged (straight-through estimator).
     fn qlin<'t>(&self, p: &Bound<'t>, lin: &Linear, x: Var<'t>) -> Var<'t> {
+        self.qlin_act(p, lin, x, Activation::Identity)
+    }
+    fn qlin_act<'t>(&self, p: &Bound<'t>, lin: &Linear, x: Var<'t>, act: Activation) -> Var<'t> {
         let mut w = p.v(lin.w);
         if let Some(cfg) = &self.qat {
             let wv = w.value();
@@ -221,11 +224,7 @@ impl Gpt {
                 w = w.add(x.tape().constant(delta));
             }
         }
-        let y = x.matmul(w);
-        match lin.b {
-            Some(b) => y.add(p.v(b)),
-            None => y,
-        }
+        x.dense(w, lin.b.map(|b| p.v(b)), act)
     }
     fn proj<'t>(
         &self,
@@ -250,31 +249,22 @@ impl Gpt {
     ) -> Var<'t> {
         let blk = &self.blocks[li];
         let lo = self.lora.get(li);
-        let (h_, d) = (self.cfg.n_head, self.cfg.d_model);
-        let dh = d / h_;
-        let s = x.shape();
-        let (b, t) = (s[0], s[1]);
         let h = blk.ln1.forward(p, x);
-        let split = |v: Var<'t>| v.reshape(&[b, t, h_, dh]).permute(&[0, 2, 1, 3]);
-        let q = split(self.proj(p, &blk.attn.q, h, lo.map(|l| (l.qa, l.qb))));
-        let k = split(self.qlin(p, &blk.attn.k, h));
-        let v = split(self.proj(p, &blk.attn.v, h, lo.map(|l| (l.va, l.vb))));
-        let att = q
-            .matmul(k.t())
-            .mul_scalar(1.0 / (dh as f32).sqrt())
-            .add(x.tape().constant(mask.clone()))
-            .softmax();
-        let mut a = self.qlin(
-            p,
-            &blk.attn.o,
-            att.matmul(v).permute(&[0, 2, 1, 3]).reshape(&[b, t, d]),
-        );
+        let q = self.proj(p, &blk.attn.q, h, lo.map(|l| (l.qa, l.qb)));
+        let k = self.qlin(p, &blk.attn.k, h);
+        let v = self.proj(p, &blk.attn.v, h, lo.map(|l| (l.va, l.vb)));
+        let att = q.attention(k, v, self.cfg.n_head, Some(mask));
+        let mut a = self.qlin(p, &blk.attn.o, att);
         if let Some(r) = rng.as_deref_mut() {
             a = a.dropout(self.cfg.dropout, r);
         }
         let x = x.add(a);
         let h2 = blk.ln2.forward(p, x);
-        let mut f = self.qlin(p, &blk.ff2, self.qlin(p, &blk.ff1, h2).gelu());
+        let mut f = self.qlin(
+            p,
+            &blk.ff2,
+            self.qlin_act(p, &blk.ff1, h2, Activation::Gelu),
+        );
         if let Some(r) = rng {
             f = f.dropout(self.cfg.dropout, r);
         }

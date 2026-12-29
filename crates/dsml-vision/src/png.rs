@@ -11,7 +11,7 @@
 
 use crate::image::{Image, MAX_PIXELS};
 use dsml_core::compress::{crc32, zlib_compress, zlib_decompress};
-use dsml_core::{DsmlError, Result};
+use dsml_core::{simd, DsmlError, Result};
 
 const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -39,12 +39,37 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Undo filter 1, 3 or 4 for pixels of `B` bytes. `a`, `b` and `c` are the pixels to the left, above
+/// and above left.
+#[inline(always)]
+fn unfilter_line<const B: usize>(ft: u8, src: &[u8], up: &[u8], cur: &mut [u8]) {
+    let (mut a, mut c) = ([0u8; B], [0u8; B]);
+    let pixels = src.chunks_exact(B).zip(up.chunks_exact(B));
+    for (o, (s, up)) in cur.chunks_exact_mut(B).zip(pixels) {
+        let mut b = [0u8; B];
+        b.copy_from_slice(up);
+        for i in 0..B {
+            let predicted = match ft {
+                1 => a[i],
+                3 => ((a[i] as u16 + b[i] as u16) / 2) as u8,
+                _ => paeth(a[i], b[i], c[i]),
+            };
+            a[i] = s[i].wrapping_add(predicted);
+        }
+        o.copy_from_slice(&a);
+        c = b;
+    }
+}
+
 /// Undo the filter of each scanline in place. `raw` holds `rows` lines of `1 + stride` bytes.
 fn unfilter(raw: &[u8], rows: usize, stride: usize, bpp: usize) -> Result<Vec<u8>> {
     let mut out = vec![0u8; rows * stride];
     for y in 0..rows {
         let line = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
         let (ft, src) = (line[0], &line[1..]);
+        if ft > 4 {
+            return Err(bad("unknown filter type"));
+        }
         let (prev, cur) = out.split_at_mut(y * stride);
         let up: &[u8] = if y == 0 {
             &[]
@@ -52,19 +77,27 @@ fn unfilter(raw: &[u8], rows: usize, stride: usize, bpp: usize) -> Result<Vec<u8
             &prev[(y - 1) * stride..]
         };
         let cur = &mut cur[..stride];
-        for x in 0..stride {
-            let a = if x >= bpp { cur[x - bpp] } else { 0 };
-            let b = if y > 0 { up[x] } else { 0 };
-            let c = if x >= bpp && y > 0 { up[x - bpp] } else { 0 };
-            cur[x] = src[x].wrapping_add(match ft {
-                0 => 0,
-                1 => a,
-                2 => b,
-                3 => ((a as u16 + b as u16) / 2) as u8,
-                4 => paeth(a, b, c),
-                _ => return Err(bad("unknown filter type")),
-            });
-        }
+        let zeros;
+        let up = if y == 0 {
+            zeros = vec![0u8; stride];
+            &zeros[..]
+        } else {
+            &up[..stride]
+        };
+        simd::vectorize(|| match (ft, bpp) {
+            (0, _) => cur.copy_from_slice(src),
+            (2, _) => {
+                for ((o, s), b) in cur.iter_mut().zip(src).zip(up) {
+                    *o = s.wrapping_add(*b);
+                }
+            }
+            (_, 1) => unfilter_line::<1>(ft, src, up, cur),
+            (_, 2) => unfilter_line::<2>(ft, src, up, cur),
+            (_, 3) => unfilter_line::<3>(ft, src, up, cur),
+            (_, 4) => unfilter_line::<4>(ft, src, up, cur),
+            (_, 6) => unfilter_line::<6>(ft, src, up, cur),
+            _ => unfilter_line::<8>(ft, src, up, cur),
+        });
     }
     Ok(out)
 }
@@ -224,6 +257,17 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image> {
         return Err(bad("image data has the wrong size"));
     }
     let ns = h.samples();
+    if h.depth == 8 && h.ctype != 3 && !h.interlace && trns.is_empty() {
+        // the usual case: the bytes are the samples
+        let bytes = unfilter(&raw, h.h, h.stride(h.w), h.bpp())?;
+        let mut data = vec![0.0f32; bytes.len()];
+        simd::vectorize(|| {
+            for (o, v) in data.iter_mut().zip(&bytes) {
+                *o = *v as f32 / 255.0;
+            }
+        });
+        return Image::from_data(h.w, h.h, ns, data);
+    }
     let mut samples = vec![0u16; h.w * h.h * ns];
     let mut off = 0;
     for (&(x0, y0, dx, dy), &(pw, ph)) in passes.iter().zip(&pass_dims) {

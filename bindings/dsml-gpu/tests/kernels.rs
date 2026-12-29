@@ -155,3 +155,31 @@ fn fused_attention_matches_cpu() {
         )
         .is_err());
 }
+
+#[test]
+fn resident_operations_chain_without_downloads() {
+    let Ok(g) = Gpu::new(true) else {
+        eprintln!("no wgpu adapter; skipped");
+        return;
+    };
+    let t = |shape: &[usize], f: f32| {
+        let n = shape.iter().product::<usize>();
+        Tensor::new(shape, (0..n).map(|i| (i as f32 * f).sin()).collect()).unwrap()
+    };
+    let (a, b) = (t(&[37, 20], 0.7), t(&[20, 33], 1.3));
+    let (ga, gb) = (g.upload(&a).unwrap(), g.upload(&b).unwrap());
+    assert_eq!(g.download(&ga).unwrap().data, a.data);
+    let z = g.matmul_resident(&ga, &gb).unwrap();
+    let z = g.unary_resident(&z, Unary::Relu).unwrap();
+    let z = g.binary_resident(&z, &z, Binary::Add).unwrap();
+    let z = g.softmax_resident(&z).unwrap();
+    assert_eq!(z.shape(), [37, 33]);
+    let got = g.download(&z).unwrap();
+    let want = cpu_unary(&a.matmul(&b).unwrap(), Unary::Relu);
+    let want = cpu_softmax(&cpu_binary(&want, &want, Binary::Add).unwrap()).unwrap();
+    for (x, y) in got.data.iter().zip(&want.data) {
+        assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+    }
+    let empty = g.upload(&Tensor::new(&[0, 20], vec![]).unwrap()).unwrap();
+    assert_eq!(g.matmul_resident(&empty, &gb).unwrap().shape(), [0, 33]);
+}

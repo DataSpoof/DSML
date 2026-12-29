@@ -13,6 +13,8 @@
 //! * [`memory`] — buffer pooling, memory budgets and memory estimation.
 //! * [`hardware`] — CPU / SIMD capability detection.
 //! * [`simd`] — runtime-dispatched SIMD kernels (AVX2/FMA with scalar fallback).
+//! * [`vmath`] — `exp` and `tanh` that vectorise.
+//! * [`scratch`] — reuse of large `f32` buffers.
 //! * [`parallel`] — deterministic, scoped-thread parallel map.
 //! * [`execution`] — the adaptive, explainable execution planner.
 //! * [`dtype`] — data types and FP16 / BF16 conversion.
@@ -21,6 +23,7 @@ pub mod compress;
 pub mod dtype;
 pub mod error;
 pub mod execution;
+pub mod fft;
 pub mod hardware;
 pub mod json;
 pub mod matrix;
@@ -28,11 +31,13 @@ pub mod memory;
 pub mod parallel;
 pub mod params;
 pub mod random;
+pub mod scratch;
 pub mod simd;
 pub mod sparse;
 pub mod state;
 pub mod traits;
 pub mod validation;
+pub mod vmath;
 
 pub use dtype::DType;
 pub use error::{DsmlError, Result};

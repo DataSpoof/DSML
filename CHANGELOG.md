@@ -36,6 +36,37 @@ All notable changes to this project are documented here. The format follows
   take a random generator. `pairwise_masks` is gone; use `secagg`. `FedConfig` has a new field.
 * `dsml-serve` rejects options it does not know instead of ignoring them.
 
+### Performance
+Results are the same as before up to rounding, except where noted. Timings are in BENCHMARKS.md.
+* **Linear algebra:** Cholesky, LU, solve, inverse, determinant, QR, `eigh` and SVD work in blocks on top of the
+  packed matrix product. Real FFTs use a half-length complex transform.
+* **Neural networks:** vectorized `exp`, `tanh`, softmax and GELU (`dsml_core::vmath`), buffers reused between steps
+  (`dsml_core::scratch`), and fused layer normalisation, attention, LSTM and GRU steps.
+* **SVC, SVR, OneClassSVM:** new SMO solver with shrinking, second-order working sets and a single-precision
+  kernel cache. On one benchmark the accuracy of SVC moved from 0.7855 to 0.7850 (one row in 2,000).
+* **Classical algorithms:** ExtraTrees, IncrementalPCA, TruncatedSVD, GaussianMixture, LocalOutlierFactor, NMF,
+  HuberRegressor, LogisticRegression, LabelPropagation, LabelSpreading, IterativeImputer, SelectKBest and exact
+  t-SNE.
+* **Nearest neighbours:** scan in single precision, then check every point that could be among the nearest in
+  double precision. The answers are the same.
+* **Files and audio:** JPEG, PNG and FLAC decoding, JPEG encoding, CSV reading, spectrograms, MFCC, resampling,
+  Word2Vec, non-maximum suppression and exact vector search.
+* **GPU:** `GpuMlp` keeps data, weights and optimizer state in GPU memory. `GpuTensor` and the `*_resident`
+  operations let kernels be chained without copying results back.
+
+### Added (performance options, off by default)
+* `TSNE::method = "barnes_hut"` with `angle`: approximate forces, for tens of thousands of points.
+* `KMeans::single_precision`: iterations in single precision.
+* `dsml_llm::rag::IvfIndex`: approximate vector search that looks into `n_probe` groups only.
+* `dsml-core` feature `avx512`: AVX-512 kernels, used when the processor has them (needs Rust 1.89).
+
+### Changed (automatic differentiation)
+* Values made with `Tape::constant` no longer get a gradient, and `backward` keeps the gradients of leaves only.
+  Use `leaf` for inputs whose gradient you need, or `backward_retain` to keep all gradients.
+
+### Fixed
+* Opening the GPU from several threads at once could hang.
+
 ### Added (a notebook for every algorithm)
 * `examples/notebooks/`: 245 executed notebooks, one per algorithm, each on a small real dataset that
   ships with the repository. `_gen/build.py` checks, executes and indexes them.
