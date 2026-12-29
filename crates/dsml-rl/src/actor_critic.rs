@@ -399,7 +399,7 @@ mod tests {
         // PPO on CartPole is chaotic: rounding differences change single trajectories, and about
         // 1 seed in 4 is still below 150 of 200 after 25k steps. The mean over seeds is stable: 168
         // with a standard deviation of about 40 per seed (measured over 500 seeds); untrained
-        // agents score about 10 to 40.
+        // agents mostly score 10 to 40, now and then over 100.
         let scores = dsml_core::parallel::par_range(8, 4, |i| {
             let seed = i as u64 + 1;
             let mut rng = Rng::new(seed);
@@ -408,14 +408,16 @@ mod tests {
             let mut col = Collector::new(CartPole::default(), &mut rng);
             agent.learn(&mut col, 25_000, &mut rng);
             let after = greedy_score(&agent.net, &mut rng);
-            assert!(
-                after > before,
-                "seed {seed}: before {before}, after {after}"
-            );
-            after
+            (before, after)
         });
-        let mean = scores.iter().sum::<f32>() / scores.len() as f32;
-        assert!(mean > 100.0, "PPO greedy scores after training: {scores:?}");
+        // single seeds can start lucky or end badly, so only the means are compared
+        let n = scores.len() as f32;
+        let before = scores.iter().map(|s| s.0).sum::<f32>() / n;
+        let after = scores.iter().map(|s| s.1).sum::<f32>() / n;
+        assert!(
+            after > 100.0 && after > before,
+            "greedy scores (before, after) training: {scores:?}"
+        );
     }
 
     #[test]
