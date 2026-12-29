@@ -43,7 +43,7 @@ Times are in milliseconds (ms) or microseconds (µs), and the score is accuracy 
 | RandomForestClassifier | 579 | 780 | **1.3× faster** | 13.3 | 7489 | **563.1× faster** | 4.5 | 38.2 | **8.6× faster** | 0.843 / 0.840 |
 | GradientBoostingClassifier | 5241 | 5762 | **1.1× faster** | 1.7 | 293 | **172.4× faster** | 3.1 | 2.8 | 1.1× slower | 0.843 / 0.843 |
 | HistGradientBoostingClassifier | 493 | 448 | 1.1× slower | 3.7 | 2081 | **562.3× faster** | 3.3 | 4.4 | **1.3× faster** | 0.839 / 0.841 |
-| SVC | 20,000 | 3.29 | 9.75 | **3.0× faster** | 0.7850 / 0.7855 |
+| SVC | 103 | 87.6 | 1.2× slower | 27.3 | 257 | **9.4× faster** | 13.2 | 58.6 | **4.4× faster** | 0.834 / 0.834 |
 | LinearRegression | 5.1 | 3.8 | 1.3× slower | 0.20 | 85.2 | **426.0× faster** | 0.04 | 0.15 | **3.7× faster** | 1.000 / 1.000 |
 | Ridge | 2.8 | 2.1 | 1.3× slower | 0.20 | 84.0 | **420.0× faster** | 0.07 | 0.13 | **1.8× faster** | 1.000 / 1.000 |
 | RandomForestRegressor | 1922 | 2022 | **1.1× faster** | 13.1 | 8600 | **656.5× faster** | 18.8 | 38.4 | **2.0× faster** | 0.848 / 0.846 |
@@ -412,7 +412,7 @@ ratios are still uncertain; treat ratios under 1.5× as a tie.
 | CategoricalNB | 1,000,000 | 0.191 | 0.603 | **3.2× faster** | 0.7839 / 0.7839 |
 | LinearDiscriminantAnalysis | 1,000,000 | 0.361 | 1.24 | **3.4× faster** | 0.7857 / 0.7857 |
 | QuadraticDiscriminantAnalysis | 1,000,000 | 0.207 | 1.16 | **5.6× faster** | 0.7909 / 0.7909 |
-| SVC | 20,000 | 23.1 | 10.2 | 2.3× slower | 0.7855 / 0.7855 |
+| SVC | 20,000 | 3.29 | 9.75 | **3.0× faster** | 0.7850 / 0.7855 |
 | SVR | 20,000 | 8.24 | 24.1 | **2.9× faster** | 0.8227 / 0.8227 |
 | LabelPropagation | 5,000 | 0.152 | 0.870 | **5.7× faster** | 0.6500 / 0.6500 |
 | LabelSpreading | 5,000 | 0.159 | 1.26 | **8.0× faster** | 0.6500 / 0.6510 |
