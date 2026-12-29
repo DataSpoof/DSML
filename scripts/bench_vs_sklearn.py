@@ -7,8 +7,8 @@ then times scikit-learn on the same files and prints a Markdown table.
     python scripts/bench_vs_sklearn.py --json out.json --baseline benchmarks/baseline.json
 
 With --baseline, the run fails if any DSML/scikit-learn time ratio is more than --tolerance
-(default 2.0) times worse than the baseline's. Ratios measured on one machine are far more
-stable across machines than raw times, so this catches real regressions in CI.
+(default 2.0) times worse than the baseline's in three measurements in a row. Ratios are far more
+stable across machines than raw times. Timings too short to compare (NOISE_FLOOR_MS) are left out.
 
 Timings are medians: 3 fits, 5 batch predictions, 201 single-row predictions. Single-row
 predictions use n_jobs=1 for scikit-learn (its fastest setting for one row).
@@ -72,12 +72,13 @@ def bench(model, d, regression):
     return fit * 1e3, pred * 1e3, single * 1e6, score
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--json", help="write the measurements to this file")
-    ap.add_argument("--baseline", help="fail on regressions against this JSON file")
-    ap.add_argument("--tolerance", type=float, default=2.0)
-    args = ap.parse_args()
+# Timings below these change by 2x from run to run without any change to the code.
+NOISE_FLOOR_MS = {"fit": 0.5, "batch_predict": 0.5, "single_row_predict": 0.001}
+KINDS = ("fit", "batch_predict", "single_row_predict")
+
+
+def measure():
+    """Time both libraries once: ({task: DSML values}, {task: scikit-learn values})."""
     out = subprocess.run(
         ["cargo", "run", "--release", "-q", "-p", "dsml", "--example", "bench_vs_sklearn", "--", DATA],
         cwd=ROOT, capture_output=True, text=True, check=True).stdout
@@ -107,7 +108,56 @@ def main():
     rng = np.random.default_rng(0)
     a, b = rng.standard_normal((512, 512)), rng.standard_normal((512, 512))
     sk["matmul 512x512"] = (median(5, lambda: a @ b) * 1e3, None, None, None)
+    return dsml, sk
 
+
+def ratios_of(dsml, sk):
+    """DSML time / scikit-learn time per "task/measurement"; lower is better for DSML."""
+    return {f"{name}/{kind}": dsml[name][i] / s[i] for name, s in sk.items()
+            for i, kind in enumerate(KINDS) if s[i] and dsml[name][i] is not None}
+
+
+def too_short(key, dsml):
+    """Whether DSML's time for "task/measurement" is too short to compare."""
+    name, kind = key.rsplit("/", 1)
+    value = dsml[name][KINDS.index(kind)]
+    return (value / 1e3 if kind == "single_row_predict" else value) < NOISE_FLOOR_MS[kind]
+
+
+def regressions(dsml, sk, base, tolerance):
+    """The measurements that got more than `tolerance` times worse: {key: ratio}."""
+    return {k: r for k, r in ratios_of(dsml, sk).items()
+            if k in base and r > base[k] * tolerance and not too_short(k, dsml)}
+
+
+def check(dsml, sk, base, tolerance, again=measure, repeats=2):
+    """Compare with the baseline and return the exit code. Only a slowdown that shows in
+    every one of `repeats` further measurements counts."""
+    ratios = ratios_of(dsml, sk)
+    if set(ratios) != set(base):
+        print("\nThe measurements and the baseline differ, so record a new baseline: "
+              + ", ".join(sorted(set(ratios) ^ set(base))))
+        return 1
+    skipped = sum(too_short(k, dsml) for k in ratios)
+    worse = regressions(dsml, sk, base, tolerance)
+    for _ in range(repeats):
+        if not worse:
+            break
+        print("\nMeasuring again, because these looked slower: " + ", ".join(worse), flush=True)
+        now = regressions(*again(), base, tolerance)
+        worse = {k: min(r, now[k]) for k, r in worse.items() if k in now}
+    if worse:
+        print(f"\nRegressions (DSML/sklearn time ratio more than {tolerance}x worse than the "
+              f"baseline in all {repeats + 1} measurements):")
+        for k, r in worse.items():
+            print(f"  {k}: baseline {base[k]:.3g}, now {r:.3g}")
+        return 1
+    print(f"\nNo regressions ({len(ratios)} ratios, tolerance {tolerance}x; "
+          f"{skipped} timings were too short to compare).")
+    return 0
+
+
+def print_table(dsml, sk):
     def ratio(sk_v, ds_v):
         if sk_v is None or ds_v is None:
             return "–"
@@ -126,26 +176,22 @@ def main():
         print(f"| {name} | {ms(d[0])} | {ms(s[0])} | {ratio(s[0], d[0])} | {ms(d[2])} | {ms(s[2])} | {ratio(s[2], d[2])} "
               f"| {ms(d[1])} | {ms(s[1])} | {ratio(s[1], d[1])} | {score} |")
 
-    # DSML time / scikit-learn time per (task, measurement); lower is better for DSML
-    ratios = {}
-    for name, s in sk.items():
-        d = dsml[name]
-        for i, kind in ((0, "fit"), (1, "batch_predict"), (2, "single_row_predict")):
-            if s[i] is not None and d[i] is not None and s[i] > 0:
-                ratios[f"{name}/{kind}"] = d[i] / s[i]
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--json", help="write the measurements to this file")
+    ap.add_argument("--baseline", help="fail on regressions against this JSON file")
+    ap.add_argument("--tolerance", type=float, default=2.0)
+    args = ap.parse_args()
+    dsml, sk = measure()
+    print_table(dsml, sk)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
-            json.dump({"sklearn": sklearn.__version__, "dsml_ms": dsml, "sklearn_ms": sk, "ratios": ratios}, f, indent=1)
+            json.dump({"sklearn": sklearn.__version__, "dsml_ms": dsml, "sklearn_ms": sk,
+                       "ratios": ratios_of(dsml, sk)}, f, indent=1)
     if args.baseline:
-        base = json.load(open(args.baseline, encoding="utf-8"))["ratios"]
-        worse = [(k, base[k], r) for k, r in ratios.items() if k in base and r > base[k] * args.tolerance]
-        if worse:
-            print("\nRegressions (DSML/sklearn time ratio more than "
-                  f"{args.tolerance}x worse than the baseline):")
-            for k, b, r in worse:
-                print(f"  {k}: baseline {b:.3g}, now {r:.3g}")
-            return 1
-        print(f"\nNo regressions against {args.baseline} ({len(ratios)} ratios, tolerance {args.tolerance}x).")
+        with open(args.baseline, encoding="utf-8") as f:
+            return check(dsml, sk, json.load(f)["ratios"], args.tolerance)
     return 0
 
 

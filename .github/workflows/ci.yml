@@ -249,8 +249,12 @@ jobs:
       - run: pip install scikit-learn numpy
       - name: DSML vs scikit-learn on identical data
         run: |
-          python scripts/bench_vs_sklearn.py --json bench.json --baseline benchmarks/baseline.json | tee bench.md
+          # no pipe: it would hide the exit code, and with it every regression
+          status=0
+          python scripts/bench_vs_sklearn.py --json bench.json --baseline benchmarks/baseline.json > bench.md || status=$?
+          cat bench.md
           cat bench.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
