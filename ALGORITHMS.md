@@ -109,17 +109,17 @@ Key: ✅ built in · ➖ not built in · – not applicable
 | Algorithm | DSML | scikit-learn | Measured |
 |---|---|---|---|
 | IsolationForest, LocalOutlierFactor, EllipticEnvelope | ✅ | ✅ | IsolationForest: **0.016 s vs 0.305 s (19.1× faster)** at 200,000 rows; LOF: **0.513 s vs 1.39 s (2.7× faster)** at 50,000 rows; EllipticEnvelope: **33.3 s vs 40.2 s (1.2× faster)** at 200,000 rows |
-| LabelPropagation, LabelSpreading, SelfTrainingClassifier | ✅ | ✅ | LabelPropagation: **0.152 s vs 0.870 s (5.7× faster)** at 5,000 rows; LabelSpreading: **0.159 s vs 1.26 s (8.0× faster)** at 5,000 rows; SelfTraining: 1.14 s vs 0.83 s (about equal) |
+| LabelPropagation, LabelSpreading, SelfTrainingClassifier | ✅ | ✅ | LabelPropagation: **0.152 s vs 0.870 s (5.7× faster)** at 5,000 rows; LabelSpreading: **0.159 s vs 1.26 s (8.0× faster)** at 5,000 rows; SelfTraining: **0.333 s vs 0.571 s (1.7× faster)** |
 | CalibratedClassifierCV, IsotonicRegression | ✅ | ✅ | IsotonicRegression: 0.169 s vs 0.158 s (about equal); CalibratedClassifierCV: 0.196 s vs 0.238 s (about equal) |
-| OneVsRest, OneVsOne, MultiOutputRegressor | ✅ | ✅ | OneVsRest and OneVsOne about equal; MultiOutputRegressor not benchmarked |
+| OneVsRest, OneVsOne, MultiOutputRegressor | ✅ | ✅ | OneVsRest **3.9× faster**; OneVsOne **3.8× faster**; MultiOutputRegressor not benchmarked |
 
 ### Preprocessing, feature engineering and text
 
 | Group | DSML | scikit-learn | Measured |
 |---|---|---|---|
-| Scalers: Standard, MinMax, MaxAbs, Robust, Normalizer | ✅ | ✅ | Standard 0.34 s vs 0.36 s (about equal); MinMax: **0.113 s vs 0.201 s (1.8× faster)**; MaxAbs: 0.231 s vs 0.192 s (1.2× slower); Robust: **0.278 s vs 0.988 s (3.6× faster)**; Normalizer: **0.063 s vs 0.152 s (2.4× faster)** |
+| Scalers: Standard, MinMax, MaxAbs, Robust, Normalizer | ✅ | ✅ | Standard 0.34 s vs 0.36 s (about equal); MinMax: **0.113 s vs 0.201 s (1.8× faster)**; MaxAbs: **0.028 s vs 0.174 s (6.2× faster)**; Robust: **0.278 s vs 0.988 s (3.6× faster)**; Normalizer: **0.063 s vs 0.152 s (2.4× faster)** |
 | Encoders: OneHot, Ordinal, Label, Target | ✅ | ✅ | OneHot: **1.22 s vs 1.53 s (1.3× faster)**; Target: **1.22 s vs 1.89 s (1.5× faster)** |
-| Imputers: Simple, KNN, Iterative; MissingIndicator | ✅ | ✅ | Simple: **0.263 s vs 0.456 s (1.7× faster)**; KNN: 27.6 s vs 21.3 s (1.3× slower) at 20,000 rows; Iterative: **1.19 s vs 6.36 s (5.3× faster)** at 200,000 rows; MissingIndicator: 0.198 s vs 0.121 s (1.6× slower) |
+| Imputers: Simple, KNN, Iterative; MissingIndicator | ✅ | ✅ | Simple: **0.263 s vs 0.456 s (1.7× faster)**; KNN: **0.622 s vs 21.3 s (34× faster)** at 20,000 rows; Iterative: **1.19 s vs 6.36 s (5.3× faster)** at 200,000 rows; MissingIndicator: **0.023 s vs 0.121 s (5.3× faster)** |
 | Power, Quantile, Polynomial, KBinsDiscretizer, Binarizer, FunctionTransformer | ✅ | ✅ | Power: **7.11 s vs 19.0 s (2.7× faster)**; Quantile: **2.15 s vs 2.65 s (1.2× faster)**; Polynomial: **0.149 s vs 0.371 s (2.5× faster)** at 200,000 rows; KBins: **1.05 s vs 1.36 s (1.3× faster)**; Binarizer: **0.033 s vs 0.405 s (12.1× faster)** |
 | Feature selection: VarianceThreshold, SelectKBest, RFE, RFECV, SelectFromModel, SequentialFeatureSelector | ✅ | ✅ | VarianceThreshold: **0.275 s vs 0.481 s (1.7× faster)**; SelectKBest: **0.072 s vs 0.369 s (5.1× faster)**; RFE: **0.165 s vs 0.287 s (1.7× faster)** at 50,000 rows |
 | Text: CountVectorizer, TfidfVectorizer, HashingVectorizer | ✅ | ✅ | **2.3×, 1.8× and 2.8× faster** (20,000 documents) |
@@ -130,7 +130,7 @@ Key: ✅ built in · ➖ not built in · – not applicable
 | Algorithm | DSML | scikit-learn | Optuna / others |
 |---|---|---|---|
 | KFold, StratifiedKFold, GroupKFold, RepeatedKFold, ShuffleSplit, TimeSeriesSplit, LeaveOneOut, LeaveOneGroupOut | ✅ | ✅ | – |
-| GridSearchCV, RandomizedSearchCV, HalvingGridSearchCV | ✅ | ✅ | – (GridSearchCV **2.2× faster**, cross_val_score **2.9× faster**) |
+| GridSearchCV, RandomizedSearchCV, HalvingGridSearchCV | ✅ | ✅ | – (GridSearchCV **4.0× faster**, cross_val_score **4.3× faster**) |
 | Bayesian optimisation (Gaussian process) | ✅ | ➖ | Optuna GPSampler: DSML **43.7× faster**, same optimum |
 | TPE optimiser, BOHB-style TPE with successive halving | ✅ | ➖ | Optuna TPE: DSML **1.8× faster**, same optimum |
 | AutoML (search, leaderboard, report) | ✅ | ➖ | auto-sklearn, FLAML |
@@ -139,7 +139,8 @@ Key: ✅ built in · ➖ not built in · – not applicable
 
 | Operation | DSML | pyarrow |
 |---|---|---|
-| read_csv + to_matrix, 1M rows | 0.72 s | **0.44 s** |
+| read_csv, 1M rows | 0.27 s | 0.31 s (about equal) |
+| read_csv + to_matrix, 1M rows | **0.30 s** | 0.63 s |
 | read_parquet + to_matrix, 1M rows | **0.49 s** | 0.60 s |
 
 ## 2. Beyond scikit-learn: the other crates
@@ -154,8 +155,8 @@ equal. Scores match unless the benchmark notes explain a different definition.
 | `dsml-deep` | MLP classifier and regressor, Linear, Conv2d, LSTM, GRU, multi-head attention, Transformer block, Embedding, BatchNorm, LayerNorm; SGD, Adam, Adagrad, RMSprop optimisers; LR schedules, early stopping | PyTorch, Keras | MLP **1.5× faster**; CNN about equal; LSTM about equal; GRU **5.3× faster**; Transformer about equal; VAE **2.3× faster**; `MLPClassifier` (vs scikit-learn) **1.9× faster** |
 | `dsml-tensor` | Tensor with tape-based automatic differentiation, sparse × dense products | PyTorch autograd, JAX | 1024² matmul + backward about equal |
 | `dsml-vision` | CNN classifier, U-Net, DETR detector, grid detector, instance segmenter, augmentation; filters, HOG, Harris, Otsu, connected components; PNG and JPEG codecs | scikit-image, torchvision, Pillow | filters and features **2.9–36× faster**; NMS **2.9× faster**; PNG decode about equal; JPEG decode **1.8× faster**; PNG encode about equal; JPEG encode about equal |
-| `dsml-nlp` | BPE and WordPiece tokenizers, Word2Vec, BM25, LDA topic model, perceptron POS tagger, sentiment, text classifier | Hugging Face tokenizers, gensim, rank_bm25, scikit-learn | BPE training about equal; BPE encoding about equal; WordPiece training 1.7× slower; BM25 **13.9× faster**; LDA **4.8× faster**; Word2Vec about equal; TF-IDF text classifier about equal |
-| `dsml-llm` | GPT model with training, KV cache, LoRA, weight quantisation, sampling, guardrails, retriever and vector store (RAG), hashing embedder, flash attention | Hugging Face Transformers, PyTorch, FAISS | generation with KV cache **8.1× faster**; GPT training about equal; attention 1.9× slower; flat vector search about equal |
+| `dsml-nlp` | BPE and WordPiece tokenizers, Word2Vec, BM25, LDA topic model, perceptron POS tagger, sentiment, text classifier | Hugging Face tokenizers, gensim, rank_bm25, scikit-learn | BPE training **2.2× faster**; BPE encoding **2.4× faster**; WordPiece training **2.3× faster**; BM25 **13.9× faster**; LDA **4.8× faster**; Word2Vec about equal; TF-IDF text classifier about equal |
+| `dsml-llm` | GPT model with training, KV cache, LoRA, weight quantisation, sampling, guardrails, retriever and vector store (RAG), hashing embedder, flash attention | Hugging Face Transformers, PyTorch, FAISS | generation with KV cache **8.1× faster**; GPT training about equal; attention about equal; flat vector search about equal |
 | `dsml-generative` | GAN, VAE, DDPM diffusion, n-gram language model | PyTorch ecosystems | VAE **2.3× faster** (see `dsml-deep`) |
 | `dsml-audio` | Mel spectrograms, MFCC, resampling, WAV and FLAC readers, CTC speech recognizer, n-gram LM | librosa, soundfile, SciPy | power spectrogram **3.3× faster**; WAV read **185.0× faster**; log-mel **4.3× faster**; MFCC **4.6× faster**; resampling about equal; FLAC read about equal |
 | `dsml-multimodal` | Dual encoder (CLIP-style) | OpenCLIP | not benchmarked |
@@ -184,10 +185,10 @@ equal. Scores match unless the benchmark notes explain a different definition.
   estimators, more than 50 transformers and meta-estimators, plus 11 clustering, 8 decomposition and 3 anomaly
   detection algorithms. It also has deep learning, reinforcement learning, LLM, time-series and probabilistic
   crates that scikit-learn does not.
-* **Speed:** of the 87 measured classical comparisons, DSML is faster in 74, about equal in 9 and slower
-  in 4: MaxAbsScaler, MissingIndicator, KNNImputer, and CSV reading against pyarrow. See
+* **Speed:** of the 87 measured classical comparisons, DSML is faster in 78, about equal in 9 and slower
+  in none. See
   [BENCHMARKS.md](BENCHMARKS.md#every-other-classical-algorithm-2026-12-29). Of the 99 workloads in the other
-  domains, DSML is faster in 68, about equal in 28 and slower in 3 (FlashAttention, WordPieceTrain, SelfTraining). See
+  domains, DSML is faster in 73, about equal in 26 and slower in none. See
   [BENCHMARKS.md](BENCHMARKS.md#beyond-scikit-learn-every-other-domain-2026-12-29).
 * **Accuracy:** in almost every measured case DSML matches its competitors to the third decimal, or is within
   run-to-run variance. The exceptions draw different random subsets or bins: RANSAC (R² 0.675 vs 0.703),

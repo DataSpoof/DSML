@@ -247,8 +247,8 @@ memory use and caveats.
 
 | Compared with | Comparisons | Faster | About equal | Slower |
 |---|---|---|---|---|
-| Classical ML and data loading (mostly scikit-learn) | 87 | **74** | 9 | 4 |
-| Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 99 | **68** | 28 | 3 |
+| Classical ML and data loading (mostly scikit-learn) | 87 | **78** | 9 | 0 |
+| Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 99 | **73** | 26 | 0 |
 
 ### Gradient boosting on public datasets
 
@@ -285,14 +285,13 @@ Single-row gains are largest because scikit-learn spends most of each call on Py
 | Reinforcement learning | Stable-Baselines3 | 🟢 8–51× faster |
 | Graph algorithms | networkx | 🟢 2.4–33× faster |
 | Image filters and features | scikit-image | 🟢 2.9–36× faster |
-| Tokenizers | Hugging Face | 🟡 About equal |
+| Tokenizers | Hugging Face | 🟢 2.2–2.4× faster |
 | Image and audio codecs | Pillow, soundfile | 🟡 About equal; decoding JPEG and reading WAV are faster |
 | Neural-network training | PyTorch (CPU) | 🟢 Level or faster on seven small networks |
 | Dense linear algebra | NumPy (LAPACK) | 🟢 Level, or up to 2.7× faster |
 
-**When to use something else:** for large neural networks, use PyTorch: its attention kernel is still about twice as
-fast, and it trains any model on a GPU, while DSML trains only multi-layer perceptrons there. Reading CSV files is
-faster with pyarrow.
+**When to use something else:** for large neural networks, use PyTorch: it trains any model on a GPU, while DSML trains
+only multi-layer perceptrons there.
 
 ## 🐍 Python
 

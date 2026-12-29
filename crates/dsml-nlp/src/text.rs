@@ -55,10 +55,37 @@ pub fn word_tokenize(s: &str) -> Vec<String> {
 
 /// Lowercased word tokens without punctuation.
 pub fn words(s: &str) -> Vec<String> {
-    word_tokenize(&normalize(s))
-        .into_iter()
-        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
-        .collect()
+    let mut out = vec![];
+    for_each_word(s, |w| out.push(w.to_string()));
+    out
+}
+
+/// Call `f` with each of the [`words`] of `s`, without a new string for each one if the text is
+/// plain ASCII.
+pub(crate) fn for_each_word(s: &str, mut f: impl FnMut(&str)) {
+    if !s.is_ascii() {
+        for t in word_tokenize(&normalize(s)) {
+            if t.chars().any(|c| c.is_alphanumeric()) {
+                f(&t);
+            }
+        }
+        return;
+    }
+    let s = s.to_ascii_lowercase();
+    let b = s.as_bytes();
+    let in_word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric());
+    let mut i = 0;
+    while i < b.len() {
+        if !in_word(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while in_word(i) || (matches!(b.get(i), Some(b'\'' | b'-')) && in_word(i + 1)) {
+            i += 1;
+        }
+        f(&s[start..i]);
+    }
 }
 
 const ABBREV: &[&str] = &[
@@ -132,6 +159,21 @@ pub fn char_ngrams(s: &str, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ascii_words_match_the_general_rules() {
+        let mut rng = dsml_core::Rng::new(5);
+        let letters = b"aZ9'- .\t\n_\x0b\x1c\"";
+        for _ in 0..3000 {
+            let n = (rng.next_f64() * 14.0) as usize;
+            let pick = |_| letters[(rng.next_f64() * letters.len() as f64) as usize] as char;
+            let s: String = (0..n).map(pick).collect();
+            let want: Vec<String> = word_tokenize(&normalize(&s))
+                .into_iter()
+                .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
+                .collect();
+            assert_eq!(words(&s), want, "{s:?}");
+        }
+    }
     #[test]
     fn tokenisation() {
         assert_eq!(normalize("  Café   DÉJÀ vu "), "cafe deja vu");

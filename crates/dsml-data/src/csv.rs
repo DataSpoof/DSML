@@ -228,7 +228,144 @@ pub fn read_csv(path: impl AsRef<Path>, opt: &CsvOptions) -> Result<DataFrame> {
             opt.max_bytes
         )));
     }
+    #[cfg(any(unix, windows))]
+    if size >= 4 * PARSE_CHUNK as u64 {
+        let file = std::fs::File::open(path.as_ref())?;
+        if let Some(df) = read_numeric(&file, size, opt) {
+            return Ok(df);
+        }
+    }
     parse_bytes(read_file(path.as_ref(), size)?, opt)
+}
+
+/// Bytes at `pos` of the file, as many as fit `buf`; `None` if it cannot be filled.
+#[cfg(any(unix, windows))]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], pos: u64) -> Option<()> {
+    let mut off = 0;
+    while off < buf.len() {
+        let at = pos + off as u64;
+        #[cfg(unix)]
+        let r = std::os::unix::fs::FileExt::read_at(file, &mut buf[off..], at);
+        #[cfg(windows)]
+        let r = std::os::windows::fs::FileExt::seek_read(file, &mut buf[off..], at);
+        match r {
+            Ok(0) => return None,
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+/// Read a large file of numbers piece by piece: every thread reads a piece into its own small
+/// buffer and parses it there, so the text never has to be in memory as a whole. `None` for
+/// everything else (quotes, text columns, any error), which [`parse_bytes`] then handles from the
+/// start.
+#[cfg(any(unix, windows))]
+fn read_numeric(file: &std::fs::File, size: u64, opt: &CsvOptions) -> Option<DataFrame> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    /// Longest record that may cross the end of a piece.
+    const OVERLAP: usize = 1 << 16;
+    let mut head = vec![0; PARSE_CHUNK];
+    read_exact_at(file, &mut head, 0)?;
+    // the header may have quotes, if it ends within these bytes
+    let first = match std::str::from_utf8(&head) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&head[..e.valid_up_to()]).ok()?,
+    };
+    let mut cells = Vec::new();
+    let after_first = parse_one(first, 0, opt, &mut 1, &mut cells).ok()?;
+    if after_first >= first.len() {
+        return None;
+    }
+    let header = header_names(
+        cells.into_iter().map(Cow::into_owned).collect(),
+        opt.has_header,
+    );
+    let ncols = header.len();
+    let body = if opt.has_header { after_first } else { 0 } as u64;
+    let na: Vec<&str> = opt.na_values.iter().map(|s| s.as_str()).collect();
+    let rule = NaRule {
+        na: &na,
+        numeric_marker: na.iter().any(|m| m.trim().parse::<f64>().is_ok()),
+    };
+    let stop = AtomicBool::new(false);
+    // the records that start in piece `k`: how many, their values column by column, and
+    // whether each column has any value
+    let parse = |buf: &mut Vec<u8>, k: usize| -> Option<(usize, Vec<f64>, Vec<bool>)> {
+        let start = body + (k * PARSE_CHUNK) as u64;
+        let end = (start + PARSE_CHUNK as u64).min(size);
+        // one byte earlier, to see whether a record starts at `start`
+        let from = if k == 0 { start } else { start - 1 };
+        let to = (end + OVERLAP as u64).min(size);
+        buf.resize((to - from) as usize, 0);
+        read_exact_at(file, buf, from)?;
+        let after_newline = |at: usize| {
+            let p = buf[at..].iter().position(|&c| c == b'\n');
+            p.map(|p| at + p + 1)
+        };
+        let s = if k == 0 { 0 } else { after_newline(0)? };
+        let e = if end == size {
+            buf.len()
+        } else {
+            after_newline((end - from) as usize - 1)?
+        };
+        if s >= e {
+            return Some((0, vec![], vec![false; ncols]));
+        }
+        let text = &buf[s..e];
+        let mut newlines = 0;
+        for part in text.chunks(255) {
+            newlines += usize::from(part.iter().fold(0u8, |n, c| n + u8::from(*c == b'\n')));
+        }
+        let rows = newlines + usize::from(text.last() != Some(&b'\n'));
+        if text.contains(&b'"') || rows.saturating_mul(ncols) > 2 * text.len() {
+            return None;
+        }
+        let text = std::str::from_utf8(text).ok()?;
+        let mut values = vec![0.0; rows * ncols];
+        let mut out: Vec<&mut [f64]> = values.chunks_exact_mut(rows).collect();
+        let none = vec![false; ncols];
+        let span = (0, text.len());
+        let (used, parsed) = parse_span_typed(text, span, 0, opt, &rule, &none, &mut out)
+            .ok()?
+            .ok()?;
+        let any = parsed.iter().map(|p| matches!(p, Parsed::Num(true)));
+        Some((used, values, any.collect()))
+    };
+    let pieces = usize::try_from((size - body).div_ceil(PARSE_CHUNK as u64)).ok()?;
+    let buffers = std::sync::Mutex::new(Vec::<Vec<u8>>::new());
+    let parts = dsml_core::parallel::par_range(pieces, default_threads(), |k| {
+        if stop.load(Relaxed) {
+            return None;
+        }
+        let spare = buffers.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut buf = spare.unwrap_or_default();
+        let part = parse(&mut buf, k);
+        buffers.lock().unwrap_or_else(|e| e.into_inner()).push(buf);
+        if part.is_none() {
+            stop.store(true, Relaxed);
+        }
+        part
+    });
+    let parts = parts.into_iter().collect::<Option<Vec<_>>>()?;
+    let rows: usize = parts.iter().map(|p| p.0).sum();
+    if rows > opt.max_rows {
+        return None;
+    }
+    let columns = dsml_core::parallel::par_range(ncols, default_threads(), |c| {
+        if !parts.iter().any(|p| p.2[c]) {
+            return Column::Categorical(vec![None; rows]);
+        }
+        let mut column = Vec::with_capacity(rows);
+        for (used, values, _) in &parts {
+            let stride = values.len() / ncols;
+            column.extend_from_slice(&values[c * stride..][..*used]);
+        }
+        Column::Numeric(column)
+    });
+    DataFrame::from_columns(header.into_iter().zip(columns).collect()).ok()
 }
 
 /// Read a whole file of known `size`, in parallel positioned reads for large files.
@@ -1374,6 +1511,60 @@ mod tests {
             check(&format!("{}.{:03}", i, i % 1000));
         }
         assert!(used > 150_000, "{used}");
+    }
+
+    #[test]
+    fn numeric_files_read_in_pieces_match_the_general_parser() {
+        let path = std::env::temp_dir().join(format!("dsml_pieces_{}.csv", std::process::id()));
+        let mut rng = dsml_core::Rng::new(4);
+        let mut plain = String::from("\"a\",\"b\nc\",empty,d\n");
+        while plain.len() < 5 * PARSE_CHUNK {
+            let (x, y) = (rng.normal(), (rng.next_f64() * 1e6) as i64);
+            match (rng.next_f64() * 40.0) as usize {
+                0 => plain.push_str(&format!("{x},NA,,\r\n")),
+                1 => plain.push_str("\n\r\n"),
+                2 => plain.push_str(&format!(" {x:e},{y},,inf\n")),
+                _ => plain.push_str(&format!("{x},{y},,{}\n", x * 1e-9)),
+            }
+        }
+        let opt = CsvOptions::default();
+        let quoted = plain.clone() + "1,\"2\",,3\n";
+        let text = plain.clone() + "1,two,,3";
+        let short = plain.clone() + "1,2\n5,6,,7\n";
+        let cases = [
+            (plain.clone() + "1,2,,3", true),
+            (plain, true),
+            (quoted, false),
+            (text, false),
+            (short, false),
+        ];
+        for (case, (text, fast)) in cases.into_iter().enumerate() {
+            std::fs::write(&path, &text).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let pieces = read_numeric(&file, text.len() as u64, &opt);
+            assert_eq!(pieces.is_some(), fast, "case {case}");
+            let want = parse_bytes(text.into_bytes(), &opt);
+            match (read_csv(&path, &opt), want) {
+                (Ok(got), Ok(want)) => {
+                    // bit for bit, so that NaN equals NaN
+                    assert_eq!(got.names(), want.names());
+                    for (g, w) in got.columns().iter().zip(want.columns()) {
+                        match (g.as_numeric(), w.as_numeric()) {
+                            (Some(g), Some(w)) => {
+                                let bits = |v: &[f64]| -> Vec<u64> {
+                                    v.iter().map(|x| x.to_bits()).collect()
+                                };
+                                assert!(bits(g) == bits(w), "case {case}");
+                            }
+                            _ => assert!(format!("{g:?}") == format!("{w:?}"), "case {case}"),
+                        }
+                    }
+                }
+                (Err(got), Err(want)) => assert_eq!(got.to_string(), want.to_string()),
+                _ => panic!("case {case}: one parser failed"),
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

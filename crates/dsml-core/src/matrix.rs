@@ -119,6 +119,30 @@ impl Matrix {
             data: values.to_vec(),
         }
     }
+    /// Build a matrix row by row: `f(r, row)` fills row `r`, which starts as zeros. Rows of large
+    /// matrices are filled in parallel.
+    pub fn from_row_fn(rows: usize, cols: usize, f: impl Fn(usize, &mut [f64]) + Sync) -> Self {
+        const ROWS: usize = 4096;
+        let mut m = Matrix::zeros(rows, cols);
+        if cols == 0 {
+            return m;
+        }
+        let fill = |b: usize, part: &mut [f64]| {
+            simd::vectorize(|| {
+                for (i, row) in part.chunks_exact_mut(cols).enumerate() {
+                    f(b * ROWS + i, row);
+                }
+            });
+        };
+        if rows * cols < 1 << 18 {
+            for (b, part) in m.data.chunks_mut(ROWS * cols).enumerate() {
+                fill(b, part);
+            }
+        } else {
+            crate::parallel::par_chunks_mut(&mut m.data, ROWS * cols, fill);
+        }
+        m
+    }
     /// Build with a generator function.
     pub fn from_fn(rows: usize, cols: usize, mut f: impl FnMut(usize, usize) -> f64) -> Self {
         let mut data = Vec::with_capacity(rows * cols);
@@ -889,10 +913,14 @@ impl PackedF32 {
     }
     /// `out += A · B` on this thread for row-major `a` (`m × k`) and `out` (`m × n`).
     pub fn add_product(&self, a: &[f32], out: &mut [f32], m: usize) {
+        self.add_product_view(View::rows(a, self.k), out, m);
+    }
+    /// [`add_product`](Self::add_product) for any layout of `a`; transposed views are the
+    /// fastest.
+    pub fn add_product_view(&self, a: View, out: &mut [f32], m: usize) {
         if m * self.k * self.n > 0 {
             let out = &mut out[..m * self.n];
             for (bi, oblk) in out.chunks_mut(MC * self.n).enumerate() {
-                let a = View::rows(a, self.k);
                 sgemm_block(a, &self.data, self.k, self.n, bi * MC, oblk, self.n);
             }
         }

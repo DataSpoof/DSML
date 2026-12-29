@@ -51,6 +51,10 @@ Results are the same as before up to rounding, except where noted. Timings are i
   double precision. The answers are the same.
 * **Files and audio:** JPEG, PNG and FLAC decoding, JPEG encoding, CSV reading, spectrograms, MFCC, resampling,
   Word2Vec, non-maximum suppression and exact vector search.
+* **Fourth round:** KNNImputer (37×), MissingIndicator, MaxAbsScaler, WordPiece and BPE training, BPE encoding,
+  multi-class LogisticRegression (and with it self-training, one-vs-rest, stacking and grid search), attention with
+  many queries (1.9×; it now copies its inputs for the length of the call), and CSV files of numbers, which are
+  read and parsed piece by piece without holding the text in memory.
 * **GPU:** `GpuMlp` keeps data, weights and optimizer state in GPU memory. `GpuTensor` and the `*_resident`
   operations let kernels be chained without copying results back.
 

@@ -6,6 +6,9 @@ use crate::matrix::Matrix;
 
 /// Reject NaN / ±inf, reporting the exact location and a remedy.
 pub fn check_finite(x: &Matrix, what: &str) -> Result<()> {
+    if all_finite(x.as_slice()) {
+        return Ok(());
+    }
     for r in 0..x.nrows() {
         for (c, v) in x.row(r).iter().enumerate() {
             if !v.is_finite() {
@@ -22,6 +25,21 @@ pub fn check_finite(x: &Matrix, what: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether no value is NaN or infinite (large inputs in parallel).
+fn all_finite(v: &[f64]) -> bool {
+    const PART: usize = 1 << 16;
+    let threads = if v.len() > 1 << 20 {
+        crate::parallel::default_threads()
+    } else {
+        1
+    };
+    let parts = crate::parallel::par_range(v.len().div_ceil(PART), threads, |i| {
+        let part = &v[i * PART..((i + 1) * PART).min(v.len())];
+        crate::simd::vectorize(|| part.iter().fold(true, |ok, v| ok & v.is_finite()))
+    });
+    parts.into_iter().all(|ok| ok)
 }
 
 /// Reject NaN / ±inf in a target vector.

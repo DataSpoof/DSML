@@ -1,6 +1,6 @@
 //! Subword tokenisers: byte-pair encoding (Sennrich et al. 2016) and WordPiece.
 
-use crate::text::words;
+use crate::text::{for_each_word, words};
 use dsml_core::{DsmlError, Result};
 use std::collections::{BTreeMap, HashMap};
 
@@ -28,17 +28,103 @@ pub struct Bpe {
 /// `(left id, right id) → (merge rank, merged id)` for [`Bpe::encode`].
 type PairTable = HashMap<(usize, usize), (usize, usize)>;
 
+/// Every distinct word and how often it occurs, sorted by word.
+fn word_counts(corpus: &[String]) -> Vec<(String, usize)> {
+    const DOCS: usize = 256;
+    let threads = if corpus.len() > DOCS {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    let parts = dsml_core::parallel::par_range(corpus.len().div_ceil(DOCS), threads, |b| {
+        let mut freq: HashMap<String, usize> = HashMap::new();
+        for d in &corpus[b * DOCS..((b + 1) * DOCS).min(corpus.len())] {
+            for_each_word(d, |w| match freq.get_mut(w) {
+                Some(n) => *n += 1,
+                None => {
+                    freq.insert(w.to_string(), 1);
+                }
+            });
+        }
+        freq
+    });
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for (w, n) in parts.into_iter().flatten() {
+        *freq.entry(w).or_default() += n;
+    }
+    let mut counts: Vec<(String, usize)> = freq.into_iter().collect();
+    counts.sort_unstable();
+    counts
+}
+
+/// [`Bpe::encode`] for single words.
+struct WordEncoder<'a> {
+    vocab: &'a BTreeMap<String, usize>,
+    table: &'a PairTable,
+    /// Tokens of the ASCII characters (`usize::MAX`: not in the vocabulary).
+    ascii: [usize; 128],
+    unk: usize,
+    eow: usize,
+    ids: Vec<usize>,
+    /// For every neighbouring pair of `ids`, its merge rank and merged id.
+    found: Vec<(usize, usize)>,
+}
+
+impl WordEncoder<'_> {
+    /// The same procedure as [`Bpe::tokenize_word`], on ids: repeatedly merge the leftmost
+    /// occurrence of the best-ranked pair (characters outside the vocabulary map to `<unk>`,
+    /// which no merge involves).
+    fn encode(&mut self, w: &str) -> &[usize] {
+        const NONE: (usize, usize) = (usize::MAX, 0);
+        let (vocab, table, ascii) = (self.vocab, self.table, &self.ascii);
+        let ids = &mut self.ids;
+        ids.clear();
+        ids.extend(w.chars().map(|c| match ascii.get(c as usize) {
+            Some(&t) => t,
+            None => {
+                let t = vocab.get(&*c.encode_utf8(&mut [0; 4]));
+                t.copied().unwrap_or(usize::MAX)
+            }
+        }));
+        ids.push(self.eow);
+        let pair = |a: usize, b: usize| table.get(&(a, b)).copied().unwrap_or(NONE);
+        let found = &mut self.found;
+        found.clear();
+        found.extend(ids.windows(2).map(|p| pair(p[0], p[1])));
+        loop {
+            let (mut best, mut at) = (NONE, 0);
+            for (i, f) in found.iter().enumerate() {
+                if f.0 < best.0 {
+                    (best, at) = (*f, i);
+                }
+            }
+            if best.0 == usize::MAX {
+                break;
+            }
+            // only the pairs next to the merged one change
+            ids[at] = best.1;
+            ids.remove(at + 1);
+            found.remove(at);
+            if at > 0 {
+                found[at - 1] = pair(ids[at - 1], ids[at]);
+            }
+            if at < found.len() {
+                found[at] = pair(ids[at], ids[at + 1]);
+            }
+        }
+        for t in ids.iter_mut() {
+            *t = if *t == usize::MAX { self.unk } else { *t };
+        }
+        ids
+    }
+}
+
 impl Bpe {
     /// Learn up to `vocab_size` tokens from a corpus.
     pub fn train(corpus: &[String], vocab_size: usize) -> Bpe {
-        let mut freq: HashMap<String, usize> = HashMap::new();
-        for d in corpus {
-            for w in words(d) {
-                *freq.entry(w).or_default() += 1;
-            }
-        }
-        let mut words_f: Vec<(String, usize)> = freq.into_iter().collect();
-        words_f.sort();
+        Self::train_on_counts(word_counts(corpus), vocab_size)
+    }
+    fn train_on_counts(words_f: Vec<(String, usize)>, vocab_size: usize) -> Bpe {
         // symbols as integer ids; equal strings always share one id
         let mut sym: Vec<String> = Vec::new();
         let mut sym_id: HashMap<String, u32> = HashMap::new();
@@ -207,6 +293,12 @@ impl Bpe {
             .collect()
     }
     pub fn encode(&self, text: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut encoder = self.word_encoder();
+        for_each_word(text, |w| out.extend_from_slice(encoder.encode(w)));
+        out
+    }
+    fn word_encoder(&self) -> WordEncoder<'_> {
         let unk = self.vocab[UNK];
         let table = self.pair_table.get_or_init(|| {
             self.merges
@@ -218,39 +310,21 @@ impl Bpe {
                 })
                 .collect()
         });
-        let eow = self.vocab.get(EOW).copied().unwrap_or(unk);
-        let mut out = Vec::new();
-        let mut s: Vec<usize> = Vec::new();
-        let mut buf = [0u8; 4];
-        for w in words(text) {
-            // the same procedure as `tokenize_word`, on ids: repeatedly merge the leftmost
-            // occurrence of the best-ranked pair (characters outside the vocabulary map to
-            // <unk>, which no merge involves)
-            s.clear();
-            s.extend(w.chars().map(|c| {
-                self.vocab
-                    .get(&*c.encode_utf8(&mut buf))
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            }));
-            s.push(eow);
-            loop {
-                let best = s
-                    .windows(2)
-                    .enumerate()
-                    .filter_map(|(i, p)| table.get(&(p[0], p[1])).map(|&(r, m)| (r, i, m)))
-                    .min();
-                match best {
-                    Some((_, i, m)) => {
-                        s[i] = m;
-                        s.remove(i + 1);
-                    }
-                    None => break,
-                }
+        let mut ascii = [usize::MAX; 128];
+        for (c, id) in (0u8..).zip(&mut ascii) {
+            if let Some(&t) = self.vocab.get(&*char::from(c).encode_utf8(&mut [0; 4])) {
+                *id = t;
             }
-            out.extend(s.iter().map(|&t| if t == usize::MAX { unk } else { t }));
         }
-        out
+        WordEncoder {
+            vocab: &self.vocab,
+            table,
+            ascii,
+            unk,
+            eow: self.vocab.get(EOW).copied().unwrap_or(unk),
+            ids: vec![],
+            found: vec![],
+        }
     }
     /// [`encode`](Self::encode) for many documents, in parallel (output in input order).
     pub fn encode_batch(&self, docs: &[String]) -> Vec<Vec<usize>> {
@@ -329,7 +403,10 @@ impl WordPiece {
     }
     /// Derive a WordPiece vocabulary from BPE merges learned on the corpus.
     pub fn train(corpus: &[String], vocab_size: usize) -> Self {
-        let bpe = Bpe::train(corpus, vocab_size);
+        let counts = word_counts(corpus);
+        // each distinct word once: the pieces only depend on the word
+        let distinct: Vec<String> = counts.iter().map(|(w, _)| w.clone()).collect();
+        let bpe = Bpe::train_on_counts(counts, vocab_size);
         let mut toks: Vec<String> = vec![
             PAD.into(),
             UNK.into(),
@@ -338,26 +415,40 @@ impl WordPiece {
             "[MASK]".into(),
         ];
         let mut set = std::collections::BTreeSet::new();
-        // each distinct word once: the pieces only depend on the word
-        let distinct: std::collections::HashSet<String> =
-            corpus.iter().flat_map(|d| words(d)).collect();
-        for w in &distinct {
-            {
-                let pieces = bpe.tokenize_word(w);
-                for (i, p) in pieces.iter().enumerate() {
-                    let p = p.trim_end_matches(EOW);
-                    if p.is_empty() {
-                        continue;
-                    }
-                    set.insert(if i == 0 {
-                        p.to_string()
-                    } else {
-                        format!("##{p}")
-                    });
+        // which vocabulary entries occur at the start of a word, and which inside one
+        const WORDS: usize = 512;
+        let threads = if distinct.len() > WORDS {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        let n = bpe.id_to_token.len();
+        let parts = dsml_core::parallel::par_range(distinct.len().div_ceil(WORDS), threads, |b| {
+            let mut used = vec![[false; 2]; n];
+            let part = &distinct[b * WORDS..((b + 1) * WORDS).min(distinct.len())];
+            let mut encoder = bpe.word_encoder();
+            for w in part {
+                for (i, &t) in encoder.encode(w).iter().enumerate() {
+                    used[t][usize::from(i > 0)] = true;
                 }
             }
+            used
+        });
+        for (t, token) in bpe.id_to_token.iter().enumerate() {
+            let piece = token.trim_end_matches(EOW);
+            if piece.is_empty() {
+                continue;
+            }
+            if parts.iter().any(|used| used[t][0]) {
+                set.insert(piece.to_string());
+            }
+            if parts.iter().any(|used| used[t][1]) {
+                set.insert(format!("##{piece}"));
+            }
         }
-        for c in distinct.iter().flat_map(|w| w.chars().collect::<Vec<_>>()) {
+        let chars: std::collections::BTreeSet<char> =
+            distinct.iter().flat_map(|w| w.chars()).collect();
+        for c in chars {
             set.insert(c.to_string());
             set.insert(format!("##{c}"));
         }
@@ -514,5 +605,50 @@ mod tests {
         assert!(!t.is_empty() && !t.contains(&UNK.to_string()));
         assert_eq!(t.concat().replace("##", ""), "lowest");
         assert_eq!(wp.tokenize("lowq"), vec![UNK.to_string()]);
+    }
+
+    #[test]
+    fn word_encoder_and_wordpiece_vocabulary_match_the_string_procedure() {
+        let mut rng = dsml_core::Rng::new(9);
+        let parts = [
+            "an", "ba", "na", "s", "\u{e6}", "th", "er", "in", "'s", "-x", "7",
+        ];
+        let corpus: Vec<String> = (0..700)
+            .map(|_| {
+                let mut doc = String::new();
+                for _ in 0..12 {
+                    for _ in 0..1 + (rng.next_f64() * 4.0) as usize {
+                        doc.push_str(parts[(rng.next_f64() * parts.len() as f64) as usize]);
+                    }
+                    doc.push(' ');
+                }
+                doc
+            })
+            .collect();
+        let bpe = Bpe::train(&corpus, 150);
+        let id = |t: &String| bpe.vocab.get(t).copied().unwrap_or(bpe.vocab[UNK]);
+        for text in corpus
+            .iter()
+            .chain(&["qu\u{444}banana\u{e6}z thinner".to_string()])
+        {
+            let want: Vec<usize> = bpe.tokenize(text).iter().map(id).collect();
+            assert_eq!(bpe.encode(text), want, "{text}");
+        }
+        let mut want = std::collections::BTreeSet::new();
+        for w in corpus.iter().flat_map(|d| words(d)) {
+            for (i, p) in bpe.tokenize_word(&w).iter().enumerate() {
+                let p = p.trim_end_matches(EOW);
+                if !p.is_empty() {
+                    want.insert(format!("{}{p}", if i == 0 { "" } else { "##" }));
+                }
+            }
+            for c in w.chars() {
+                want.insert(c.to_string());
+                want.insert(format!("##{c}"));
+            }
+        }
+        let got = WordPiece::train(&corpus, 150).vocab;
+        assert_eq!(got.len(), want.len() + 5);
+        assert!(want.iter().enumerate().all(|(i, t)| got[t] == i + 5));
     }
 }

@@ -205,6 +205,20 @@ impl Transformer for MinMaxScaler {
     estimator_common!(Transformer);
 }
 
+/// `f` of consecutive parts of the rows of `x`, in parallel if there are many.
+fn row_parts<R: Send>(x: &Matrix, f: impl Fn(&[f64]) -> R + Sync) -> Vec<R> {
+    const ROWS: usize = 8192;
+    let threads = if x.len() > 1 << 18 {
+        dsml_core::parallel::default_threads()
+    } else {
+        1
+    };
+    dsml_core::parallel::par_range(x.nrows().div_ceil(ROWS), threads, |b| {
+        let end = ((b + 1) * ROWS).min(x.nrows());
+        f(&x.as_slice()[b * ROWS * x.ncols()..end * x.ncols()])
+    })
+}
+
 /// Scale by the maximum absolute value (preserves sparsity / sign).
 #[derive(Clone, Debug, Default, dsml_derive::State)]
 pub struct MaxAbsScaler {
@@ -218,8 +232,20 @@ impl Transformer for MaxAbsScaler {
     }
     fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
         dsml_core::validation::check_finite(x, "X")?;
+        let part = |rows: &[f64]| {
+            let mut most = vec![0.0f64; x.ncols()];
+            dsml_core::simd::vectorize(|| {
+                for row in rows.chunks_exact(x.ncols()) {
+                    for (m, v) in most.iter_mut().zip(row) {
+                        *m = if v.abs() > *m { v.abs() } else { *m };
+                    }
+                }
+            });
+            most
+        };
+        let parts = row_parts(x, part);
         self.max_abs_ = (0..x.ncols())
-            .map(|j| x.col(j).iter().fold(0.0f64, |a, v| a.max(v.abs())))
+            .map(|j| parts.iter().fold(0.0f64, |a, p| a.max(p[j])))
             .map(|m| if m > 0.0 { m } else { 1.0 })
             .collect();
         self.n_features = Some(x.ncols());
@@ -227,8 +253,10 @@ impl Transformer for MaxAbsScaler {
     }
     fn transform(&self, x: &Matrix) -> Result<Matrix> {
         fitted(self.n_features, x, "MaxAbsScaler")?;
-        Ok(Matrix::from_fn(x.nrows(), x.ncols(), |r, c| {
-            x.get(r, c) / self.max_abs_[c]
+        Ok(Matrix::from_row_fn(x.nrows(), x.ncols(), |r, out| {
+            for ((o, v), m) in out.iter_mut().zip(x.row(r)).zip(&self.max_abs_) {
+                *o = v / m;
+            }
         }))
     }
     fn inverse_transform(&self, x: &Matrix) -> Result<Matrix> {
@@ -702,17 +730,43 @@ impl Transformer for MissingIndicator {
         "MissingIndicator"
     }
     fn fit(&mut self, x: &Matrix, _y: Option<&[f64]>) -> Result<()> {
+        let part = |rows: &[f64]| {
+            let mut missing = vec![0u64; x.ncols()];
+            dsml_core::simd::vectorize(|| {
+                for row in rows.chunks_exact(x.ncols()) {
+                    for (m, v) in missing.iter_mut().zip(row) {
+                        *m |= u64::from(v.is_nan());
+                    }
+                }
+            });
+            missing
+        };
+        let parts = row_parts(x, part);
         self.features_ = (0..x.ncols())
-            .filter(|&j| x.col(j).iter().any(|v| v.is_nan()))
+            .filter(|&j| parts.iter().any(|p| p[j] != 0))
             .collect();
         self.n_features = Some(x.ncols());
         Ok(())
     }
     fn transform(&self, x: &Matrix) -> Result<Matrix> {
         fitted(self.n_features, x, "MissingIndicator")?;
-        Ok(Matrix::from_fn(x.nrows(), self.features_.len(), |r, k| {
-            f64::from(x.get(r, self.features_[k]).is_nan())
-        }))
+        let all = self.features_.len() == x.ncols();
+        Ok(Matrix::from_row_fn(
+            x.nrows(),
+            self.features_.len(),
+            |r, out| {
+                let row = x.row(r);
+                if all {
+                    for (o, v) in out.iter_mut().zip(row) {
+                        *o = if v.is_nan() { 1.0 } else { 0.0 };
+                    }
+                } else {
+                    for (o, &j) in out.iter_mut().zip(&self.features_) {
+                        *o = f64::from(u8::from(row[j].is_nan()));
+                    }
+                }
+            },
+        ))
     }
     fn feature_names_out(&self, input: &[String]) -> Vec<String> {
         self.features_
@@ -745,20 +799,67 @@ impl KNNImputer {
         }
     }
 }
-fn nan_euclidean(a: &[f64], b: &[f64]) -> f64 {
-    let (mut s, mut n) = (0.0, 0usize);
-    for (x, y) in a.iter().zip(b) {
-        if !x.is_nan() && !y.is_nan() {
-            s += (x - y).powi(2);
-            n += 1;
+/// Squared differences over the jointly observed features, and how many there are, between one
+/// row and up to [`NAN_TILE`] others, whose values come feature by feature.
+#[inline(always)]
+fn nan_distances(row: &[f64], tile: &[f64], len: usize, out: &mut [f64]) {
+    let mut sum = [0.0f64; NAN_TILE];
+    let mut seen = [0.0f64; NAN_TILE];
+    let (sum, seen) = (&mut sum[..len], &mut seen[..len]);
+    for (x, column) in row.iter().zip(tile.chunks_exact(len)) {
+        if x.is_nan() {
+            continue;
+        }
+        for ((s, n), y) in sum.iter_mut().zip(seen.iter_mut()).zip(column) {
+            let (add, one) = if y.is_nan() {
+                (0.0, 0.0)
+            } else {
+                ((x - y) * (x - y), 1.0)
+            };
+            *s += add;
+            *n += one;
         }
     }
-    if n == 0 {
-        f64::INFINITY
-    } else {
-        (s * a.len() as f64 / n as f64).sqrt()
+    let d = row.len() as f64;
+    for ((o, s), n) in out.iter_mut().zip(sum).zip(seen) {
+        // infinite if no feature is observed in both
+        let v = (*s * d / *n).sqrt();
+        *o = if *n > 0.0 { v } else { f64::INFINITY };
     }
 }
+/// Update the `k` nearest rows with a value in `column`, sorted by distance, then row.
+#[inline(always)]
+fn nearest_donors(
+    best: &mut Vec<(f64, usize)>,
+    k: usize,
+    base: usize,
+    dist: &[f64],
+    column: &[f64],
+) {
+    const L: usize = 16;
+    for (b, dists) in dist.chunks(L).enumerate() {
+        let limit = match best.last() {
+            Some(last) if best.len() == k => last.0,
+            _ => f64::INFINITY,
+        };
+        // later rows lose ties, so only smaller distances matter
+        if !dists.iter().fold(false, |any, d| any | (*d < limit)) {
+            continue;
+        }
+        for (i, d) in dists.iter().enumerate() {
+            let i = b * L + i;
+            if !d.is_finite() || column[i].is_nan() || (best.len() == k && *d >= best[k - 1].0) {
+                continue;
+            }
+            let at = best.partition_point(|b| b.0 <= *d);
+            best.insert(at, (*d, base + i));
+            best.truncate(k);
+        }
+    }
+}
+/// Rows per tile of [`nan_distances`].
+const NAN_TILE: usize = 128;
+
 hyper_params!(KNNImputer, "KNNImputer"; n_neighbors: usize);
 impl Transformer for KNNImputer {
     fn name(&self) -> &'static str {
@@ -782,36 +883,69 @@ impl Transformer for KNNImputer {
                 }
             })
             .collect();
-        for r in 0..x.nrows() {
-            let row = x.row(r);
-            if !row.iter().any(|v| v.is_nan()) {
-                continue;
-            }
-            let mut d: Vec<(f64, usize)> = (0..self.data.nrows())
-                .map(|i| (nan_euclidean(row, self.data.row(i)), i))
-                .filter(|(d, _)| d.is_finite())
-                .collect();
-            d.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite"));
-            for c in 0..x.ncols() {
-                if !row[c].is_nan() {
-                    continue;
+        let (n, d) = self.data.shape();
+        let incomplete: Vec<usize> = (0..x.nrows())
+            .filter(|&r| x.row(r).iter().any(|v| v.is_nan()))
+            .collect();
+        if n == 0 || self.n_neighbors == 0 {
+            for r in incomplete {
+                for (v, m) in out.row_mut(r).iter_mut().zip(&col_means) {
+                    *v = if v.is_nan() { *m } else { *v };
                 }
-                let donors: Vec<f64> = d
-                    .iter()
-                    .map(|(_, i)| self.data.get(*i, c))
-                    .filter(|v| !v.is_nan())
-                    .take(self.n_neighbors)
-                    .collect();
-                out.set(
-                    r,
-                    c,
-                    if donors.is_empty() {
-                        col_means[c]
-                    } else {
-                        stats::mean(&donors)
-                    },
-                );
             }
+            return Ok(out);
+        }
+        let mut tiles = vec![0.0; n * d];
+        for (t, tile) in tiles.chunks_mut(NAN_TILE * d).enumerate() {
+            let len = tile.len() / d;
+            for (j, column) in tile.chunks_exact_mut(len).enumerate() {
+                for (i, v) in column.iter_mut().enumerate() {
+                    *v = self.data.get(t * NAN_TILE + i, j);
+                }
+            }
+        }
+        let threads = if incomplete.len() * n * d > 1 << 18 {
+            dsml_core::parallel::default_threads()
+        } else {
+            1
+        };
+        // the nearest donors (distance, row) of every missing value, in order; ties by row
+        const ROWS: usize = 16;
+        let parts = dsml_core::parallel::par_range(incomplete.len().div_ceil(ROWS), threads, |b| {
+            let rows = &incomplete[b * ROWS..((b + 1) * ROWS).min(incomplete.len())];
+            let mut values = vec![];
+            for &r in rows {
+                for c in 0..d {
+                    if x.get(r, c).is_nan() {
+                        values.push((r, c, Vec::with_capacity(self.n_neighbors.min(n) + 1)));
+                    }
+                }
+            }
+            let mut dist = [0.0; NAN_TILE];
+            for (t, tile) in tiles.chunks(NAN_TILE * d).enumerate() {
+                let len = tile.len() / d;
+                let mut current = usize::MAX;
+                for (r, c, donors) in &mut values {
+                    if *r != current {
+                        current = *r;
+                        dsml_core::simd::vectorize(|| {
+                            nan_distances(x.row(*r), tile, len, &mut dist[..len]);
+                        });
+                    }
+                    let column = &tile[*c * len..(*c + 1) * len];
+                    nearest_donors(donors, self.n_neighbors, t * NAN_TILE, &dist[..len], column);
+                }
+            }
+            values
+        });
+        for (r, c, donors) in parts.into_iter().flatten() {
+            let donors: Vec<f64> = donors.iter().map(|(_, i)| self.data.get(*i, c)).collect();
+            let v = if donors.is_empty() {
+                col_means[c]
+            } else {
+                stats::mean(&donors)
+            };
+            out.set(r, c, v);
         }
         Ok(out)
     }
@@ -1655,5 +1789,67 @@ mod tests {
                 .get(0, 0),
             3.0
         );
+    }
+
+    fn nan_euclidean(a: &[f64], b: &[f64]) -> f64 {
+        let (mut s, mut n) = (0.0, 0usize);
+        for (x, y) in a.iter().zip(b) {
+            if !x.is_nan() && !y.is_nan() {
+                s += (x - y).powi(2);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            f64::INFINITY
+        } else {
+            (s * a.len() as f64 / n as f64).sqrt()
+        }
+    }
+
+    #[test]
+    fn knn_imputer_equals_sorting_every_distance() {
+        let mut rng = dsml_core::Rng::new(11);
+        // few distinct values, so that many distances are tied
+        let x = Matrix::from_fn(400, 6, |r, _| {
+            if rng.next_f64() < 0.15 || r == 17 {
+                f64::NAN
+            } else {
+                (rng.next_f64() * 4.0).floor() + if r % 2 == 0 { 0.1 } else { 0.0 }
+            }
+        });
+        for k in [1, 5, 500] {
+            let got = KNNImputer::new(k).fit_transform(&x, None).unwrap();
+            for r in 0..x.nrows() {
+                let mut d: Vec<(f64, usize)> = (0..x.nrows())
+                    .map(|i| (nan_euclidean(x.row(r), x.row(i)), i))
+                    .filter(|d| d.0.is_finite())
+                    .collect();
+                d.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for c in 0..x.ncols() {
+                    let donors = d.iter().map(|(_, i)| x.get(*i, c)).filter(|v| !v.is_nan());
+                    let donors: Vec<f64> = donors.take(k).collect();
+                    let want = match x.get(r, c) {
+                        v if !v.is_nan() => v,
+                        _ if donors.is_empty() => stats::mean(&finite_cols(&x, c)),
+                        _ => stats::mean(&donors),
+                    };
+                    assert_eq!(got.get(r, c), want, "row {r}, column {c}, k {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indicator_and_max_abs_on_many_rows() {
+        let mut x = Matrix::from_fn(100_000, 5, |r, c| ((r * 7 + c) % 101) as f64 - 60.0);
+        let scaled = MaxAbsScaler::default().fit_transform(&x, None).unwrap();
+        assert!((0..500).all(|r| scaled.get(r, 2) == x.get(r, 2) / 60.0));
+        x.set(99_999, 1, f64::NAN);
+        x.set(3, 4, f64::NAN);
+        let mut m = MissingIndicator::default();
+        let z = m.fit_transform(&x, None).unwrap();
+        assert_eq!((m.features_.clone(), z.sum()), (vec![1, 4], 2.0));
+        assert_eq!((z.get(99_999, 0), z.get(3, 1)), (1.0, 1.0));
+        assert!(MaxAbsScaler::default().fit(&x, None).is_err());
     }
 }

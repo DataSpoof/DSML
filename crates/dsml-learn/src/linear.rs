@@ -309,6 +309,45 @@ impl Estimator for ElasticNet {
 }
 
 // ---------------------------------------------------------------- Logistic regression
+/// Rows per parallel task of [`LogisticRegression`].
+const LOGISTIC_BLOCK: usize = 2048;
+
+/// Turn decision values (`z.len() / k` per class, one class after the other) into gradients of the
+/// weighted log loss; returns the loss. Only the first `labels.len()` values of a class are used.
+fn softmax_gradient(z: &mut [f64], labels: &[usize], weights: &[f64]) -> f64 {
+    const L: usize = 64;
+    let n = labels.len();
+    let (mut most, mut total, mut own) = ([f64::NEG_INFINITY; L], [0.0; L], [0.0; L]);
+    let (most, total, own) = (&mut most[..n], &mut total[..n], &mut own[..n]);
+    for ((o, &c), i) in own.iter_mut().zip(labels).zip(0..) {
+        *o = z[c * L + i];
+    }
+    dsml_core::simd::vectorize(|| {
+        for z in z.chunks_exact(L) {
+            for (m, z) in most.iter_mut().zip(z) {
+                *m = if *z > *m { *z } else { *m };
+            }
+        }
+        for z in z.chunks_exact_mut(L) {
+            for ((z, m), t) in z.iter_mut().zip(most.iter()).zip(total.iter_mut()) {
+                *z = dsml_core::vmath::exp_f64(*z - m);
+                *t += *z;
+            }
+        }
+        for z in z.chunks_exact_mut(L) {
+            for ((z, t), w) in z.iter_mut().zip(total.iter()).zip(weights) {
+                *z = *z / t * w;
+            }
+        }
+    });
+    let mut loss = 0.0;
+    for (i, &c) in labels.iter().enumerate() {
+        z[c * L + i] -= weights[i];
+        loss += weights[i] * (most[i] + total[i].ln() - own[i]);
+    }
+    loss
+}
+
 /// Multinomial logistic regression with L2 penalty (`C` = inverse strength), fitted by L-BFGS.
 #[derive(Clone, Debug, dsml_derive::State)]
 pub struct LogisticRegression {
@@ -391,7 +430,7 @@ impl Estimator for LogisticRegression {
         let p = d + 1;
         let reg = 1.0 / (self.c * swsum);
         let fit_b = self.fit_intercept;
-        let blocks = n.div_ceil(ROW_BLOCK);
+        let blocks = n.div_ceil(LOGISTIC_BLOCK);
         let threads = if n * d * k > 200_000 {
             dsml_core::parallel::default_threads()
         } else {
@@ -425,39 +464,46 @@ impl Estimator for LogisticRegression {
             let first = usize::from(mirrored);
             let mut loss = 0.0;
             let mut grad = vec![0.0; k * p];
-            let mut z = vec![0.0; k];
-            for i in b * ROW_BLOCK..((b + 1) * ROW_BLOCK).min(n) {
-                let nz = csr
-                    .as_ref()
-                    .map(|(ptr, idx, val)| (&idx[ptr[i]..ptr[i + 1]], &val[ptr[i]..ptr[i + 1]]));
-                let xi = x.row(i);
+            // decision values, then loss gradients, class by class for a few rows at a time
+            const ROWS: usize = 64;
+            let mut z = vec![0.0; k * ROWS];
+            let end = ((b + 1) * LOGISTIC_BLOCK).min(n);
+            for start in (b * LOGISTIC_BLOCK..end).step_by(ROWS) {
+                let rows = start..(start + ROWS).min(end);
+                let nonzeros = |i: usize| {
+                    csr.as_ref()
+                        .map(|(ptr, idx, val)| (&idx[ptr[i]..ptr[i + 1]], &val[ptr[i]..ptr[i + 1]]))
+                };
                 for c in first..k {
                     let row = &w[c * p..(c + 1) * p];
-                    let lin = match nz {
-                        Some((ix, vs)) => {
-                            ix.iter().zip(vs).map(|(&j, v)| row[j as usize] * v).sum()
-                        }
-                        None => dot(&row[..d], xi),
-                    };
-                    z[c] = lin + if fit_b { row[d] } else { 0.0 };
+                    for (z, i) in z[c * ROWS..].iter_mut().zip(rows.clone()) {
+                        let lin = match nonzeros(i) {
+                            Some((ix, vs)) => {
+                                ix.iter().zip(vs).map(|(&j, v)| row[j as usize] * v).sum()
+                            }
+                            None => dot(&row[..d], x.row(i)),
+                        };
+                        *z = lin + if fit_b { row[d] } else { 0.0 };
+                    }
                 }
                 if mirrored {
-                    z[0] = -z[1];
+                    let (zero, one) = z.split_at_mut(ROWS);
+                    zero.iter_mut().zip(one).for_each(|(a, b)| *a = -*b);
                 }
-                let lse = dsml_numerical::special::logsumexp(&z);
-                loss += sw[i] * (lse - z[enc[i]]);
+                loss += softmax_gradient(&mut z, &enc[rows.clone()], &sw[rows.clone()]);
                 for c in first..k {
-                    let g = sw[i] * ((z[c] - lse).exp() - if enc[i] == c { 1.0 } else { 0.0 });
                     let gr = &mut grad[c * p..(c + 1) * p];
-                    match nz {
-                        Some((ix, vs)) => ix
-                            .iter()
-                            .zip(vs)
-                            .for_each(|(&j, v)| gr[j as usize] += g * v),
-                        None => dsml_core::simd::axpy(g, xi, &mut gr[..d]),
-                    }
-                    if fit_b {
-                        gr[d] += g;
+                    for (&g, i) in z[c * ROWS..].iter().zip(rows.clone()) {
+                        match nonzeros(i) {
+                            Some((ix, vs)) => ix
+                                .iter()
+                                .zip(vs)
+                                .for_each(|(&j, v)| gr[j as usize] += g * v),
+                            None => dsml_core::simd::axpy(g, x.row(i), &mut gr[..d]),
+                        }
+                        if fit_b {
+                            gr[d] += g;
+                        }
                     }
                 }
             }

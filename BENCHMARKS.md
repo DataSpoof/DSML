@@ -183,7 +183,7 @@ table above.
 
 Scores are unchanged: LogisticRegression 0.7858, LinearRegression 0.7877, KNN 0.7265, boosting
 0.8127 / 0.9650. DSML still trails pyarrow's CSV reader by about 1.25× and XGBoost's boosting prediction by
-about 1.5×.
+about 1.5×. (The CSV reader has since caught up; see the [fourth round](#fourth-optimisation-round-2026-12-29).)
 
 **Wide data: 200,000 rows × 200 features**, HistGradientBoostingClassifier, 100 trees:
 
@@ -360,11 +360,34 @@ seeds. SVC changed from 0.7855 to 0.7850, one test row in 2,000.
 
 The AVX-512 kernels (feature `avx512`) were not measured, because this processor has no AVX-512.
 
+### Fourth optimisation round (2026-12-29)
+
+This round took on the seven workloads that were still slower than their reference. Old and new programs ran
+alternately; the table shows the fastest run of each.
+
+| workload | DSML before (s) | DSML now (s) | speed-up | reference (s) | against the reference |
+|---|---|---|---|---|---|
+| KNNImputer, 20,000 rows | 23.1 | 0.622 | 37× | 21.3 | **34× faster** |
+| MissingIndicator, 1M rows | 0.178 | 0.0228 | 7.8× | 0.121 | **5.3× faster** |
+| MaxAbsScaler, 1M rows | 0.212 | 0.0281 | 7.6× | 0.174 | **6.2× faster** |
+| WordPieceTrain | 0.461 | 0.127 | 3.6× | 0.289 | **2.3× faster** |
+| SelfTraining | 0.893 | 0.333 | 2.7× | 0.571 | **1.7× faster** |
+| FlashAttention | 0.0150 | 0.0078 | 1.9× | 0.0077 | about equal |
+| read_csv, 1M rows × 20 (395 MB) | 0.37 | 0.27 | 1.4× | 0.31 (pyarrow) | about equal |
+| read_csv + to_matrix, same file | 0.42 | 0.30 | 1.4× | 0.63 (pyarrow) | **2.1× faster** |
+
+pyarrow's time with the matrix is for repeated reads in one process; the first read took 1.0 s. An earlier
+version of ALGORITHMS.md gave 0.72 s against 0.44 s for "read_csv + to_matrix". Those figures were for reading
+alone, on a busy machine.
+
+The scores did not change. Tests check that KNNImputer, WordPiece vocabularies, BPE encoding and CSV parsing give
+exactly the results of the previous procedures.
+
 ### Every other classical algorithm (2026-12-29)
 
 `python scripts/bench_algos.py` covers the 69 `dsml-learn` algorithms that the sections above do not. Each runs at a size that suits its complexity: 1,000,000 rows for linear-time methods, down to a few thousand for O(n²) ones (t-SNE, affinity propagation, OPTICS). Both libraries read the same files and use matching hyper-parameters (listed in the script). Every fit runs in its own process; the table shows wall time of `fit` (`fit_transform` for t-SNE and clustering). Data: the 20-feature synthetic sets of `bench_large.py`, and for clustering and anomaly detection five Gaussian blobs in 10 dimensions plus 3% uniform outliers. Held-out rows are a tenth of the training size (2,000 to 100,000).
 
-**Result: DSML is faster on 60, about equal on 6, slower on 3** ("about equal" here means within 15%). Scores match scikit-learn to three or four decimals except where noted below. DSML was built in `release`.
+**Result: DSML is faster on 63, about equal on 6, slower on none** ("about equal" here means within 15%). Scores match scikit-learn to three or four decimals except where noted below. DSML was built in `release`.
 
 The machine was in normal use during the measurements: other programs used a median 22% of the CPU, at times
 more than 80%. Heavy load slows the multi-threaded reference libraries more than DSML, so ratios from a
@@ -422,7 +445,7 @@ ratios are still uncertain; treat ratios under 1.5× as a tie.
 | algorithm | train rows | DSML fit (s) | scikit-learn fit (s) | DSML vs scikit-learn | score DSML / scikit-learn |
 |---|---|---|---|---|---|
 | MinMaxScaler | 1,000,000 | 0.113 | 0.201 | **1.8× faster** | 20 / 20 columns |
-| MaxAbsScaler | 1,000,000 | 0.231 | 0.192 | 1.2× slower | 20 / 20 columns |
+| MaxAbsScaler | 1,000,000 | 0.0281 | 0.174 | **6.2× faster** | 20 / 20 columns |
 | RobustScaler | 1,000,000 | 0.278 | 0.988 | **3.6× faster** | 20 / 20 columns |
 | Normalizer | 1,000,000 | 0.063 | 0.152 | **2.4× faster** | 20 / 20 columns |
 | Binarizer | 1,000,000 | 0.033 | 0.405 | **12.1× faster** | 20 / 20 columns |
@@ -433,8 +456,8 @@ ratios are still uncertain; treat ratios under 1.5× as a tie.
 | PolynomialFeatures | 200,000 | 0.149 | 0.371 | **2.5× faster** | 231 / 231 columns |
 | KBinsDiscretizer | 1,000,000 | 1.05 | 1.36 | **1.3× faster** | 20 / 20 columns |
 | SimpleImputer | 1,000,000 | 0.263 | 0.456 | **1.7× faster** | 20 / 20 columns |
-| MissingIndicator | 1,000,000 | 0.198 | 0.121 | 1.6× slower | 20 / 20 columns |
-| KNNImputer | 20,000 | 27.6 | 21.3 | 1.3× slower | 20 / 20 columns |
+| MissingIndicator | 1,000,000 | 0.0228 | 0.121 | **5.3× faster** | 20 / 20 columns |
+| KNNImputer | 20,000 | 0.622 | 21.3 | **34.2× faster** | 20 / 20 columns |
 | IterativeImputer | 200,000 | 1.19 | 6.36 | **5.3× faster** | 20 / 20 columns |
 | VarianceThreshold | 1,000,000 | 0.275 | 0.481 | **1.7× faster** | 20 / 20 columns |
 | SelectKBest | 1,000,000 | 0.072 | 0.369 | **5.1× faster** | 10 / 10 columns |
@@ -511,7 +534,7 @@ The first run had 75–98% background load, so compare its ratios, not its secon
 | SGDRegressor / SGDClassifier | 2.0× / 1.7× slower | **1.5× / 2.2× faster** | always ran 20 epochs; now stops early (`tol`, `n_iter_no_change`) as scikit-learn does |
 | GaussianMixture | ARI 0.787 vs 0.963 | ARI 0.963 vs 0.963 | single-draw k-means++ seeding put two seeds in one blob; seeding is now greedy k-means++ (best of 2 + ln k candidates), as in scikit-learn |
 
-**Still slower** than scikit-learn: MaxAbsScaler (0.231 s against 0.192 s); MissingIndicator (0.198 s against 0.121 s); KNNImputer (27.6 s against 21.3 s). In runs made side by side KNNImputer is level.
+MaxAbsScaler, MissingIndicator and KNNImputer were slower than scikit-learn until the [fourth round](#fourth-optimisation-round-2026-12-29).
 
 ### Beyond scikit-learn: every other domain (2026-12-29)
 
@@ -531,7 +554,7 @@ single run would flatter DSML. The tables therefore show the fastest of several 
 the reference library they also count the run of 2026-12-22, which had a quieter machine. Single
 ratios are still uncertain; treat ratios under 1.5× as a tie.
 
-**Result: DSML is faster on 68, about equal on 28 and slower on 3** ("about equal" here means within
+**Result: DSML is faster on 73, about equal on 26 and slower on none** ("about equal" here means within
 1.5×). The networkx Louvain reference did not finish in 600 s and counts as faster.
 
 **Time series (statsmodels)**
@@ -565,23 +588,23 @@ ratios are still uncertain; treat ratios under 1.5× as a tie.
 |---|---|---|---|---|---|---|
 | GPTTrain: 4 layers, d 128, ctx 64, 300 steps × 16, AdamW | PyTorch | 14.2 | 15.5 | about equal | final train loss | 0.2377 / 0.2351 |
 | GPTGenerate: 4 layers, d 128, greedy 256 tokens with KV cache | transformers | 0.112 | 0.906 | **8.1× faster** | tokens | 256 / 256 |
-| FlashAttention: 1,024 × 1,024 causal, 8 heads × 64 | PyTorch SDPA | 0.0158 | 0.00816 | 1.9× slower | mean output | 0.003815 / 0.003815 |
+| FlashAttention: 1,024 × 1,024 causal, 8 heads × 64 | PyTorch SDPA | 0.0078 | 0.0077 | about equal | mean output | 0.003815 / 0.003815 |
 | VectorSearch: 1,000 queries over 100k × 128, top 10 | FAISS (flat) | 0.113 | 0.102 | about equal | k | 10 / 10 |
 
 **NLP**
 
 | workload | reference | DSML (s) | reference (s) | DSML vs reference | metric | score DSML / reference |
 |---|---|---|---|---|---|---|
-| BPETrain: 20k documents, vocabulary 5,000 | HF tokenizers | 0.202 | 0.264 | about equal | vocabulary size | 5,000 / 5,000 |
-| WordPieceTrain: 20k documents, vocabulary 5,000 | HF tokenizers | 0.487 | 0.289 | 1.7× slower | vocabulary size | 5,552 / 5,000 |
-| BPEEncode: encode 100k documents (3M words) | HF tokenizers | 0.661 | 0.899 | about equal | tokens | 3,301,455 / 3,308,534 |
+| BPETrain: 20k documents, vocabulary 5,000 | HF tokenizers | 0.115 | 0.252 | **2.2× faster** | vocabulary size | 5,000 / 5,000 |
+| WordPieceTrain: 20k documents, vocabulary 5,000 | HF tokenizers | 0.127 | 0.289 | **2.3× faster** | vocabulary size | 5,552 / 5,000 |
+| BPEEncode: encode 100k documents (3M words) | HF tokenizers | 0.374 | 0.899 | **2.4× faster** | tokens | 3,301,455 / 3,308,534 |
 | Word2Vec: skip-gram, 100k documents, dim 100, 1 epoch | gensim | 4.26 | 2.96 | about equal | vocabulary size | 19,936 / 19,936 |
 | BM25: index 100k documents + 200 queries | rank_bm25 | 1.05 | 14.7 | **13.9× faster** | queries | 200 / 200 |
 | LDA: 5k documents, 10 topics | scikit-learn | 1.72 | 8.17 | **4.8× faster** | topics | 10 / 10 |
 | CountVectorizer: 20k documents, 2,000 features | scikit-learn | 0.157 | 0.415 | **2.6× faster** | features | 2,000 / 2,000 |
 | TfidfVectorizer: 20k documents, 2,000 features | scikit-learn | 0.241 | 0.466 | **1.9× faster** | features | 2,000 / 2,000 |
 | HashingVectorizer: 20k documents, 1,024 features | scikit-learn | 0.155 | 0.383 | **2.5× faster** | features | 1,024 / 1,024 |
-| TextClassifier: TF-IDF (1–2-grams, 5,000) + logistic regression, 20k docs | scikit-learn | 2.02 | 2.01 | about equal | test accuracy | 0.9946 / 0.9944 |
+| TextClassifier: TF-IDF (1–2-grams, 5,000) + logistic regression, 20k docs | scikit-learn | 1.52 | 1.96 | about equal | test accuracy | 0.9946 / 0.9944 |
 
 **Computer vision**
 
@@ -680,13 +703,13 @@ ratios are still uncertain; treat ratios under 1.5× as a tie.
 |---|---|---|---|---|---|---|
 | Bagging: 10 trees, 37.5k rows, 4 classes | scikit-learn | 0.526 | 1.24 | **2.4× faster** | test accuracy | 0.8269 / 0.8251 |
 | VotingSoft: logistic + Gaussian NB + tree | scikit-learn | 0.19 | 0.786 | **4.1× faster** | test accuracy | 0.6614 / 0.6618 |
-| Stacking: logistic + tree → logistic, 5-fold | scikit-learn | 1.16 | 3.92 | **3.4× faster** | test accuracy | 0.695 / 0.6957 |
-| OneVsRest: logistic, 4 classes | scikit-learn | 0.112 | 0.184 | **1.6× faster** | test accuracy | 0.5733 / 0.5732 |
-| OneVsOne: logistic, 4 classes | scikit-learn | 0.172 | 0.181 | about equal | test accuracy | 0.609 / 0.6099 |
+| Stacking: logistic + tree → logistic, 5-fold | scikit-learn | 0.647 | 3.92 | **6.1× faster** | test accuracy | 0.695 / 0.6957 |
+| OneVsRest: logistic, 4 classes | scikit-learn | 0.0457 | 0.18 | **3.9× faster** | test accuracy | 0.5733 / 0.5732 |
+| OneVsOne: logistic, 4 classes | scikit-learn | 0.0479 | 0.181 | **3.8× faster** | test accuracy | 0.609 / 0.6099 |
 | CalibratedCV: Gaussian NB, sigmoid, 3-fold | scikit-learn | 0.151 | 0.174 | about equal | test accuracy | 0.5645 / 0.5638 |
-| SelfTraining: logistic, 90% unlabelled, threshold 0.9 | scikit-learn | 0.945 | 0.572 | 1.7× slower | test accuracy | 0.5666 / 0.5666 |
-| GridSearchCV: logistic, 5 C values, 5-fold | scikit-learn | 1.59 | 4.27 | **2.7× faster** | test accuracy | 0.5718 / 0.5718 |
-| CrossValScore: logistic, 5-fold | scikit-learn | 0.272 | 0.817 | **3.0× faster** | mean CV accuracy | 0.5655 / 0.5661 |
+| SelfTraining: logistic, 90% unlabelled, threshold 0.9 | scikit-learn | 0.333 | 0.571 | **1.7× faster** | test accuracy | 0.5666 / 0.5666 |
+| GridSearchCV: logistic, 5 C values, 5-fold | scikit-learn | 1.06 | 4.19 | **4.0× faster** | test accuracy | 0.5718 / 0.5718 |
+| CrossValScore: logistic, 5-fold | scikit-learn | 0.188 | 0.817 | **4.3× faster** | mean CV accuracy | 0.5655 / 0.5661 |
 
 **Metrics (scikit-learn)**
 
@@ -746,8 +769,8 @@ these jobs (CNN: 8.4 s against 7.85 s), so nearly all of each gain is the fix:
 | TPE / GPBayesOpt | wrong optimum | matches | the benchmark minimised a function the DSML optimisers maximise |
 | GridSearchCV reference | timed out | 5.25 s | the driver read worker output through pipes; scikit-learn's warning flood filled them and deadlocked |
 
-**Still slower:** FlashAttention (0.016 s against 0.008 s); WordPieceTrain (0.487 s against 0.289 s); SelfTraining (0.945 s against 0.572 s). PyTorch's attention kernel comes from
-oneDNN and uses hand-tuned assembly. WordPiece training builds 552 more entries than the reference (see above).
+No workload is slower than its reference any more. Attention is level with PyTorch, not ahead of it: over 40 calls in
+a row the median was about 8 ms for DSML and 8.4 ms for PyTorch, whose best call took 5.4 ms.
 
 ## Reading these numbers honestly
 
