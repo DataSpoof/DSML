@@ -1,6 +1,6 @@
 [package]
 name = "dsml-rl"
-description = "DSML reinforcement learning: environments (GridWorld, CartPole, bandits), bandit algorithms, dynamic programming, Q-learning, SARSA, REINFORCE with baseline and DQN with experience replay."
+description = "DSML reinforcement learning: 77 algorithms from bandits and tabular methods to deep Q-learning, policy gradients, model-based, offline and multi-agent learning, with built-in environments."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

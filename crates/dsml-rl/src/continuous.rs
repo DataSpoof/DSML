@@ -21,6 +21,11 @@ pub trait ContinuousEnv {
     fn step(&mut self, action: &[f32], rng: &mut Rng) -> Step;
     fn obs_dim(&self) -> usize;
     fn action_dim(&self) -> usize;
+    /// Whether the last `done` came from a time limit, not from the task: the state still has
+    /// a future, so learners keep bootstrapping from it.
+    fn truncated(&self) -> bool {
+        false
+    }
 }
 
 /// Classic inverted-pendulum swing-up: torque in `[-2, 2]` (action × 2), 200 steps,
@@ -74,6 +79,9 @@ impl ContinuousEnv for Pendulum {
     fn action_dim(&self) -> usize {
         1
     }
+    fn truncated(&self) -> bool {
+        true // the pendulum only ever stops because time is up
+    }
 }
 
 /// A 1-D point mass that must reach and stay at the origin: `x ← clip(x + 0.2·a)`, reward `−|x|`,
@@ -105,6 +113,9 @@ impl ContinuousEnv for PointMass {
     }
     fn action_dim(&self) -> usize {
         1
+    }
+    fn truncated(&self) -> bool {
+        true
     }
 }
 

@@ -150,7 +150,7 @@ Prefer notebooks?
 | **Vision** | `dsml-vision` | Filters, HOG, PNG and JPEG codecs, CNN, U-Net, YOLO-style and DETR-style detectors |
 | **Audio** | `dsml-audio` | WAV, FLAC, MP3 and Ogg Vorbis decoding, mel spectrograms, MFCC, CTC speech recognition |
 | **Generative** | `dsml-generative` | VAE, GAN, DDPM diffusion, n-gram language model |
-| **Reinforcement learning** | `dsml-rl` | DQN, PPO, A2C, SAC, REINFORCE, bandits, model-based RL, built-in environments |
+| **Reinforcement learning** | `dsml-rl` | 77 algorithms: bandits, tabular, DQN to Rainbow, PPO, TRPO, SAC, TD3, MuZero, Dreamer, offline, imitation, multi-agent; built-in environments |
 | **Time series** | `dsml-timeseries` | ARIMA and auto-ARIMA, Holt-Winters, decomposition, ADF, ACF, PACF, anomaly detection |
 | **Graphs** | `dsml-graph` | PageRank, shortest paths, centrality, Louvain, GCN |
 | **Probabilistic** | `dsml-probabilistic` | Gaussian processes, HMM, Kalman filter, conformal prediction, A/B testing |
@@ -248,7 +248,7 @@ memory use and caveats.
 | Compared with | Comparisons | Faster | About equal | Slower |
 |---|---|---|---|---|
 | Classical ML and data loading (mostly scikit-learn) | 87 | **79** | 8 | 0 |
-| Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 99 | **73** | 26 | 0 |
+| Other domains (PyTorch, statsmodels, networkx, SciPy and others) | 101 | **75** | 26 | 0 |
 
 ### Gradient boosting on public datasets
 
@@ -282,7 +282,7 @@ Single-row gains are largest because scikit-learn spends most of each call on Py
 | Domain | Compared with | Result |
 |---|---|---|
 | Time series | statsmodels | 🟢 Up to 129× faster; seasonal decomposition is level |
-| Reinforcement learning | Stable-Baselines3 | 🟢 8–51× faster |
+| Reinforcement learning | Stable-Baselines3 | 🟢 6–51× faster |
 | Graph algorithms | networkx | 🟢 2.4–33× faster |
 | Image filters and features | scikit-image | 🟢 2.9–36× faster |
 | Tokenizers | Hugging Face | 🟢 2.2–2.4× faster |
@@ -481,7 +481,7 @@ To reproduce the benchmarks:
 | `scripts/bench_vs_sklearn.py` | Core estimators at 10,000 rows |
 | `scripts/bench_large.py` | Large datasets, with LightGBM and XGBoost |
 | `scripts/bench_algos.py` | 68 more classical algorithms |
-| `scripts/bench_domains.py` | 99 workloads against specialist libraries |
+| `scripts/bench_domains.py` | 101 workloads against specialist libraries |
 
 ## 📚 Documentation
 

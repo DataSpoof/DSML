@@ -161,12 +161,32 @@ equal. Scores match unless the benchmark notes explain a different definition.
 | `dsml-audio` | Mel spectrograms, MFCC, resampling, WAV and FLAC readers, CTC speech recognizer, n-gram LM | librosa, soundfile, SciPy | power spectrogram **3.3× faster**; WAV read **185.0× faster**; log-mel **4.3× faster**; MFCC **4.6× faster**; resampling about equal; FLAC read about equal |
 | `dsml-multimodal` | Dual encoder (CLIP-style) | OpenCLIP | not benchmarked |
 | `dsml-graph` | GCN; PageRank, Dijkstra, MST, betweenness and closeness centrality, clustering coefficient, Louvain, label propagation, Floyd–Warshall | networkx, PyTorch Geometric | **2.4–33× faster** than networkx; Louvain 5.2 s where networkx did not finish in 600 s; GCN about equal to dense PyTorch |
-| `dsml-rl` | DQN, PPO, A2C, SAC, REINFORCE, tabular TD, bandits, CEM planner, Dyna and model-based RL; CartPole, Pendulum, GridWorld and PointMass environments | Stable-Baselines3, Gymnasium | DQN **7.6×**, PPO **37×**, A2C **51× faster** on CartPole; averaged over many seeds, DQN returns 182 (one reference run: 195), A2C 133 (10) |
+| `dsml-rl` | 77 algorithms, [listed below](#reinforcement-learning-algorithms); CartPole, MountainCar, Pendulum, FrozenLake, CliffWalking and other environments | Stable-Baselines3, Gymnasium | DQN **7.6×**, PPO **37×**, A2C **51× faster** on CartPole; DDPG **6.4×**, TD3 **6.9× faster** on Pendulum; averaged over many seeds, DQN returns 182 (one reference run: 195), A2C 133 (10) |
 | `dsml-timeseries` | ARIMA, auto-ARIMA, Holt-Winters, seasonal decomposition, ADF test, ACF, PACF, lag forecaster | statsmodels, sktime | up to **129× faster**: ARIMA **59×**, Holt-Winters **129×**, auto-ARIMA **20×** |
 | `dsml-probabilistic` | Gaussian process regression, Bayesian linear regression, HMM, Kalman filter, conformal prediction (classifier and regressor), A/B testing | scikit-learn, hmmlearn, MAPIE | HMM fit **4.0× faster**; Viterbi **2.4× faster**; conformal regression **4.2× faster**; Gaussian process about equal; with fitted length scale about equal |
 | `dsml-numerical` | Distributions (normal, Student t, χ², F, gamma, beta, …), statistical tests, linear algebra (LU, QR, Cholesky, SVD, eigh), FFT, optimisers, dual numbers | NumPy, SciPy | t-test **2.6× faster**; KS test **11.4× faster**; L-BFGS **4.7× faster**; Nelder–Mead **81.5× faster**; Solve about equal; Inverse about equal; Cholesky **1.5× faster**; Eigh about equal; SVD **1.8× faster**; QR **2.7× faster**; FFT **1.6× faster** |
 | `dsml-optimization` | INT8 / INT4 quantisation, expression simplification, kernels | ONNX Runtime, TensorRT | not benchmarked |
 | `dsml-evaluation` | Metrics, drift monitoring (PSI and per-feature drift, Page-Hinkley), fairness group rates, calibration reliability | scikit-learn, Evidently, Fairlearn | metrics **1.6–12× faster** (ROC AUC, log loss, F1, ARI, silhouette) |
+
+### Reinforcement learning algorithms
+
+| Family | Algorithms |
+|---|---|
+| Bandits | ε-greedy, UCB1, Thompson sampling, softmax, gradient bandit, KL-UCB, EXP3, LinUCB, linear Thompson sampling |
+| Planning | value iteration, policy iteration, modified policy iteration, prioritized sweeping, Monte Carlo tree search |
+| Tabular and linear | Q-learning, SARSA, Monte Carlo control, TD(λ), expected SARSA, double Q-learning, n-step SARSA, SARSA(λ), Watkins's Q(λ), LSPI |
+| Deep Q-learning | DQN; double, dueling, prioritized, n-step and noisy DQN; C51, QR-DQN, IQN, Rainbow, DRQN |
+| Policy gradient | REINFORCE, A2C, PPO, natural policy gradient, TRPO, A3C, PPO for continuous actions, recurrent PPO, IMPALA, discrete SAC |
+| Continuous control | SAC, DDPG, TD3, TQC, REDQ |
+| Evolutionary | evolution strategies, CMA-ES, augmented random search |
+| Model-based | Dyna-Q, cross-entropy planning with learned dynamics, PETS, MBPO, Dreamer, AlphaZero, MuZero |
+| Offline and imitation | BCQ, CQL, IQL, TD3+BC, AWAC, Decision Transformer, behaviour cloning, DAgger, GAIL |
+| Exploration and goals | hindsight experience replay, random network distillation, curiosity (ICM) |
+| Multi-agent | independent Q-learning, VDN, QMIX, MADDPG, MAPPO |
+
+Every one has a test that it solves a small problem or clearly beats random play. Only DQN, PPO, A2C, DDPG and TD3
+have been timed against another library, and none has been tried on large tasks such as Atari or MuJoCo.
+Dreamer, AlphaZero and MuZero are compact versions for small problems with vector observations.
 
 ## 3. Enterprise features that most ML libraries leave to other tools
 
@@ -187,11 +207,11 @@ equal. Scores match unless the benchmark notes explain a different definition.
   crates that scikit-learn does not.
 * **Speed:** of the 87 measured classical comparisons, DSML is faster in 79, about equal in 8 and slower
   in none. See
-  [BENCHMARKS.md](BENCHMARKS.md#every-other-classical-algorithm-2026-12-29). Of the 99 workloads in the other
-  domains, DSML is faster in 73, about equal in 26 and slower in none. See
+  [BENCHMARKS.md](BENCHMARKS.md#every-other-classical-algorithm-2026-12-29). Of the 101 workloads in the other
+  domains, DSML is faster in 75, about equal in 26 and slower in none. See
   [BENCHMARKS.md](BENCHMARKS.md#beyond-scikit-learn-every-other-domain-2026-12-29).
 * **Accuracy:** in almost every measured case DSML matches its competitors to the third decimal, or is within
   run-to-run variance. The exceptions draw different random subsets or bins: RANSAC (R² 0.675 vs 0.703),
   Theil-Sen (0.774 vs 0.786) and GradientBoostingRegressor (0.770 vs 0.778, histogram splits).
 * **Not yet measured:** MultiOutputRegressor, NearestNeighbors as a search index, the multimodal dual
-  encoder and the quantisation kernels. GPU histograms work but are not faster than 12 CPU threads yet.
+  encoder, the quantisation kernels, and all reinforcement learning except DQN, PPO, A2C, DDPG and TD3. GPU histograms work but are not faster than 12 CPU threads yet.

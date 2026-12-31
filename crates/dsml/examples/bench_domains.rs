@@ -796,6 +796,22 @@ fn main() -> Result<()> {
                 }
             }
         }
+        "DDPG" | "TD3" => {
+            use dsml::rl::continuous::{rollout_continuous, Pendulum};
+            use dsml::rl::off_policy::{Td3, Td3Config};
+            let base = if job == "DDPG" {
+                Td3Config::ddpg()
+            } else {
+                Td3Config::default()
+            };
+            let cfg = Td3Config { batch: 128, ..base };
+            let (mut env, mut rng) = (Pendulum::default(), Rng::new(0));
+            let mut agent = Td3::new(3, 1, cfg, 0);
+            let (s, _) = timed(|| agent.learn(&mut env, 10_000, &mut rng));
+            let act = |o: &[f32]| agent.act_deterministic(o);
+            let run = |_| rollout_continuous(&mut env, act, &mut rng) as f64;
+            emit(s, (0..20).map(run).sum::<f64>() / 20.0, None);
+        }
         // --------------------------------------------------------------- probabilistic
         "GaussianProcess" | "GaussianProcessOpt" => {
             let (x, y) = (d.matrix("gp_x.f64", 5), d.f64s("gp_y.f64"));

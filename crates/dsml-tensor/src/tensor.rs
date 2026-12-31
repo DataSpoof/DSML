@@ -111,27 +111,38 @@ impl Bcast {
     }
 }
 
+/// Index into the input for every element of the broadcast output.
 pub fn broadcast_map(in_shape: &[usize], out_shape: &[usize]) -> Vec<usize> {
-    let n = out_shape.len();
-    let off = n - in_shape.len();
+    let off = out_shape.len() - in_shape.len();
     let ins = strides(in_shape);
-    let total = numel(out_shape);
-    if in_shape == out_shape {
-        return (0..total).collect();
+    // grown one axis at a time, which needs no division per element
+    let mut map = vec![0];
+    for (d, &size) in out_shape.iter().enumerate() {
+        let step = if d < off || in_shape[d - off] == 1 {
+            0
+        } else {
+            ins[d - off]
+        };
+        let mut next = Vec::with_capacity(map.len() * size);
+        for &i in &map {
+            next.extend((0..size).map(|c| i + c * step));
+        }
+        map = next;
     }
-    let outs = strides(out_shape);
-    (0..total)
-        .map(|flat| {
-            let mut idx = 0;
-            for d in off..n {
-                let c = (flat / outs[d]) % out_shape[d];
-                if in_shape[d - off] != 1 {
-                    idx += c * ins[d - off];
-                }
-            }
-            idx
-        })
-        .collect()
+    map
+}
+
+/// Where every row (last axis) of the broadcast output starts in the input, and the step along
+/// it: 1, or 0 where the input repeats one value.
+fn broadcast_rows(in_shape: &[usize], out_shape: &[usize]) -> (Vec<usize>, usize) {
+    let (width, outer) = match in_shape.split_last() {
+        Some((w, outer)) => (*w, outer),
+        None => (1, in_shape),
+    };
+    let rows = &out_shape[..out_shape.len().saturating_sub(1)];
+    let mut starts = broadcast_map(outer, rows);
+    starts.iter_mut().for_each(|s| *s *= width);
+    (starts, usize::from(width != 1))
 }
 
 /// `out[m×n] += a[m×k] · b[k×n]` via [`dsml_core::matrix::sgemm`]: packed panels, a
@@ -297,15 +308,30 @@ impl Tensor {
             return Ok(t);
         }
         let s = broadcast_shape(&self.shape, &o.shape)?;
-        let (ma, mb) = (broadcast_map(&self.shape, &s), broadcast_map(&o.shape, &s));
-        Ok(Tensor {
-            data: ma
-                .iter()
-                .zip(&mb)
-                .map(|(i, j)| f(self.data[*i], o.data[*j]))
-                .collect(),
-            shape: s,
-        })
+        let mut data = scratch::take(numel(&s));
+        let width = s.last().copied().unwrap_or(1);
+        if !data.is_empty() {
+            let ((ma, sa), (mb, sb)) = (
+                broadcast_rows(&self.shape, &s),
+                broadcast_rows(&o.shape, &s),
+            );
+            vectorize(|| {
+                for ((dst, &i), &j) in data.chunks_exact_mut(width).zip(&ma).zip(&mb) {
+                    let (a, b) = (&self.data[i..], &o.data[j..]);
+                    match (sa, sb) {
+                        (0, 0) => dst.fill(f(a[0], b[0])),
+                        (0, _) => dst.iter_mut().zip(b).for_each(|(o, y)| *o = f(a[0], *y)),
+                        (_, 0) => dst.iter_mut().zip(a).for_each(|(o, x)| *o = f(*x, b[0])),
+                        _ => {
+                            for ((o, x), y) in dst.iter_mut().zip(a).zip(b) {
+                                *o = f(*x, *y);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Tensor { data, shape: s })
     }
     /// Sum a broadcast gradient back down to `shape`.
     pub fn reduce_to(&self, shape: &[usize]) -> Tensor {
@@ -331,10 +357,21 @@ impl Tensor {
             });
             return out;
         }
-        let map = broadcast_map(shape, &self.shape);
-        for (g, i) in self.data.iter().zip(map) {
-            out.data[i] += g;
+        if self.data.is_empty() {
+            return out;
         }
+        let width = self.shape.last().copied().unwrap_or(1);
+        let (starts, step) = broadcast_rows(shape, &self.shape);
+        vectorize(|| {
+            for (src, &i) in self.data.chunks_exact(width).zip(&starts) {
+                if step == 0 {
+                    src.iter().for_each(|g| out.data[i] += g);
+                } else {
+                    let dst = out.data[i..].iter_mut();
+                    dst.zip(src).for_each(|(a, g)| *a += g);
+                }
+            }
+        });
         out
     }
     pub fn add(&self, o: &Tensor) -> Result<Tensor> {
@@ -714,6 +751,51 @@ mod tests {
                     }
                     assert_eq!(out[i * n + j], e, "{m}x{k}x{n} at {i},{j}");
                 }
+            }
+        }
+    }
+    #[test]
+    fn broadcast_maps_repeat_the_unit_axes() {
+        let map = |a: &[usize], b: &[usize]| broadcast_map(a, b);
+        assert_eq!(map(&[2, 1], &[2, 3]), [0, 0, 0, 1, 1, 1]);
+        assert_eq!(map(&[3], &[2, 3]), [0, 1, 2, 0, 1, 2]);
+        assert_eq!(map(&[2, 1, 2], &[2, 2, 2]), [0, 1, 0, 1, 2, 3, 2, 3]);
+        assert_eq!(map(&[], &[2, 2]), [0; 4]);
+        assert_eq!(map(&[2, 2], &[2, 2]), [0, 1, 2, 3]);
+        assert!(map(&[1, 2], &[0, 2]).is_empty());
+    }
+    #[test]
+    fn broadcasting_matches_an_index_map() {
+        let make = |shape: &[usize], k: f32| Tensor {
+            shape: shape.to_vec(),
+            data: (0..numel(shape)).map(|i| (i as f32 * k).sin()).collect(),
+        };
+        let cases: [(&[usize], &[usize]); 7] = [
+            (&[2, 1, 3], &[2, 4, 3]),
+            (&[2, 4, 1], &[1, 4, 3]),
+            (&[4, 1], &[1, 3]),
+            (&[2, 1, 1], &[4, 3]),
+            (&[2, 1, 3], &[1, 4, 1]),
+            (&[1, 1], &[3, 1, 1]),
+            (&[1, 3], &[0, 3]),
+        ];
+        for (a, b) in cases {
+            let (x, y) = (make(a, 1.3), make(b, 0.7));
+            for (x, y) in [(&x, &y), (&y, &x)] {
+                let z = x.zip(y, |a, b| a - 2.0 * b).unwrap();
+                let (mx, my) = (
+                    broadcast_map(&x.shape, &z.shape),
+                    broadcast_map(&y.shape, &z.shape),
+                );
+                let want: Vec<f32> = mx
+                    .iter()
+                    .zip(&my)
+                    .map(|(i, j)| x.data[*i] - 2.0 * y.data[*j])
+                    .collect();
+                assert_eq!(z.data, want, "{a:?} {b:?}");
+                let mut sum = vec![0.0; x.data.len()];
+                z.data.iter().zip(&mx).for_each(|(g, i)| sum[*i] += g);
+                assert_eq!(z.reduce_to(&x.shape).data, sum, "{a:?} {b:?}");
             }
         }
     }

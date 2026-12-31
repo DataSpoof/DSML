@@ -569,7 +569,7 @@ MaxAbsScaler, MissingIndicator and KNNImputer were slower than scikit-learn unti
 
 ### Beyond scikit-learn: every other domain (2026-12-29)
 
-`python scripts/bench_domains.py` runs 99 workloads from the crates beyond classical machine learning,
+`python scripts/bench_domains.py` runs 101 workloads from the crates beyond classical machine learning,
 plus the meta-estimators, text vectorizers and metrics, against the specialist library for each:
 PyTorch 2.15 (CPU), statsmodels, scikit-image, Pillow, torchvision, Hugging Face tokenizers and
 transformers, gensim, rank_bm25, FAISS, librosa, soundfile, SciPy, NumPy, networkx,
@@ -585,7 +585,7 @@ single run would flatter DSML. The tables therefore show the fastest of several 
 the reference library they also count the run of 2026-12-22, which had a quieter machine. Single
 ratios are still uncertain; treat ratios under 1.5× as a tie.
 
-**Result: DSML is faster on 73, about equal on 26 and slower on none** ("about equal" here means within
+**Result: DSML is faster on 75, about equal on 26 and slower on none** ("about equal" here means within
 1.5×). The networkx Louvain reference did not finish in 600 s and counts as faster.
 
 **Time series (statsmodels)**
@@ -688,6 +688,8 @@ ratios are still uncertain; treat ratios under 1.5× as a tie.
 | DQN: CartPole (200 steps), 30k env steps | Stable-Baselines3 | 8.32 | 63.1 | **7.6× faster** | greedy return (max 200) | 135.7 / 194.9 |
 | PPO: CartPole, 25k env steps | Stable-Baselines3 | 0.755 | 27.7 | **36.7× faster** | greedy return | 200 / 200 |
 | A2C: CartPole, 50k env steps | Stable-Baselines3 | 1.33 | 67.3 | **50.6× faster** | greedy return | 109 / 9.6 |
+| DDPG: Pendulum, 10k env steps (2026-12-31) | Stable-Baselines3 | 7.95 | 50.6 | **6.4× faster** | greedy return (0 is perfect) | -191.2 / -178.5 |
+| TD3: Pendulum, 10k env steps (2026-12-31) | Stable-Baselines3 | 7.05 | 48.7 | **6.9× faster** | greedy return (0 is perfect) | -189.5 / -182.2 |
 
 **Probabilistic**
 
@@ -773,6 +775,9 @@ ratios are still uncertain; treat ratios under 1.5× as a tie.
 * *A2C*: Stable-Baselines3 A2C with default settings did not learn CartPole in 50k steps (return 9.6);
   DSML reaches 109 with this seed. Single seeds vary a lot, so DSML's agents were also trained with many:
   A2C averages 133 ± 4 over 200 seeds, DQN 182 ± 5 over 40 (135.7 is an unlucky one) and PPO 168 ± 2 over 500.
+* *DDPG and TD3*: the scores are averages over 20 random starting positions, which differ between the two
+  sides. Over 12 training seeds DSML's DDPG averages -172 (worst -182) and its TD3 -175 (worst -192). Other
+  programs used 15–57% of the processor meanwhile; the times are the fastest of three runs.
 * *LSTM and GRU*: same architecture and data; with 3 epochs the accuracies differ by initialisation
   (0.74 vs 0.63 and 0.61 vs 0.64).
 * *Label propagation (graph)*: networkx uses asynchronous label propagation, DSML the semi-synchronous

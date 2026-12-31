@@ -664,6 +664,26 @@ def py_job(name):
                 ret += rew; done = term or trunc
             rets.append(ret)
         return {"time_s": tm.s, "score": float(np.mean(rets))}
+    if name in ("DDPG", "TD3"):
+        import gymnasium as gym
+        import stable_baselines3 as sb3
+        from stable_baselines3.common.noise import NormalActionNoise
+        torch_setup()
+        env = gym.make("Pendulum-v1")
+        noise = NormalActionNoise(np.zeros(1), 0.1 * np.ones(1))
+        m = getattr(sb3, name)("MlpPolicy", env, learning_rate=1e-3, buffer_size=50_000, learning_starts=500,
+                               batch_size=128, tau=0.01, gamma=0.99, train_freq=1, gradient_steps=1,
+                               action_noise=noise, policy_kwargs={"net_arch": [64, 64]}, seed=0)
+        with Timer() as tm:
+            m.learn(10_000)
+        rets = []
+        for ep in range(20):
+            obs, _ = env.reset(seed=100 + ep); done, ret = False, 0.0
+            while not done:
+                obs, rew, term, trunc, _ = env.step(m.predict(obs, deterministic=True)[0])
+                ret += float(rew); done = term or trunc
+            rets.append(ret)
+        return {"time_s": tm.s, "score": float(np.mean(rets))}
 
     # ---- probabilistic (scikit-learn, hmmlearn, MAPIE)
     if name in ("GaussianProcess", "GaussianProcessOpt"):
@@ -917,6 +937,8 @@ JOBS = [
     ("rl", "DQN", "Stable-Baselines3", "CartPole (200 steps), 30k env steps", "greedy return (max 200)"),
     ("rl", "PPO", "Stable-Baselines3", "CartPole, 25k env steps", "greedy return"),
     ("rl", "A2C", "Stable-Baselines3", "CartPole, 50k env steps", "greedy return"),
+    ("rl", "DDPG", "Stable-Baselines3", "Pendulum, 10k env steps", "greedy return (0 is perfect)"),
+    ("rl", "TD3", "Stable-Baselines3", "Pendulum, 10k env steps", "greedy return (0 is perfect)"),
     ("probabilistic", "GaussianProcess", "scikit-learn", "2,000 rows × 5, fixed length scale", "test R²"),
     ("probabilistic", "GaussianProcessOpt", "scikit-learn", "2,000 rows, length scale fitted", "test R²"),
     ("probabilistic", "HMMFit", "hmmlearn", "3 states, 10 symbols, 100 × 1,000, 20 EM iterations",

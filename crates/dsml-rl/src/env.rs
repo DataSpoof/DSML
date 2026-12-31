@@ -16,6 +16,11 @@ pub trait Env {
     fn step(&mut self, action: usize, rng: &mut Rng) -> Step;
     fn n_actions(&self) -> usize;
     fn obs_dim(&self) -> usize;
+    /// Whether the last `done` came from a time limit, not from the task: the state still has
+    /// a future, so learners keep bootstrapping from it.
+    fn truncated(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic grid world. Start top-left, goal bottom-right (+1), optional pits (−1),
@@ -110,6 +115,9 @@ impl Env for GridWorld {
     fn obs_dim(&self) -> usize {
         self.n_states()
     }
+    fn truncated(&self) -> bool {
+        !self.is_terminal(self.pos)
+    }
 }
 
 /// Cart-pole balancing (Barto, Sutton & Anderson 1983 dynamics, Euler integration).
@@ -165,6 +173,9 @@ impl Env for CartPole {
     }
     fn obs_dim(&self) -> usize {
         4
+    }
+    fn truncated(&self) -> bool {
+        self.s[0].abs() <= 2.4 && self.s[2].abs() <= 12f32.to_radians()
     }
 }
 

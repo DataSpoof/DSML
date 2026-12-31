@@ -36,6 +36,24 @@ All notable changes to this project are documented here. The format follows
   take a random generator. `pairwise_masks` is gone; use `secagg`. `FedConfig` has a new field.
 * `dsml-serve` rejects options it does not know instead of ignoring them.
 
+### Added (reinforcement learning)
+* 63 algorithms in `dsml-rl`, 77 in total:
+  * Bandits: softmax, gradient, KL-UCB, EXP3, LinUCB, linear Thompson sampling.
+  * Planning: modified policy iteration, prioritized sweeping, Monte Carlo tree search.
+  * Tabular and linear: Monte Carlo control, TD(λ), expected and n-step SARSA, SARSA(λ), double Q-learning,
+    Watkins's Q(λ), LSPI.
+  * Deep Q-learning: double, dueling, prioritized, n-step, noisy, C51, QR-DQN, IQN, Rainbow, DRQN.
+  * Policies: natural policy gradient, TRPO, A3C, IMPALA, PPO for continuous actions, recurrent PPO, discrete SAC.
+  * Continuous control: DDPG, TD3, TQC, REDQ. Evolution: evolution strategies, CMA-ES, augmented random search.
+  * Model-based: PETS, MBPO, Dreamer, AlphaZero, MuZero (the last three in compact versions for small problems).
+  * Offline and imitation: BCQ, CQL, IQL, TD3+BC, AWAC, Decision Transformer, behaviour cloning, DAgger, GAIL.
+  * Exploration: hindsight experience replay, random network distillation, curiosity (ICM).
+  * Multi-agent: independent Q-learning, VDN, QMIX, MAPPO, MADDPG.
+* Environments: FrozenLake, CliffWalking, MountainCar, a contextual bandit, a memory task, a chain with a hidden
+  reward, bit flipping, tic-tac-toe, a two-step team game and a covering task for two agents.
+* `Env` and `ContinuousEnv` have a new method `truncated` (default: false), so agents can tell time limits from
+  real ends.
+
 ### Performance
 Results are the same as before up to rounding, except where noted. Timings are in BENCHMARKS.md.
 * **Linear algebra:** Cholesky, LU, solve, inverse, determinant, QR, `eigh` and SVD work in blocks on top of the
@@ -62,6 +80,9 @@ Results are the same as before up to rounding, except where noted. Timings are i
   that show in three measurements in a row, and leaves out timings too short to compare.
 * **GPU:** `GpuMlp` keeps data, weights and optimizer state in GPU memory. `GpuTensor` and the `*_resident`
   operations let kernels be chained without copying results back.
+
+* **Tensors:** operations on two tensors of different shapes (broadcasting) no longer compute divisions for every
+  element. The results are bit-identical.
 
 ### Added (performance options, off by default)
 * `TSNE::method = "barnes_hut"` with `angle`: approximate forces, for tens of thousands of points.

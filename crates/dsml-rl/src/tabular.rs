@@ -29,7 +29,15 @@ impl Default for TdConfig {
     }
 }
 
-fn eps_greedy(q: &[f32], eps: f64, rng: &mut Rng) -> usize {
+impl TdConfig {
+    /// Exploration rate in episode `ep`: a line from `eps_start` to `eps_end`.
+    pub(crate) fn epsilon(&self, ep: usize) -> f64 {
+        let frac = ep as f64 / self.episodes.max(1) as f64;
+        self.eps_start + (self.eps_end - self.eps_start) * frac
+    }
+}
+
+pub(crate) fn eps_greedy(q: &[f32], eps: f64, rng: &mut Rng) -> usize {
     if rng.next_f64() < eps {
         rng.gen_range(q.len())
     } else {
@@ -51,8 +59,7 @@ pub fn train_td(
     let mut q = vec![vec![0.0f32; na]; env.n_states()];
     let mut returns = vec![];
     for ep in 0..cfg.episodes {
-        let frac = ep as f64 / cfg.episodes.max(1) as f64;
-        let eps = cfg.eps_start + (cfg.eps_end - cfg.eps_start) * frac;
+        let eps = cfg.epsilon(ep);
         env.reset(&mut rng);
         let mut s = env.state();
         let mut a = eps_greedy(&q[s], eps, &mut rng);
