@@ -18,7 +18,7 @@ dsml = { path = "../../crates/dsml" }
 dsml-core = { path = "../../crates/dsml-core" }
 dsml-security = { path = "../../crates/dsml-security" }
 napi = { version = "2", default-features = false, features = ["napi6"] }
-napi-derive = "2"
+napi-derive = "3"
 
 [build-dependencies]
 napi-build = "2"
