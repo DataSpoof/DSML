@@ -9,7 +9,7 @@
 # The runtime image is distroless (no shell, no package manager) and runs as a non-root user.
 
 # Both base images are pinned by digest; Dependabot proposes updates.
-FROM rust:1.83-slim-bookworm@sha256:540c902e99c384163b688bbd8b5b8520e94e7731b27f7bd0eaa56ae1960627ab AS build
+FROM rust:1.101-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS build
 WORKDIR /src
 # No third-party crates: the build needs no network access after the base image is pulled.
 COPY Cargo.toml Cargo.lock ./
